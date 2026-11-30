@@ -1817,28 +1817,37 @@ fn claude_groups_streamed_rows_and_reads_late_final_output_at_session_end() {
     );
 }
 
+/// Feeds hooks to a translator, draining catch-up work after each one.
+fn feed_events(
+    translator: &mut Box<dyn bt_daemon::AgentTranslator>,
+    ctx: &SessionCtx,
+    events: Vec<(&str, i64, Value)>,
+    ops: &mut Vec<SpanOp>,
+) {
+    for (name, ts, payload) in events {
+        ops.extend(
+            translator
+                .handle(&claude_event(&ctx.session_id, name, ts, payload), ctx)
+                .unwrap(),
+        );
+        while let Some(batch) = translator.drain_pending(ctx).unwrap() {
+            ops.extend(batch);
+        }
+    }
+}
+
 fn replay_continuation_events(
     events: Vec<(&str, i64, Value)>,
     finalize: bool,
 ) -> HashMap<String, SpanRow> {
     let session = "continuation";
-    let registry = Registry::default_agents();
-    let mut translator = registry.create("claude-code", session);
+    let mut translator = Registry::default_agents().create("claude-code", session);
     let ctx = SessionCtx {
         session_id: session.into(),
         config: None,
     };
     let mut ops = Vec::new();
-    for (name, ts, payload) in events {
-        ops.extend(
-            translator
-                .handle(&claude_event(session, name, ts, payload), &ctx)
-                .unwrap(),
-        );
-        while let Some(batch) = translator.drain_pending(&ctx).unwrap() {
-            ops.extend(batch);
-        }
-    }
+    feed_events(&mut translator, &ctx, events, &mut ops);
     if finalize {
         ops.extend(translator.finalize(&ctx).unwrap());
     }
@@ -3406,4 +3415,131 @@ fn claude_resumed_compaction_uses_both_hooks_and_the_new_root() {
     assert_eq!(compaction.start_ms, Some(50));
     assert_eq!(compaction.end_ms, Some(70));
     assert_eq!(rows[&compaction.root_span_id].start_ms, Some(50));
+}
+
+/// Replays Claude hooks around one daemon retirement, mirroring
+/// `ControlKind::Retire`: save the continuation, export defensive terminal
+/// updates, then resume later hooks from the saved state.
+fn replay_with_retirement(
+    before: Vec<(&str, i64, Value)>,
+    after: Vec<(&str, i64, Value)>,
+) -> HashMap<String, SpanRow> {
+    let session = "retired";
+    let registry = Registry::default_agents();
+    let ctx = SessionCtx {
+        session_id: session.into(),
+        config: None,
+    };
+    let mut ops = Vec::new();
+    let mut translator = registry.create("claude-code", session);
+    feed_events(&mut translator, &ctx, before, &mut ops);
+    translator.prepare_retirement();
+    let state = translator.save_state().unwrap();
+    ops.extend(translator.finalize(&ctx).unwrap());
+    let mut translator = registry.create("claude-code", session);
+    translator.restore_state(&state).unwrap();
+    feed_events(&mut translator, &ctx, after, &mut ops);
+    reduce(ops)
+}
+
+/// Retires the session while its only turn is still open.
+fn replay_retired_turn(after: Vec<(&str, i64, Value)>) -> HashMap<String, SpanRow> {
+    replay_with_retirement(
+        vec![("UserPromptSubmit", 10, json!({"prompt": "long task"}))],
+        after,
+    )
+}
+
+fn turn_one(rows: &HashMap<String, SpanRow>) -> (&SpanRow, &serde_json::Map<String, Value>) {
+    let turn = rows.values().find(|row| row.name == "Turn 1").unwrap();
+    let metadata = turn.metadata.as_ref().and_then(Value::as_object).unwrap();
+    (turn, metadata)
+}
+
+#[test]
+fn claude_completion_after_retirement_clears_session_finalization_markers() {
+    let stop = ("Stop", 40, json!({"last_assistant_message": "done"}));
+    for (after, outcome) in [
+        (vec![stop.clone()], "completed"),
+        (
+            vec![stop.clone(), ("SessionEnd", 50, json!({}))],
+            "completed",
+        ),
+        // Duplicate Stop delivery must not reopen or re-mark the turn.
+        (
+            vec![
+                stop.clone(),
+                ("Stop", 41, json!({"last_assistant_message": "done"})),
+                ("SessionEnd", 50, json!({})),
+            ],
+            "completed",
+        ),
+        (
+            vec![("StopFailure", 40, json!({"error": "rate_limit"}))],
+            "errored",
+        ),
+    ] {
+        let rows = replay_retired_turn(after);
+        let (turn, metadata) = turn_one(&rows);
+        assert_eq!(metadata["outcome"], outcome, "{metadata:?}");
+        assert_eq!(metadata["incomplete"], false, "{metadata:?}");
+        assert_eq!(metadata["termination_reason"], Value::Null, "{metadata:?}");
+        assert_eq!(turn.end_ms, Some(40));
+        if outcome == "completed" {
+            assert_eq!(turn.output, Some(json!("done")));
+        }
+    }
+}
+
+#[test]
+fn claude_turn_without_completion_after_retirement_stays_incomplete() {
+    for after in [
+        vec![],
+        // A session that ends before Stop was genuinely interrupted, even if
+        // the Stop hook is delivered after SessionEnd.
+        vec![
+            ("SessionEnd", 50, json!({})),
+            ("Stop", 60, json!({"last_assistant_message": "partial"})),
+        ],
+    ] {
+        let rows = replay_retired_turn(after);
+        let (_, metadata) = turn_one(&rows);
+        assert_eq!(metadata["outcome"], "interrupted", "{metadata:?}");
+        assert_eq!(metadata["incomplete"], true, "{metadata:?}");
+        assert_eq!(
+            metadata["termination_reason"], "session_finalized_before_turn_completion",
+            "{metadata:?}"
+        );
+    }
+}
+
+#[test]
+fn claude_turn_completed_before_retirement_is_not_marked_incomplete() {
+    let rows = replay_with_retirement(
+        vec![
+            ("UserPromptSubmit", 10, json!({"prompt": "quick task"})),
+            ("Stop", 20, json!({"last_assistant_message": "done"})),
+        ],
+        vec![("SessionEnd", 50, json!({}))],
+    );
+    let (_, metadata) = turn_one(&rows);
+    assert_eq!(metadata["outcome"], "completed", "{metadata:?}");
+    assert!(!metadata.contains_key("incomplete"), "{metadata:?}");
+    assert!(!metadata.contains_key("termination_reason"), "{metadata:?}");
+}
+
+#[test]
+fn claude_completion_without_retirement_carries_no_incomplete_marker() {
+    let rows = replay_continuation_events(
+        vec![
+            ("UserPromptSubmit", 10, json!({"prompt": "task"})),
+            ("Stop", 20, json!({"last_assistant_message": "done"})),
+            ("SessionEnd", 30, json!({})),
+        ],
+        true,
+    );
+    let (_, metadata) = turn_one(&rows);
+    assert_eq!(metadata["outcome"], "completed", "{metadata:?}");
+    assert!(!metadata.contains_key("incomplete"), "{metadata:?}");
+    assert!(!metadata.contains_key("termination_reason"), "{metadata:?}");
 }

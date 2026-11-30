@@ -74,6 +74,10 @@ impl AgentTranslator for TurnLineage {
         Ok(stamp(self.inner.finalize(ctx)?))
     }
 
+    fn prepare_retirement(&mut self) {
+        self.inner.prepare_retirement();
+    }
+
     fn checkpoint_at(
         &mut self,
         ctx: &SessionCtx,

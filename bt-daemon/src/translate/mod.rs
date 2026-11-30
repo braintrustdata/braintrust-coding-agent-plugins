@@ -218,6 +218,14 @@ pub trait AgentTranslator: Send + TranslatorState {
         Ok(Vec::new())
     }
 
+    /// Called before saving the continuation for a retirement, which then
+    /// runs [`Self::finalize_at`] for its defensive terminal updates. Later
+    /// captured work resumes from that saved state, with no record of the
+    /// finalize. Record here which open work finalize will mark incomplete,
+    /// so a native completion that arrives after resuming can clear those
+    /// markers.
+    fn prepare_retirement(&mut self) {}
+
     /// Ordered daemon controls bound external observations during replay.
     fn checkpoint_at(
         &mut self,

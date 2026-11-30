@@ -57,6 +57,12 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 impl AgentTestWorld {
     pub async fn start() -> Self {
+        Self::start_with_session_idle_timeout(None).await
+    }
+
+    /// Start with a shorter session retirement interval, so a scenario can
+    /// cross daemon retirement within one agent turn.
+    pub async fn start_with_session_idle_timeout(session_idle_timeout_secs: Option<u64>) -> Self {
         let inference_mode = TestBackendMode::from_env(INFERENCE_MODE_ENV);
         let ingest_mode = TestBackendMode::from_env(INGEST_MODE_ENV);
         let root = tempfile::tempdir().expect("create agent test root");
@@ -116,6 +122,11 @@ impl AgentTestWorld {
             .arg(&data_dir)
             .arg("--idle-timeout-secs")
             .arg("0")
+            .args(
+                session_idle_timeout_secs
+                    .into_iter()
+                    .flat_map(|secs| ["--session-idle-timeout-secs".to_owned(), secs.to_string()]),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(daemon_stderr))

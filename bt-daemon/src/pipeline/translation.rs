@@ -693,6 +693,9 @@ impl Producer {
                     }
                     self.phase = Boundary::Translation;
                     if matches!(control.kind, ControlKind::Retire) {
+                        if let Some(translator) = self.translator.as_mut() {
+                            translator.prepare_retirement();
+                        }
                         continuation = Some(self.continuation().await?);
                     }
                     let ops = if matches!(control.kind, ControlKind::Reset) {
@@ -1365,6 +1368,66 @@ pub(crate) mod tests {
         let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(state["native"]["event_seq"], 1);
         assert_eq!(db.count(Table::Events), 0);
+        f.source.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn completion_after_retirement_clears_defensive_turn_markers() {
+        // SDK-1005: idle retirement during a long Claude turn, then Stop.
+        let mut f = SourceFixture::new("claude-code").await;
+        let event = |name: &str, ts_ms: i64, payload: serde_json::Value| {
+            serde_json::from_value::<crate::wire::Envelope>(serde_json::json!({
+                "source": "claude-code", "session_id": "checkpoint", "event": name,
+                "ts_ms": ts_ms, "payload": payload, "route": {}
+            }))
+            .unwrap()
+        };
+        let through = f
+            .write(
+                &event(
+                    "UserPromptSubmit",
+                    10,
+                    serde_json::json!({"prompt": "task"}),
+                ),
+                true,
+            )
+            .await;
+        f.process(through).await;
+        f.source.control(ControlKind::Retire).await.unwrap();
+        f.reopen().await;
+        let through = f
+            .write(
+                &event(
+                    "Stop",
+                    40,
+                    serde_json::json!({"last_assistant_message": "done"}),
+                ),
+                true,
+            )
+            .await;
+        f.process(through).await;
+
+        let ops = f.source.storage.stored().await;
+        let turn = ops
+            .iter()
+            .find_map(|op| match op {
+                SpanOp::Insert(row) if row.name == "Turn 1" => Some(row.span_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mut metadata = serde_json::Map::new();
+        for row in ops
+            .iter()
+            .map(SpanOp::row)
+            .filter(|row| row.span_id == turn)
+        {
+            if let Some(serde_json::Value::Object(update)) = &row.metadata {
+                metadata.extend(update.clone());
+            }
+        }
+        assert_eq!(metadata["outcome"], "completed", "{metadata:?}");
+        assert_eq!(metadata["incomplete"], false, "{metadata:?}");
+        assert!(metadata["termination_reason"].is_null(), "{metadata:?}");
         f.source.shutdown().await;
     }
 

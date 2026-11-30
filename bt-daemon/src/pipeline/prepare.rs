@@ -180,6 +180,9 @@ impl crate::translate::AgentTranslator for ConfiguredTranslator {
         let ops = self.inner.finalize(ctx)?;
         Ok(self.apply(ops, ctx))
     }
+    fn prepare_retirement(&mut self) {
+        self.inner.prepare_retirement();
+    }
 }
 
 #[cfg(test)]

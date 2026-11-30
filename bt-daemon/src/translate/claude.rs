@@ -82,6 +82,10 @@ struct Turn {
     parent_id: String,
     user_turn_id: Option<String>,
     effort: Option<String>,
+    /// Retirement saved this open turn before its defensive finalize marked
+    /// it incomplete. A native completion must clear those markers.
+    #[serde(default)]
+    retired_before_completion: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct PendingPrompt {
@@ -512,6 +516,7 @@ impl ClaudeTranslator {
             parent_id,
             user_turn_id,
             effort: self.effort.clone(),
+            retired_before_completion: false,
         });
     }
 
@@ -1274,13 +1279,13 @@ impl ClaudeTranslator {
             .and_then(|cursor| TurnLimit::at_end(&cursor.buffered));
     }
 
-    fn outcome_metadata(&self, field: &str, outcome: &str) -> Value {
+    fn outcome_metadata(&self, field: &str, outcome: &str) -> Map<String, Value> {
         let mut metadata = Map::new();
         metadata.insert(field.to_owned(), outcome.into());
         if let Some(limit) = &self.turn_limit {
             limit.add_metadata(&mut metadata);
         }
-        Value::Object(metadata)
+        metadata
     }
 
     fn stop_turn(&mut self, event: &Envelope, error: Option<String>, ops: &mut Vec<SpanOp>) {
@@ -1319,6 +1324,10 @@ impl ClaudeTranslator {
         if output.as_ref().is_some_and(|output| !output.is_null()) {
             self.last_turn_output = output.clone();
         }
+        let mut metadata = self.outcome_metadata("outcome", outcome);
+        if turn.retired_before_completion {
+            clear_session_finalization_markers(&mut metadata);
+        }
         ops.push(SpanOp::Merge(SpanRow {
             span_id: turn_id.clone(),
             root_span_id: self.root_span_id.clone(),
@@ -1327,7 +1336,7 @@ impl ClaudeTranslator {
             late_merge_key: Some(format!("execution:stop:{}", event.ts_ms)),
             output,
             error,
-            metadata: Some(self.outcome_metadata("outcome", outcome)),
+            metadata: Some(Value::Object(metadata)),
             ..Default::default()
         }));
         self.last_turn_cwd = turn.cwd;
@@ -1433,7 +1442,7 @@ impl ClaudeTranslator {
             metadata: self
                 .session_status
                 .as_ref()
-                .map(|status| self.outcome_metadata("session_status", status)),
+                .map(|status| Value::Object(self.outcome_metadata("session_status", status))),
             late_merge_key: Some(format!("session:stop:{end_ms}")),
             ..Default::default()
         }));
@@ -1525,7 +1534,9 @@ impl ClaudeTranslator {
                 parent_span_ids: vec![turn.parent_id],
                 end_ms: Some(end_ms),
                 late_merge_key: Some(format!("execution:stop:{}", event.ts_ms)),
-                metadata: Some(self.outcome_metadata("outcome", "interrupted")),
+                metadata: Some(Value::Object(
+                    self.outcome_metadata("outcome", "interrupted"),
+                )),
                 ..Default::default()
             }));
             self.last_turn_id = Some(turn.id);
@@ -1730,6 +1741,12 @@ impl AgentTranslator for ClaudeTranslator {
         Ok(Some(ops))
     }
 
+    fn prepare_retirement(&mut self) {
+        if let Some(turn) = &mut self.turn {
+            turn.retired_before_completion = true;
+        }
+    }
+
     fn finalize(&mut self, _ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
         self.pre_compact_ms = None;
         let end_ms = self.last_ts_ms;
@@ -1799,6 +1816,14 @@ impl AgentTranslator for ClaudeTranslator {
         self.activity_bounds.extend_ancestors(&mut ops);
         Ok(ops)
     }
+}
+
+/// Span metadata merges key by key, so a later outcome alone leaves the
+/// defensive finalize's markers in place. Overwrite them explicitly, keeping
+/// any termination reason the native completion reported itself.
+fn clear_session_finalization_markers(metadata: &mut Map<String, Value>) {
+    metadata.insert("incomplete".into(), false.into());
+    metadata.entry("termination_reason").or_insert(Value::Null);
 }
 
 fn transcript_segments(records: Vec<Value>) -> VecDeque<Vec<Value>> {
