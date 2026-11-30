@@ -592,6 +592,27 @@ mod tests {
     }
 
     #[test]
+    fn plugins_see_and_preserve_an_error_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = dir.path().join("observe.mjs");
+        std::fs::write(
+            &plugin,
+            "export default span => ({...span, metadata: {saw_clear: span.clear_error === true}})",
+        )
+        .unwrap();
+        let mut span = row();
+        span.clear_error = true;
+        let result = process(&[plugin], &SpanOp::Merge(span), "pi", "session").unwrap();
+        assert!(result.failure.is_none());
+        let Some(SpanOp::Merge(processed)) = result.op else {
+            panic!("expected merge")
+        };
+        assert!(processed.clear_error);
+        assert!(processed.error.is_none());
+        assert_eq!(processed.metadata.unwrap()["saw_clear"], true);
+    }
+
+    #[test]
     fn conversion_deadline_is_reported_before_the_filter_runs() {
         let dir = tempfile::tempdir().unwrap();
         let plugin = dir.path().join("guard.mjs");

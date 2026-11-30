@@ -789,6 +789,8 @@ fn build_log(row: &SpanRow, source: &str, is_merge: bool) -> anyhow::Result<Span
     }
     if let Some(err) = &row.error {
         builder = builder.error(Value::String(err.clone()));
+    } else if row.clear_error {
+        builder = builder.error(Value::Null);
     }
     if let Some(tags) = &row.tags {
         if !tags.is_empty() {
@@ -880,6 +882,85 @@ mod tests {
             cause.downcast_ref::<braintrust_sdk_rust::BraintrustError>(),
             Some(braintrust_sdk_rust::BraintrustError::Api { status: 401, .. })
         )));
+    }
+
+    #[tokio::test]
+    async fn clear_error_merges_write_an_explicit_null_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/logs3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let factory = BraintrustSinkFactory::new(BraintrustSinkConfig::default());
+        let mut sink = factory.create_sink("pi");
+        sink.configure(&SessionConfig {
+            auth: crate::wire::BackendAuth {
+                token: "sk-test".into(),
+                api_url: Some(server.uri()),
+                app_url: Some(server.uri()),
+                org_id: Some("org-test".into()),
+                ..Default::default()
+            },
+            destination: Some(TraceDestination::ProjectLogs {
+                project_id: Some("proj-test".into()),
+                project_name: None,
+            }),
+            flush_mode: Default::default(),
+            additional_metadata: None,
+            tags: Default::default(),
+            span_plugins: Vec::new(),
+        });
+        let turn = |error: Option<&str>, clear_error: bool| SpanRow {
+            span_id: "turn".into(),
+            root_span_id: "root".into(),
+            parent_span_ids: vec!["root".into()],
+            end_ms: Some(2_000),
+            error: error.map(str::to_owned),
+            clear_error,
+            ..Default::default()
+        };
+        // Flush between ops so each write is its own request, as when a
+        // retired session's defensive error and the later completion arrive
+        // in separate deliveries.
+        for op in [
+            SpanOp::Merge(turn(Some("Interrupted before completion"), false)),
+            SpanOp::Merge(turn(None, true)),
+            SpanOp::Merge(turn(None, false)),
+        ] {
+            sink.emit(&[op]).await.unwrap();
+            sink.flush().await.unwrap();
+        }
+
+        let rows: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/logs3")
+            .flat_map(|request| {
+                serde_json::from_slice::<Value>(&request.body).unwrap()["rows"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            })
+            .filter(|row| row["span_id"] == "turn")
+            .collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0]["error"], "Interrupted before completion");
+        let clear = rows[1].as_object().unwrap();
+        assert_eq!(clear.get("error"), Some(&Value::Null), "{clear:?}");
+        assert_eq!(clear.get("_is_merge"), Some(&json!(true)), "{clear:?}");
+        assert!(
+            !rows[2].as_object().unwrap().contains_key("error"),
+            "a plain merge must leave the error untouched: {:?}",
+            rows[2]
+        );
     }
 
     #[tokio::test]

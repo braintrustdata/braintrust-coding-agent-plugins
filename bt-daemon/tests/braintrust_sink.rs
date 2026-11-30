@@ -61,6 +61,7 @@ fn row(
         metadata: None,
         metrics: None,
         error: None,
+        clear_error: false,
         late_merge_key: None,
         late_merge_version: None,
         turn_span_id: None,

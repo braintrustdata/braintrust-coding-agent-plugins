@@ -110,6 +110,12 @@ pub struct SpanRow {
     pub metrics: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Clears an error an earlier op recorded on this span, such as the
+    /// defensive error a translator writes when a retired session finalizes
+    /// before the turn completes. The sink writes an explicit null error.
+    /// Ignored when `error` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_error: bool,
     /// Sink-only identity for a deterministic enrichment that may arrive
     /// after this span's terminal row was durably delivered. Replays of the
     /// same key are suppressed; distinct keys for the same span are retained.
