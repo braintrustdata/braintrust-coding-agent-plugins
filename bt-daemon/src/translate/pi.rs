@@ -49,6 +49,7 @@ impl TranslatorFactory for crate::agents::Pi {
             branch_summary: None,
             last_ts: 0,
             thinking_level: None,
+            turn_retired: false,
             git: GitMetadataCache::shared(),
         })
     }
@@ -99,6 +100,10 @@ struct PiTranslator {
     branch_summary: Option<(String, i64, Value)>,
     last_ts: i64,
     thinking_level: Option<String>,
+    /// Retirement saved the open turn before its defensive finalize recorded
+    /// an interruption error. A native completion after resume clears it.
+    #[serde(default)]
+    turn_retired: bool,
     #[serde(skip, default = "GitMetadataCache::shared")]
     git: Arc<GitMetadataCache>,
 }
@@ -158,7 +163,7 @@ impl AgentTranslator for PiTranslator {
                 }
             }
             "agent_end" if decode::<AgentEnd>(event).is_none_or(|event| !event.will_retry) => {
-                ops.extend(self.close_turn(envelope.ts_ms, None));
+                ops.extend(self.complete_turn(envelope.ts_ms));
             }
             "session_before_compact" => {
                 if let Some(event) = decode::<BeforeCompact>(event) {
@@ -214,6 +219,10 @@ impl AgentTranslator for PiTranslator {
         let cwd = envelope.payload.get("cwd").and_then(Value::as_str);
         self.git.enrich_rows(cwd, &mut ops);
         Ok(ops)
+    }
+
+    fn prepare_retirement(&mut self) {
+        self.turn_retired = self.turn.is_some();
     }
 
     fn finalize(&mut self, _ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
@@ -728,7 +737,22 @@ impl PiTranslator {
             ..Default::default()
         })]
     }
+    /// Closes the open turn on Pi's native completion. Pi records failures on
+    /// LLM spans rather than the turn, so a completed turn never carries an
+    /// error of its own; one left by a retirement's finalize is cleared.
+    fn complete_turn(&mut self, ts: i64) -> Vec<SpanOp> {
+        let retired = self.turn_retired;
+        let mut ops = self.close_turn(ts, None);
+        if retired {
+            for op in &mut ops {
+                op.row_mut().clear_error = true;
+            }
+        }
+        ops
+    }
+
     fn close_turn(&mut self, ts: i64, error: Option<String>) -> Vec<SpanOp> {
+        self.turn_retired = false;
         let turn = self.turn.take();
         // Native context/tool payloads are only correlation state for the active
         // turn. The journal can rebuild them if a retired session later resumes.

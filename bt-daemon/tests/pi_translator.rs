@@ -65,6 +65,8 @@ fn reduce(ops: Vec<SpanOp>) -> HashMap<String, SpanRow> {
                 }
                 if update.error.is_some() {
                     row.error = update.error;
+                } else if update.clear_error {
+                    row.error = None;
                 }
             }
         }
@@ -1288,4 +1290,218 @@ fn pi_errored_message_is_not_a_turn_or_root_outcome() {
     );
     let root = rows.values().find(|r| r.name == "Pi").unwrap();
     assert_eq!(root.output, None);
+}
+
+const INTERRUPTED: &str = "Interrupted before completion";
+
+fn pi_ctx() -> SessionCtx {
+    SessionCtx {
+        session_id: "pi-session".into(),
+        config: None,
+    }
+}
+
+fn feed(
+    translator: &mut Box<dyn bt_daemon::AgentTranslator>,
+    events: Vec<Envelope>,
+    ops: &mut Vec<SpanOp>,
+) {
+    let ctx = pi_ctx();
+    for envelope in events {
+        ops.extend(translator.handle(&envelope, &ctx).unwrap());
+    }
+}
+
+/// Replays Pi events around one daemon retirement, mirroring
+/// `ControlKind::Retire`: save the continuation, export defensive terminal
+/// updates, then resume later events from the saved state.
+fn replay_with_retirement(
+    before: Vec<Envelope>,
+    after: Vec<Envelope>,
+) -> (HashMap<String, SpanRow>, Vec<SpanOp>) {
+    let registry = Registry::default_agents();
+    let mut ops = Vec::new();
+    let mut translator = registry.create("pi", "pi-session");
+    feed(&mut translator, before, &mut ops);
+    translator.prepare_retirement();
+    let state = translator.save_state().unwrap();
+    ops.extend(translator.finalize(&pi_ctx()).unwrap());
+    let mut translator = registry.create("pi", "pi-session");
+    translator.restore_state(&state).unwrap();
+    let resumed = ops.len();
+    feed(&mut translator, after, &mut ops);
+    let after_ops = ops[resumed..].to_vec();
+    (reduce(ops), after_ops)
+}
+
+/// Opens one turn with a model request still in flight.
+fn open_turn() -> Vec<Envelope> {
+    vec![
+        event("session_start", 1, json!({"reason":"new"})),
+        event("before_agent_start", 2, json!({"prompt":"long task"})),
+        event(
+            "context",
+            3,
+            json!({"messages":[{"role":"user","content":"long task"}]}),
+        ),
+    ]
+}
+
+fn assistant_message(ts_ms: i64, text: &str) -> Envelope {
+    event(
+        "message_end",
+        ts_ms,
+        json!({"message":{"role":"assistant","provider":"openai","model":"gpt-5","content":[{"type":"text","text":text}],"usage":{"input":3,"output":1,"totalTokens":4}}}),
+    )
+}
+
+fn turn_named<'a>(rows: &'a HashMap<String, SpanRow>, name: &str) -> &'a SpanRow {
+    rows.values()
+        .find(|row| row.name == name)
+        .unwrap_or_else(|| panic!("no {name} span"))
+}
+
+#[test]
+fn pi_completion_after_retirement_clears_the_defensive_turn_error() {
+    let (rows, after) = replay_with_retirement(
+        open_turn(),
+        vec![
+            assistant_message(40, "done"),
+            event("agent_end", 41, json!({"messages":[]})),
+        ],
+    );
+    let turn = turn_named(&rows, "Turn 1");
+    assert_eq!(turn.error, None, "{turn:?}");
+    assert_eq!(turn.end_ms, Some(41));
+    let llm = rows
+        .values()
+        .find(|row| row.span_type == SpanType::Llm)
+        .unwrap();
+    // The finalize-time LLM insert is replaced by the native one under the
+    // same deterministic id.
+    assert_eq!(llm.error, None, "{llm:?}");
+    assert!(after.iter().any(|op| matches!(
+        op,
+        SpanOp::Merge(row) if row.span_id == turn.span_id && row.clear_error
+    )));
+}
+
+#[test]
+fn pi_retired_turn_keeps_its_error_without_a_native_completion() {
+    for (case, after) in [
+        ("no completion", vec![]),
+        (
+            "shutdown",
+            vec![event("session_shutdown", 40, json!({"reason":"quit"}))],
+        ),
+        (
+            "superseding prompt",
+            vec![event("before_agent_start", 40, json!({"prompt":"next"}))],
+        ),
+    ] {
+        let (rows, after) = replay_with_retirement(open_turn(), after);
+        let turn = turn_named(&rows, "Turn 1");
+        assert_eq!(turn.error.as_deref(), Some(INTERRUPTED), "{case}: {turn:?}");
+        assert!(
+            after.iter().all(|op| !op.row().clear_error),
+            "{case}: {after:?}"
+        );
+    }
+}
+
+#[test]
+fn pi_failure_after_retirement_keeps_its_own_error() {
+    let (rows, _) = replay_with_retirement(
+        open_turn(),
+        vec![
+            event(
+                "message_end",
+                40,
+                json!({"message":{"role":"assistant","provider":"openai","model":"gpt-5","content":[{"type":"text","text":""}],"stopReason":"error","errorMessage":"provider exploded","usage":{"input":3,"output":1,"totalTokens":4}}}),
+            ),
+            event("agent_end", 41, json!({"messages":[]})),
+        ],
+    );
+    let llm = rows
+        .values()
+        .find(|row| row.span_type == SpanType::Llm)
+        .unwrap();
+    assert_eq!(llm.error.as_deref(), Some("provider exploded"));
+    // Pi records failures on the LLM span; the turn's interruption is gone.
+    assert_eq!(turn_named(&rows, "Turn 1").error, None);
+}
+
+#[test]
+fn pi_completions_without_a_retired_turn_never_clear_errors() {
+    let mut events = open_turn();
+    events.extend([
+        assistant_message(4, "done"),
+        event("agent_end", 5, json!({"messages":[]})),
+    ]);
+    let mut ops = Vec::new();
+    let mut translator = Registry::default_agents().create("pi", "pi-session");
+    feed(&mut translator, events, &mut ops);
+    assert!(ops.iter().all(|op| !op.row().clear_error), "{ops:?}");
+
+    // Only the turn open at retirement is cleared, not later turns.
+    let (_, after) = replay_with_retirement(
+        open_turn(),
+        vec![
+            event("agent_end", 40, json!({"messages":[]})),
+            event("before_agent_start", 50, json!({"prompt":"next"})),
+            event("agent_end", 60, json!({"messages":[]})),
+        ],
+    );
+    let cleared: Vec<_> = after.iter().filter(|op| op.row().clear_error).collect();
+    assert_eq!(cleared.len(), 1, "{after:?}");
+    assert_eq!(cleared[0].row().end_ms, Some(40));
+}
+
+#[test]
+fn pi_restores_state_saved_before_retirement_tracking() {
+    fn strip(value: &mut serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut found = map.remove("turn_retired").is_some();
+                for value in map.values_mut() {
+                    found |= strip(value);
+                }
+                found
+            }
+            serde_json::Value::Array(items) => {
+                let mut found = false;
+                for value in items {
+                    found |= strip(value);
+                }
+                found
+            }
+            serde_json::Value::String(text) => {
+                // Wrapping translators may embed inner state as JSON text.
+                let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(text) else {
+                    return false;
+                };
+                let found = strip(&mut inner);
+                if found {
+                    *text = inner.to_string();
+                }
+                found
+            }
+            _ => false,
+        }
+    }
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "pi-session");
+    let mut ops = Vec::new();
+    feed(&mut translator, open_turn(), &mut ops);
+    let mut state: serde_json::Value =
+        serde_json::from_str(translator.save_state().unwrap().get()).unwrap();
+    assert!(strip(&mut state), "state no longer records turn_retired");
+    let state = serde_json::value::to_raw_value(&state).unwrap();
+    let mut translator = registry.create("pi", "pi-session");
+    translator.restore_state(&state).unwrap();
+    let ops = translator
+        .handle(&event("agent_end", 40, json!({"messages":[]})), &pi_ctx())
+        .unwrap();
+    assert!(ops.iter().all(|op| !op.row().clear_error));
+    assert!(ops.iter().any(|op| op.row().end_ms == Some(40)));
 }

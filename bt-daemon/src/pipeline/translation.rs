@@ -1432,6 +1432,65 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn pi_completion_after_retirement_clears_the_defensive_turn_error() {
+        // Idle retirement while Pi's model is still generating, then agent_end.
+        let mut f = SourceFixture::new("pi").await;
+        let event = |name: &str, ts_ms: i64, payload: serde_json::Value| {
+            serde_json::from_value::<crate::wire::Envelope>(serde_json::json!({
+                "source": "pi", "session_id": "checkpoint", "event": name,
+                "ts_ms": ts_ms, "payload": payload, "route": {}
+            }))
+            .unwrap()
+        };
+        let through = f
+            .write(
+                &event(
+                    "before_agent_start",
+                    10,
+                    serde_json::json!({"prompt": "task"}),
+                ),
+                true,
+            )
+            .await;
+        f.process(through).await;
+        f.source.control(ControlKind::Retire).await.unwrap();
+        f.reopen().await;
+        let through = f
+            .write(
+                &event("agent_end", 40, serde_json::json!({"messages": []})),
+                true,
+            )
+            .await;
+        f.process(through).await;
+
+        let ops = f.source.storage.stored().await;
+        let turn = ops
+            .iter()
+            .find_map(|op| match op {
+                SpanOp::Insert(row) if row.name == "Turn 1" => Some(row.span_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mut error = None;
+        let mut interrupted = false;
+        for row in ops
+            .iter()
+            .map(SpanOp::row)
+            .filter(|row| row.span_id == turn)
+        {
+            if row.error.is_some() {
+                interrupted |= row.error.as_deref() == Some("Interrupted before completion");
+                error = row.error.clone();
+            } else if row.clear_error {
+                error = None;
+            }
+        }
+        assert!(interrupted, "retirement did not finalize the open turn");
+        assert_eq!(error, None);
+        f.source.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn unchanged_restarts_do_not_append_retirement_records() {
         let mut f = SourceFixture::new("debug").await;
         let event: crate::wire::Envelope = serde_json::from_value(serde_json::json!({
