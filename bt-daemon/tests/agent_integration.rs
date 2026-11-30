@@ -296,6 +296,64 @@ async fn codex_session_emits_traces() {
     }
 }
 
+/// SDK-1005: the daemon retires an idle session while the model is still
+/// generating (no hooks fire and no tool is active). Retirement defensively
+/// marks the open turn incomplete; Claude's later Stop must replace those
+/// markers instead of merging beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the Claude Code CLI installed on PATH"]
+async fn claude_turn_completed_after_session_retirement_is_not_incomplete() {
+    let inference =
+        AnthropicMock::new(|_, _| MockReply::response(AnthropicTurn::text("CLAUDE_RETIRED_OK")))
+            .with_response_delay(0, std::time::Duration::from_secs(5));
+    let inference_server = TestServer::start(inference.router()).await;
+    let world = AgentTestWorld::start_with_session_idle_timeout(Some(1)).await;
+    if !world.uses_mock_inference() || !world.uses_mock_ingest() {
+        return;
+    }
+    let claude = ClaudeAgent::new(&world);
+    let output = claude
+        .run(
+            &world,
+            ClaudeRun::new("Think for a while, then reply briefly.")
+                .mock_inference(inference_server.uri()),
+        )
+        .await;
+    output.assert_success();
+    output.assert_contains("CLAUDE_RETIRED_OK");
+
+    let turn_metadata = |rows: &[Value]| {
+        let turn = rows
+            .iter()
+            .find(|row| row["span_attributes"]["name"] == "Turn 1")?["span_id"]
+            .clone();
+        let mut metadata = serde_json::Map::new();
+        for row in rows.iter().filter(|row| row["span_id"] == turn) {
+            if let Some(update) = row["metadata"].as_object() {
+                metadata.extend(update.clone());
+            }
+        }
+        Some(metadata)
+    };
+    let rows = world
+        .wait_for_trace_rows_matching(|rows| {
+            turn_metadata(rows).is_some_and(|metadata| {
+                metadata.get("outcome") == Some(&json!("completed"))
+                    && metadata.contains_key("termination_reason")
+            })
+        })
+        .await;
+    let metadata = turn_metadata(&rows).unwrap();
+    // Retirement must actually have marked the turn before Stop arrived.
+    assert!(
+        rows.iter().any(|row| row["metadata"]["termination_reason"]
+            == "session_finalized_before_turn_completion"),
+        "the session was not retired during the turn: {metadata:?}"
+    );
+    assert_eq!(metadata["incomplete"], false, "{metadata:?}");
+    assert!(metadata["termination_reason"].is_null(), "{metadata:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the Claude Code CLI installed on PATH"]
 async fn claude_session_emits_traces() {

@@ -5,8 +5,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct AnthropicRequest {
@@ -171,6 +173,7 @@ struct MockState {
     handler: Arc<Handler>,
     requests: Mutex<Vec<AnthropicRequest>>,
     next_index: AtomicUsize,
+    response_delays: Mutex<HashMap<usize, Duration>>,
 }
 
 pub struct AnthropicMock {
@@ -186,8 +189,21 @@ impl AnthropicMock {
             handler: Arc::new(handler),
             requests: Mutex::new(Vec::new()),
             next_index: AtomicUsize::new(0),
+            response_delays: Mutex::new(HashMap::new()),
         });
         Self { state }
+    }
+
+    /// Hold one response, as a slow model generation would, without
+    /// blocking the runtime the agent's other requests share.
+    #[allow(dead_code, reason = "Only some integration test binaries use it.")]
+    pub fn with_response_delay(self, request_index: usize, delay: Duration) -> Self {
+        self.state
+            .response_delays
+            .lock()
+            .expect("delay lock")
+            .insert(request_index, delay);
+        self
     }
 
     pub fn router(&self) -> Router {
@@ -237,6 +253,15 @@ async fn messages(
         .expect("request lock")
         .push(request.clone());
     let index = state.next_index.fetch_add(1, Ordering::SeqCst);
+    let delay = state
+        .response_delays
+        .lock()
+        .expect("delay lock")
+        .get(&index)
+        .copied();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
     match (state.handler)(
         RequestContext {
             request_index: index,
