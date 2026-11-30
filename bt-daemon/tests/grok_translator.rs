@@ -1312,3 +1312,113 @@ fn grok_failed_tools_keep_the_native_failure_cause() {
         assert_eq!(error, Some(expected), "{call}");
     }
 }
+
+const RETIRED_TURN_START: &str = concat!(
+    "{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"text\":\"long task\"}},\"_meta\":{\"promptIndex\":0,\"agentTimestampMs\":1000}}}\n",
+    "{\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"thinking\"}},\"_meta\":{\"promptId\":\"p1\",\"streamStartMs\":1100,\"agentTimestampMs\":1110,\"chunkId\":1}}}\n"
+);
+const RETIRED_TURN_COMPLETED: &str = "{\"params\":{\"update\":{\"sessionUpdate\":\"turn_completed\",\"usage\":{\"modelCalls\":1}},\"_meta\":{\"agentTimestampMs\":4000}}}\n";
+const NEXT_TURN_START: &str = "{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"text\":\"next\"}},\"_meta\":{\"promptIndex\":1,\"agentTimestampMs\":5000}}}\n";
+
+/// Replays Grok transcript records around one daemon retirement, mirroring
+/// `ControlKind::Retire`: save the continuation, export defensive terminal
+/// updates, then resume later records from the saved state. Returns Turn 1's
+/// merged metadata.
+fn replay_with_retirement(before: &str, after: &str) -> serde_json::Map<String, serde_json::Value> {
+    let temp = tempfile::tempdir().unwrap();
+    let updates_path = temp.path().join("updates.jsonl");
+    let events_path = temp.path().join("events.jsonl");
+    std::fs::write(&events_path, "").unwrap();
+    std::fs::write(&updates_path, before).unwrap();
+    let registry = Registry::default_agents();
+    let mut event = envelope(0, 0);
+    point_at(&mut event, &updates_path, &events_path);
+
+    let mut translator = registry.create("grok", "grok-session");
+    let mut ops = handle(&mut *translator, &event);
+    ops.extend(drain(translator.as_mut()));
+    translator.prepare_retirement();
+    let state = translator.save_state().unwrap();
+    ops.extend(translator.finalize(&ctx()).unwrap());
+
+    let mut translator = registry.create("grok", "grok-session");
+    translator.restore_state(&state).unwrap();
+    std::fs::write(&updates_path, format!("{before}{after}")).unwrap();
+    point_at(&mut event, &updates_path, &events_path);
+    event.ts_ms = 5_000;
+    ops.extend(handle(&mut *translator, &event));
+    ops.extend(drain(translator.as_mut()));
+    turn_one_metadata(&ops)
+}
+
+#[test]
+fn grok_completion_after_retirement_clears_the_incomplete_marker() {
+    for after in [
+        RETIRED_TURN_COMPLETED.to_string(),
+        // Starting the next turn must not re-mark the completed one.
+        format!("{RETIRED_TURN_COMPLETED}{NEXT_TURN_START}"),
+    ] {
+        let metadata = replay_with_retirement(RETIRED_TURN_START, &after);
+        assert_eq!(metadata["incomplete"], false, "{metadata:?}");
+        assert_eq!(metadata["close_reason"], "turn_completed", "{metadata:?}");
+    }
+}
+
+#[test]
+fn grok_turn_without_completion_after_retirement_stays_incomplete() {
+    for after in ["", NEXT_TURN_START] {
+        let metadata = replay_with_retirement(RETIRED_TURN_START, after);
+        assert_eq!(metadata["incomplete"], true, "{metadata:?}");
+    }
+}
+
+#[test]
+fn grok_turn_completed_before_retirement_is_not_marked_incomplete() {
+    let metadata =
+        replay_with_retirement(&format!("{RETIRED_TURN_START}{RETIRED_TURN_COMPLETED}"), "");
+    assert_eq!(metadata["close_reason"], "turn_completed", "{metadata:?}");
+    assert!(!metadata.contains_key("incomplete"), "{metadata:?}");
+}
+
+#[test]
+fn grok_completion_without_retirement_carries_no_incomplete_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let updates_path = temp.path().join("updates.jsonl");
+    let events_path = temp.path().join("events.jsonl");
+    std::fs::write(&events_path, "").unwrap();
+    std::fs::write(
+        &updates_path,
+        format!("{RETIRED_TURN_START}{RETIRED_TURN_COMPLETED}"),
+    )
+    .unwrap();
+    let mut event = envelope(0, 0);
+    point_at(&mut event, &updates_path, &events_path);
+    let mut translator = Registry::default_agents().create("grok", "grok-session");
+    let mut ops = handle(&mut *translator, &event);
+    ops.extend(translator.finalize(&ctx()).unwrap());
+    let metadata = turn_one_metadata(&ops);
+    assert_eq!(metadata["close_reason"], "turn_completed", "{metadata:?}");
+    assert!(!metadata.contains_key("incomplete"), "{metadata:?}");
+}
+
+/// Turn 1's metadata after applying every merge in order, as the backend does.
+fn turn_one_metadata(ops: &[SpanOp]) -> serde_json::Map<String, serde_json::Value> {
+    let turn = ops
+        .iter()
+        .find_map(|op| match op {
+            SpanOp::Insert(row) if row.name == "Turn 1" => Some(row.span_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut metadata = serde_json::Map::new();
+    for row in ops
+        .iter()
+        .map(SpanOp::row)
+        .filter(|row| row.span_id == turn)
+    {
+        if let Some(serde_json::Value::Object(update)) = &row.metadata {
+            metadata.extend(update.clone());
+        }
+    }
+    metadata
+}

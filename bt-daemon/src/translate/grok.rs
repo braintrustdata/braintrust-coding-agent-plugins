@@ -221,6 +221,10 @@ struct OpenTurn {
     user_input: BoundedOutput,
     user_input_dirty: bool,
     assistant_output: BoundedOutput,
+    /// Retirement saved this open turn before its defensive finalize marked
+    /// it incomplete. A native completion must clear that marker.
+    #[serde(default)]
+    retired_before_completion: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct TurnCompletion {
@@ -587,6 +591,7 @@ impl GrokTranslator {
                     user_input,
                     user_input_dirty: false,
                     assistant_output: BoundedOutput::default(),
+                    retired_before_completion: false,
                 });
             }
             "agent_thought_chunk" | "agent_message_chunk" => {
@@ -907,6 +912,11 @@ impl GrokTranslator {
                             json!({"observed": expected, "completed": actual}),
                         );
                     }
+                }
+                // Span metadata merges key by key, so the retirement
+                // finalize's `incomplete: true` survives unless overwritten.
+                if turn.retired_before_completion {
+                    metadata.insert("incomplete".into(), json!(false));
                 }
                 self.close_turn(
                     ts_ms,
@@ -1331,6 +1341,12 @@ impl AgentTranslator for GrokTranslator {
         }
         self.git.enrich_rows(self.cwd.as_deref(), &mut ops);
         Ok(Some(ops))
+    }
+
+    fn prepare_retirement(&mut self) {
+        if let Some(turn) = &mut self.current_turn {
+            turn.retired_before_completion = true;
+        }
     }
 
     fn finalize(&mut self, _ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
