@@ -79,7 +79,9 @@ fn row(
 
 /// Mount the three endpoints the SDK hits under `skip_login`.
 async fn mock_backend() -> MockServer {
-    let server = MockServer::start().await;
+    // The SDK caches project registrations by endpoint across clients. Use a
+    // fresh listener so tests do not inherit entries from Wiremock's server pool.
+    let server = MockServer::builder().start().await;
     Mock::given(method("GET"))
         .and(path("/version"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
