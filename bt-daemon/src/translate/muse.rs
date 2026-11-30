@@ -32,6 +32,10 @@ struct OpenOp {
     id: String,
     parents: Vec<String>,
     turn_span_id: Option<String>,
+    /// Retirement saved this open span before its defensive finalize marked
+    /// it interrupted. Its native completion must clear that error.
+    #[serde(default)]
+    retired: bool,
 }
 /// A completed span and the output it was completed with.
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,6 +66,10 @@ struct MuseTranslator {
     events: muse_events::Events,
     usage: UsageTracker,
     last_completed_turn: Option<String>,
+    /// Retirement saved the open root before finalize marked it interrupted.
+    /// The next root completion must clear that error.
+    #[serde(default)]
+    root_retired: bool,
     last_ts: i64,
     #[serde(skip, default = "GitMetadataCache::shared")]
     git: Arc<GitMetadataCache>,
@@ -86,6 +94,7 @@ impl MuseTranslator {
             events: muse_events::Events::default(),
             usage: UsageTracker::default(),
             last_completed_turn: None,
+            root_retired: false,
             last_ts: 0,
             git,
         }
@@ -160,6 +169,7 @@ impl MuseTranslator {
             end_ms: Some(ts),
             output,
             metrics,
+            clear_error: open.retired && error.is_none(),
             error,
             late_merge_key: Some(format!("muse:complete:{key}:{ts}")),
             ..Default::default()
@@ -221,6 +231,7 @@ impl MuseTranslator {
                 id: row.span_id.clone(),
                 parents: row.parent_span_ids.clone(),
                 turn_span_id: row.turn_span_id.clone(),
+                retired: false,
             },
         );
         vec![SpanOp::Insert(row)]
@@ -319,7 +330,10 @@ impl MuseTranslator {
                 options: &hook.body.options,
             })?);
         }
-        if let (false, Some(op)) = (closed.is_empty(), open) {
+        if let (false, Some(mut op)) = (closed.is_empty(), open) {
+            // Only the first completion after resume clears the defensive
+            // error; a later export completion must not clear a real one.
+            op.retired = false;
             self.closed_llms.insert(id.into());
             self.completed_llms
                 .insert(id.into(), Completed { op, output });
@@ -350,7 +364,10 @@ impl MuseTranslator {
             None,
             error.clone(),
         );
-        if let (false, Some(op)) = (out.is_empty(), open) {
+        if let (false, Some(mut op)) = (out.is_empty(), open) {
+            // Only the first completion after resume clears the defensive
+            // error; a later export completion must not clear a real one.
+            op.retired = false;
             self.completed_turns.insert(
                 id.into(),
                 Completed {
@@ -365,6 +382,7 @@ impl MuseTranslator {
                 root_span_id: self.effective_root_id.clone(),
                 output,
                 metrics: Some(serde_json::to_value(&self.usage.totals)?),
+                clear_error: std::mem::take(&mut self.root_retired) && error.is_none(),
                 error,
                 late_merge_key: Some(format!("muse:turn:{id}:{}", e.ts_ms)),
                 late_merge_version: Some(super::LateMergeVersion {
@@ -454,6 +472,7 @@ impl AgentTranslator for MuseTranslator {
             MuseEvent::SessionEnd(hook) => {
                 out.extend(self.close_all(e.ts_ms, Some("Interrupted before completion")));
                 if self.opened {
+                    let error = hook.body.outcome.error_message();
                     out.push(SpanOp::Merge(SpanRow {
                         span_id: self.root_id.clone(),
                         root_span_id: self.effective_root_id.clone(),
@@ -465,7 +484,8 @@ impl AgentTranslator for MuseTranslator {
                                 end_reason: &hook.body.reason,
                             })?)
                         },
-                        error: hook.body.outcome.error_message(),
+                        clear_error: std::mem::take(&mut self.root_retired) && error.is_none(),
+                        error,
                         metrics: Some(serde_json::to_value(&self.usage.totals)?),
                         late_merge_key: Some(format!("muse:session:end:{}", e.ts_ms)),
                         late_merge_version: Some(super::LateMergeVersion {
@@ -496,6 +516,17 @@ impl AgentTranslator for MuseTranslator {
         }
         self.git.enrich_rows(cwd.as_deref(), &mut out);
         Ok(out)
+    }
+    fn prepare_retirement(&mut self) {
+        for open in self
+            .llms
+            .values_mut()
+            .chain(self.turns.values_mut())
+            .chain(self.events.open_ops())
+        {
+            open.retired = true;
+        }
+        self.root_retired = self.opened;
     }
     fn finalize(&mut self, _ctx: &SessionCtx) -> Result<Vec<SpanOp>> {
         let mut out = self.close_all(self.last_ts, Some("Interrupted before completion"));
@@ -964,5 +995,241 @@ mod tests {
             .unwrap();
         assert!(ended.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.error.as_deref() == Some("Interrupted before completion"))));
         assert!(ended.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.error.as_deref() == Some("Session terminated abnormally"))));
+    }
+
+    const INTERRUPTED: &str = "Interrupted before completion";
+
+    fn feed(
+        translator: &mut Box<dyn AgentTranslator>,
+        events: &[(&str, Value, i64)],
+        ops: &mut Vec<SpanOp>,
+    ) {
+        for (name, payload, ts) in events {
+            ops.extend(
+                translator
+                    .handle(&event(name, payload.clone(), *ts), &context())
+                    .unwrap(),
+            );
+        }
+    }
+
+    /// Mirrors `ControlKind::Retire`: save the continuation, export the
+    /// defensive terminal updates, then resume later hooks from the saved
+    /// state. `strip` edits the saved state first, to model older state.
+    fn replay_with_retirement_and(
+        before: &[(&str, Value, i64)],
+        after: &[(&str, Value, i64)],
+        strip: impl Fn(&mut Value),
+    ) -> Vec<SpanOp> {
+        let registry = Registry::default_agents();
+        let mut ops = Vec::new();
+        let mut translator = registry.create("muse", "muse-fixture-session");
+        feed(&mut translator, before, &mut ops);
+        translator.prepare_retirement();
+        let mut state: Value =
+            serde_json::from_str(translator.save_state().unwrap().get()).unwrap();
+        strip(&mut state);
+        let state = serde_json::value::to_raw_value(&state).unwrap();
+        ops.extend(translator.finalize(&context()).unwrap());
+        let mut translator = registry.create("muse", "muse-fixture-session");
+        translator.restore_state(&state).unwrap();
+        feed(&mut translator, after, &mut ops);
+        ops
+    }
+
+    fn replay_with_retirement(
+        before: &[(&str, Value, i64)],
+        after: &[(&str, Value, i64)],
+    ) -> Vec<SpanOp> {
+        replay_with_retirement_and(before, after, |_| {})
+    }
+
+    /// Final error per span, applying merges the way the sink does: a set
+    /// error wins, `clear_error` writes null, otherwise the error is kept.
+    fn final_errors(ops: &[SpanOp]) -> HashMap<String, Option<String>> {
+        let mut errors = HashMap::new();
+        for op in ops {
+            match op {
+                SpanOp::Insert(row) => {
+                    errors.insert(row.span_id.clone(), row.error.clone());
+                }
+                SpanOp::Merge(row) => {
+                    let error = errors.entry(row.span_id.clone()).or_default();
+                    if row.error.is_some() {
+                        *error = row.error.clone();
+                    } else if row.clear_error {
+                        *error = None;
+                    }
+                }
+            }
+        }
+        errors
+    }
+
+    fn open_turn_and_llm() -> Vec<(&'static str, Value, i64)> {
+        vec![
+            (
+                "UserPromptSubmit",
+                json!({"turn_id":"t1","prompt":"long task"}),
+                10,
+            ),
+            ("PreLLMCall", json!({"turn_id":"t1","request_id":"r1"}), 11),
+        ]
+    }
+
+    fn completions() -> Vec<(&'static str, Value, i64)> {
+        vec![
+            (
+                "PostLLMCall",
+                json!({"turn_id":"t1","request_id":"r1","finish_reason":"stop","usage":{"input_tokens":3,"output_tokens":2}}),
+                40,
+            ),
+            (
+                "Stop",
+                json!({"turn_id":"t1","last_assistant_message":"done"}),
+                41,
+            ),
+        ]
+    }
+
+    /// Span ids as the registry-created translator derives them.
+    fn span(key: &str) -> String {
+        ids::span_id(&ids::session_namespace("muse", "muse-fixture-session"), key)
+    }
+
+    #[test]
+    fn completion_after_retirement_clears_defensive_errors() {
+        let ops = replay_with_retirement(&open_turn_and_llm(), &completions());
+        // Retirement must have marked all three before the completions.
+        for id in [span("llm:r1"), span("turn:t1"), span("root")] {
+            assert!(
+                ops.iter().any(|op| matches!(op, SpanOp::Merge(row)
+                    if row.span_id == id && row.error.as_deref() == Some(INTERRUPTED))),
+                "{id} was not marked by retirement"
+            );
+        }
+        let errors = final_errors(&ops);
+        assert_eq!(errors[&span("llm:r1")], None);
+        assert_eq!(errors[&span("turn:t1")], None);
+        assert_eq!(errors[&span("root")], None);
+    }
+
+    #[test]
+    fn compaction_completed_after_retirement_clears_its_defensive_error() {
+        let ops = replay_with_retirement(
+            &[
+                ("UserPromptSubmit", json!({"turn_id":"t1","prompt":"x"}), 10),
+                ("PreCompact", json!({"turn_id":"t1","trigger":"auto"}), 11),
+            ],
+            &[("PostCompact", json!({"turn_id":"t1","trigger":"auto"}), 40)],
+        );
+        let errors = final_errors(&ops);
+        assert_eq!(errors[&span("compact:t1:auto:11")], None);
+        // The turn never completed, so it stays interrupted.
+        assert_eq!(errors[&span("turn:t1")].as_deref(), Some(INTERRUPTED));
+    }
+
+    #[test]
+    fn retired_work_that_never_completes_keeps_its_errors() {
+        let errors = final_errors(&replay_with_retirement(&open_turn_and_llm(), &[]));
+        for id in [span("llm:r1"), span("turn:t1"), span("root")] {
+            assert_eq!(errors[&id].as_deref(), Some(INTERRUPTED), "{id}");
+        }
+
+        // A session that ends without completing the work interrupts it
+        // again. The root takes the session's own outcome, as it would
+        // without a retirement.
+        let errors = final_errors(&replay_with_retirement(
+            &open_turn_and_llm(),
+            &[("SessionEnd", json!({"reason":"other"}), 40)],
+        ));
+        assert_eq!(errors[&span("llm:r1")].as_deref(), Some(INTERRUPTED));
+        assert_eq!(errors[&span("turn:t1")].as_deref(), Some(INTERRUPTED));
+        assert_eq!(errors[&span("root")], None);
+    }
+
+    #[test]
+    fn failure_after_retirement_keeps_the_native_error() {
+        let errors = final_errors(&replay_with_retirement(
+            &open_turn_and_llm(),
+            &[
+                (
+                    "PostLLMCall",
+                    json!({"turn_id":"t1","request_id":"r1","status":"failed","error_details":"network unavailable"}),
+                    40,
+                ),
+                (
+                    "StopFailure",
+                    json!({"turn_id":"t1","error":"provider_error","error_details":"rate limited"}),
+                    41,
+                ),
+            ],
+        ));
+        let llm = errors[&span("llm:r1")].as_deref().unwrap();
+        assert_ne!(llm, INTERRUPTED);
+        assert_eq!(
+            errors[&span("turn:t1")].as_deref(),
+            Some("provider_error: rate limited")
+        );
+        assert_eq!(
+            errors[&span("root")].as_deref(),
+            Some("provider_error: rate limited")
+        );
+    }
+
+    #[test]
+    fn later_recompletion_does_not_clear_a_real_error_after_retirement() {
+        let errors = final_errors(&replay_with_retirement(
+            &open_turn_and_llm(),
+            &[
+                (
+                    "PostLLMCall",
+                    json!({"turn_id":"t1","request_id":"r1","status":"failed","error_details":"network unavailable","output_text_preview":"partial"}),
+                    40,
+                ),
+                // A richer completion of the same call reopens the span.
+                (
+                    "PostLLMCall",
+                    json!({"turn_id":"t1","request_id":"r1","output_text_preview":"partial, then more"}),
+                    41,
+                ),
+            ],
+        ));
+        let llm = errors[&span("llm:r1")].as_deref();
+        assert!(llm.is_some_and(|error| error != INTERRUPTED), "{llm:?}");
+    }
+
+    #[test]
+    fn completion_without_retirement_never_clears_errors() {
+        let mut translator = Registry::default_agents().create("muse", "muse-fixture-session");
+        let mut ops = Vec::new();
+        feed(&mut translator, &open_turn_and_llm(), &mut ops);
+        feed(&mut translator, &completions(), &mut ops);
+        feed(
+            &mut translator,
+            &[("SessionEnd", json!({"reason":"other"}), 50)],
+            &mut ops,
+        );
+        assert!(ops.iter().all(|op| !op.row().clear_error));
+    }
+
+    #[test]
+    fn state_saved_before_retirement_flags_still_restores() {
+        fn strip(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    map.remove("retired");
+                    map.remove("root_retired");
+                    map.values_mut().for_each(strip);
+                }
+                Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let ops = replay_with_retirement_and(&open_turn_and_llm(), &completions(), strip);
+        // Older state has no record of the retirement, so nothing is cleared.
+        assert!(ops.iter().all(|op| !op.row().clear_error));
+        let errors = final_errors(&ops);
+        assert_eq!(errors[&span("turn:t1")].as_deref(), Some(INTERRUPTED));
     }
 }

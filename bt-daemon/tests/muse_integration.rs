@@ -186,3 +186,64 @@ async fn muse_session_emits_traces() {
         "successful tool_calls must not become LLM errors"
     );
 }
+
+/// The daemon retires an idle session while Muse is still waiting on the
+/// model (no hooks fire and no tool is active). Retirement defensively marks
+/// the open turn, model call and root interrupted; the later completions must
+/// clear those errors instead of merging beside them.
+///
+/// Muse's rows wait in the live batch (`pipeline::live::WINDOW`, 30s) until
+/// turn end, and a session with undelivered rows is never idle-retired. The
+/// response is therefore delayed past that window, so this test takes ~40s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Muse Code 1.3+ installed; uses loopback inference and ingest"]
+async fn muse_turn_completed_after_session_retirement_has_no_error() {
+    let inference =
+        OpenAiMock::new(|_, _| MockReply::response(OpenAiTurn::text("MUSE_RETIRED_OK")))
+            .with_response_delay(0, std::time::Duration::from_secs(36));
+    let server = TestServer::start(inference.router()).await;
+    let world = AgentTestWorld::start_with_session_idle_timeout(Some(1)).await;
+    assert!(
+        world.uses_mock_inference() && world.uses_mock_ingest(),
+        "Muse test requires mock backends"
+    );
+    let muse = MuseAgent::new(&world, server.uri());
+    let output = muse
+        .run(&world, "Think for a while, then reply briefly.")
+        .await;
+    output.assert_success();
+    output.assert_contains("MUSE_RETIRED_OK");
+
+    // Fold each span's rows the way merges apply: a later `error` key,
+    // including an explicit null, replaces the earlier one.
+    let final_error = |rows: &[serde_json::Value], is_span: &dyn Fn(&serde_json::Value) -> bool| {
+        let span = rows.iter().find(|row| is_span(row))?["span_id"].clone();
+        let mut error = None;
+        for row in rows.iter().filter(|row| row["span_id"] == span) {
+            if let Some(value) = row.get("error") {
+                error = Some(value.clone());
+            }
+        }
+        error
+    };
+    let is_llm = |row: &serde_json::Value| row["span_attributes"]["type"] == "llm";
+    let is_turn = |row: &serde_json::Value| row["span_attributes"]["name"] == "Turn";
+    let is_root = |row: &serde_json::Value| row["span_attributes"]["name"] == "Muse Code";
+    let rows = world
+        .wait_for_trace_rows_matching(|rows| {
+            [
+                &is_llm as &dyn Fn(&serde_json::Value) -> bool,
+                &is_turn,
+                &is_root,
+            ]
+            .into_iter()
+            .all(|is_span| final_error(rows, is_span).is_some_and(|e| e.is_null()))
+        })
+        .await;
+    // Retirement must actually have marked the work before it completed.
+    assert!(
+        rows.iter()
+            .any(|row| row["error"] == "Interrupted before completion"),
+        "the session was not retired during the turn"
+    );
+}
