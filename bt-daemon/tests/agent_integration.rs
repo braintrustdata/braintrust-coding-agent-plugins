@@ -584,6 +584,62 @@ async fn pi_session_emits_traces() {
     }
 }
 
+/// The daemon retires an idle Pi session while the model is still generating
+/// (no hooks fire and no tool is active). Retirement defensively closes the
+/// open turn with "Interrupted before completion"; Pi's later `agent_end` must
+/// clear that error instead of leaving it beside the completed output.
+///
+/// Pi's rows wait in the live batch (`pipeline::live::WINDOW`, 30s) until
+/// turn end, and a session with undelivered rows is never idle-retired. The
+/// response is therefore delayed past that window, so this test takes ~40s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Pi 1.0.4+ and the packed Pi extension"]
+async fn pi_turn_completed_after_session_retirement_has_no_error() {
+    let inference = OpenAiMock::new(|_, _| MockReply::response(OpenAiTurn::text("PI_RETIRED_OK")))
+        .with_response_delay(0, std::time::Duration::from_secs(36));
+    let inference_server = TestServer::start(inference.router()).await;
+    let world = AgentTestWorld::start_with_session_idle_timeout(Some(1)).await;
+    if !world.uses_mock_inference() || !world.uses_mock_ingest() {
+        return;
+    }
+    let pi = PiAgent::new(&world);
+    let output = pi
+        .run(
+            &world,
+            PiRun::new("Think for a while, then reply briefly.")
+                .mock_inference(inference_server.uri()),
+        )
+        .await;
+    eprintln!("Pi output:\n{}", output.text());
+    output.assert_success();
+    output.assert_contains("PI_RETIRED_OK");
+
+    // Fold the turn's rows the way merges apply: a later `error` key,
+    // including an explicit null, replaces the earlier one.
+    let turn_error = |rows: &[Value]| {
+        let turn = rows
+            .iter()
+            .find(|row| row["span_attributes"]["name"] == "Turn 1")?["span_id"]
+            .clone();
+        let mut error = None;
+        for row in rows.iter().filter(|row| row["span_id"] == turn) {
+            if let Some(value) = row.get("error") {
+                error = Some(value.clone());
+            }
+        }
+        error
+    };
+    let rows = world
+        .wait_for_trace_rows_matching(|rows| turn_error(rows).is_some_and(|error| error.is_null()))
+        .await;
+    // Retirement must actually have marked the turn before it completed.
+    assert!(
+        rows.iter()
+            .any(|row| row["error"] == "Interrupted before completion"),
+        "the session was not retired during the turn: {rows:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Pi 1.0.4+ and the packed Pi extension"]
 async fn pi_codemode_traces_nested_tools_and_images() {
