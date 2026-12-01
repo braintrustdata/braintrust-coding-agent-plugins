@@ -40,6 +40,7 @@ mod setup;
 mod sink;
 mod span_processor;
 mod subprocess;
+mod system_trace_config;
 mod trace_command;
 mod trace_runtime;
 mod transcript_import;

@@ -132,6 +132,7 @@ impl Daemon {
                 bt_version: self.version.clone(),
                 config,
                 data_dir: self.data_dir.clone(),
+                mandatory_span_plugins: self.mandatory_span_plugins.clone(),
             },
             self.sink_factory.clone(),
         );

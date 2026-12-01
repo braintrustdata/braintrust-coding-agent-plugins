@@ -30,12 +30,14 @@ pub(crate) struct Consumer {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     config: watch::Sender<SessionConfig>,
     stop: Arc<Notify>,
+    mandatory_span_plugins: Vec<PathBuf>,
 }
 pub(crate) struct ConsumerOptions {
     pub source: String,
     pub session_id: String,
     pub version: String,
     pub data_dir: PathBuf,
+    pub mandatory_span_plugins: Vec<PathBuf>,
     pub route: SessionRoute,
     pub config: watch::Sender<SessionConfig>,
     pub counters: Arc<Counters>,
@@ -180,12 +182,18 @@ impl Consumer {
         options: ConsumerOptions,
     ) -> Arc<Self> {
         let config = options.config.clone();
+        config.send_modify(|current| {
+            current
+                .span_plugins
+                .splice(0..0, options.mandatory_span_plugins.iter().cloned());
+        });
         let mut settings = config.subscribe();
         let stop = Arc::new(Notify::new());
         let handle = Arc::new(Self {
             task: Mutex::new(None),
             config: config.clone(),
             stop: stop.clone(),
+            mandatory_span_plugins: options.mandatory_span_plugins.clone(),
         });
         let task = tokio::spawn(async move {
             let mut sink = None;
@@ -346,7 +354,10 @@ impl Consumer {
         *handle.task.lock() = Some(task);
         handle
     }
-    pub fn configure(&self, config: SessionConfig) {
+    pub fn configure(&self, mut config: SessionConfig) {
+        config
+            .span_plugins
+            .splice(0..0, self.mandatory_span_plugins.iter().cloned());
         self.config.send_if_modified(|current| {
             if serde_json::to_value(&*current).ok() == serde_json::to_value(&config).ok() {
                 return false;
@@ -438,6 +449,7 @@ mod tests {
             session_id: "test".into(),
             version: "test".into(),
             data_dir: dir.into(),
+            mandatory_span_plugins: Vec::new(),
             route: route.clone(),
             config: watch::channel(route.with_auth(BackendAuth {
                 token: "never-persist-this".into(),
@@ -500,6 +512,38 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn system_plugins_run_before_route_plugins_and_survive_reconfiguration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let redactor = tmp.path().join("redact.mjs");
+        let verify = tmp.path().join("verify.mjs");
+        std::fs::write(
+            &redactor,
+            "export default span => ({...span, name: 'redacted'})",
+        )
+        .unwrap();
+        std::fs::write(&verify, "export default span => { if (span.name !== 'redacted') throw new Error('not redacted'); return span; }").unwrap();
+        let route = SessionRoute {
+            span_plugins: vec![verify.clone()],
+            ..Default::default()
+        };
+        let record = Arc::new(Recording::default());
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.mandatory_span_plugins = vec![redactor.clone()];
+        stored(&journal).await;
+        let (consumer, progress, _) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| progress.completed() == 1).await;
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 1);
+        let mut replacement = consumer.config.borrow().clone();
+        replacement.span_plugins.clear();
+        consumer.configure(replacement);
+        assert_eq!(consumer.config.borrow().span_plugins, [redactor]);
+        consumer.shutdown().await;
+    }
+
     #[tokio::test]
     async fn transient_rejection_resubmits_consumed_batch_before_completing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -703,6 +747,68 @@ mod tests {
         // Restart with an ordinary channel between the durable source and the
         // same consumer. Historical failure gating belongs to the source.
         let opts = options(tmp.path(), &route, record.clone());
+        let subscription = Cursor::open(&journal, &route).await.unwrap().into_input(
+            opts.config.subscribe(),
+            opts.version.clone(),
+            opts.error.clone(),
+            opts.recovery.clone(),
+        );
+        let progress = subscription.progress;
+        let mut input = subscription.input;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let forward = tokio::spawn(async move {
+            while let Ok(Some(delivery)) = input.receive().await {
+                if tx.send(delivery).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let consumer = Consumer::spawn(Box::new(rx), opts);
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 0);
+        std::fs::write(&plugin, "export default span => span").unwrap();
+        wait_for(|| progress.completed() == 1).await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
+        assert!(journal
+            .head(&key)
+            .await
+            .unwrap()
+            .and_then(|head| head.failure)
+            .is_none());
+        consumer.shutdown().await;
+        forward.abort();
+        let _ = forward.await;
+        drop(journal);
+    }
+    #[tokio::test]
+    async fn system_plugin_failure_survives_restart_and_recovers_after_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin = tmp.path().join("plugin.mjs");
+        std::fs::write(&plugin, "export default () => {throw new Error('bad')}").unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        stored(&journal).await;
+        let route = SessionRoute::default();
+        let key = serde_json::to_string(&route).unwrap();
+        let record = Arc::new(Recording::default());
+        let mut initial = options(tmp.path(), &route, record.clone());
+        initial.mandatory_span_plugins = vec![plugin.clone()];
+        let (consumer, _progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), initial);
+        wait_for(|| error.lock().is_some()).await;
+        consumer.shutdown().await;
+        let evidence = journal
+            .head(&key)
+            .await
+            .unwrap()
+            .and_then(|head| head.failure)
+            .unwrap();
+        assert!(!evidence.contains("never-persist-this"));
+        // Restart with an ordinary channel between the durable source and the
+        // same consumer. Historical failure gating belongs to the source.
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.mandatory_span_plugins = vec![plugin.clone()];
         let subscription = Cursor::open(&journal, &route).await.unwrap().into_input(
             opts.config.subscribe(),
             opts.version.clone(),

@@ -133,6 +133,28 @@ destination, flush mode, and metadata. Setup saves a stable `route.auth.profile_
 production resolves and refreshes them through `bt`. `bt trace run` supplies a
 process-local settings overlay and never changes any of these files.
 
+### System-wide mandatory plugins
+
+Administrators can configure mandatory span plugins for all users, agents, projects,
+and invocations in `/etc/braintrust/trace.json` (macOS and Linux) or
+`%ProgramData%\Braintrust\trace.json` (Windows):
+
+```json
+{
+  "span_plugins": ["/opt/company/braintrust/redact.mjs"]
+}
+```
+
+Paths may be absolute or relative to this file. Mandatory plugins run first,
+followed by route plugins; project and invocation options cannot remove them.
+Protect the configuration and plugin files with system permissions. Each user must restart tracing
+with `bt trace stop` after the configuration changes. `bt trace doctor <agent>`
+shows the system configuration and mandatory plugins. An invalid or unreadable
+configuration prevents tracing from starting, and a plugin failure holds delivery.
+An absent file leaves existing behavior unchanged. This protects delivery through
+Braintrust tracing, not against a user who can bypass or replace the software.
+Raw events and translated operations are stored locally before plugins run.
+
 ### JavaScript span plugins
 
 `--plugin PATH` registers a synchronous ES module that transforms each
