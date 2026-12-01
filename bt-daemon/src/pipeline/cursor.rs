@@ -32,7 +32,8 @@ pub(crate) async fn reconfigure_held(
                 failure.condition,
                 super::recovery::Condition::Configuration { .. }
                     | super::recovery::Condition::Plugin { .. }
-            ) || !held.route.same_destination(&route)
+            ) || failure.is_legacy_binding_mismatch()
+                || !held.route.same_destination(&route)
             {
                 return None;
             }
@@ -359,11 +360,13 @@ impl Cursor {
                             None => return Err(error.into()),
                         },
                     };
+                    // Older daemons persisted binding mismatches as settings holds.
+                    // Recheck the binding below even if no settings changed.
                     if matches!(failure.boundary, Boundary::Completion)
                         && self.completed >= failure.through.unwrap_or(failure.position)
                     {
                         self.session.set_failure(&self.route, None).await?;
-                    } else {
+                    } else if !failure.is_legacy_binding_mismatch() {
                         *self.error.lock() = Some(failure.message());
                         *self.recovery.lock() = Some(failure.info(false));
                         if matches!(
@@ -386,7 +389,10 @@ impl Cursor {
                 if let Err(error) = self.session.bind(&self.route, config).await {
                     if error.downcast_ref::<BindingChanged>().is_some() {
                         let failure =
-                            Failure::legacy(error.to_string(), self.completed + 1, config);
+                            Failure::credentials(error.to_string(), 0).at(self.completed + 1);
+                        tracing::warn!(
+                            "trace delivery paused; restore the selected credentials for the original backend and organization"
+                        );
                         self.session
                             .set_failure(&self.route, Some(serde_json::to_string(&failure)?))
                             .await?;
