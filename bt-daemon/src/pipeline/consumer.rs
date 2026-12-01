@@ -243,7 +243,7 @@ impl Consumer {
             let mut record_retry = 0;
             let mut previous_policy = None;
             let mut deferred_replay: Option<Vec<super::live::SharedOp>> = None;
-            loop {
+            'consumer: loop {
                 let current_policy = policy.borrow_and_update().clone();
                 let current_digests = global_plugin_digests(&current_policy);
                 let current_revision = (current_policy.clone(), current_digests.clone());
@@ -308,7 +308,9 @@ impl Consumer {
                 if held.is_none() {
                     if let Some(ops) = deferred_replay.as_ref() {
                         let current = settings.borrow_and_update().clone();
-                        let result = async {
+                        let result = tokio::select! {
+                          _ = stop.notified() => break,
+                          result = async {
                             if sink.is_none() {
                                 sink = Some(options.sink(&current).await?);
                             }
@@ -321,16 +323,29 @@ impl Consumer {
                                 current_policy.clone(),
                                 current_digests.clone(),
                             );
-                            routing.emit_shared(ops).await?;
+                            let count = routing.emit_shared(ops).await?;
+                            options.counters.spans_emitted.fetch_add(count, Ordering::Relaxed);
                             routing.flush().await?;
                             Ok::<(), anyhow::Error>(())
-                        }
-                        .await;
+                          } => result,
+                        };
                         if let Err(error) = result {
                             if error.is::<crate::span_processor::StopTracing>() {
-                                while let Err(error) = input.detach().await {
-                                    *options.error.lock() = Some(error.to_string());
-                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                loop {
+                                    let result = tokio::select! {
+                                        _ = stop.notified() => break 'consumer,
+                                        result = input.detach() => result,
+                                    };
+                                    match result {
+                                        Ok(()) => break,
+                                        Err(error) => {
+                                            *options.error.lock() = Some(error.to_string())
+                                        }
+                                    }
+                                    tokio::select! {
+                                        _ = stop.notified() => break 'consumer,
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                                    }
                                 }
                                 *options.error.lock() = None;
                                 pending.clear();
@@ -346,10 +361,11 @@ impl Consumer {
                         *options.recovery.lock() = None;
                         recorded = None;
                         attempts = 0;
-                        match options
-                            .finish(&mut pending, &mut sink, &current, attempts, Work::Flush)
-                            .await
-                        {
+                        let finished = tokio::select! {
+                            _ = stop.notified() => break,
+                            result = options.finish(&mut pending, &mut sink, &current, attempts, Work::Flush) => result,
+                        };
+                        match finished {
                             Ok(_) => {}
                             Err(failure) => held = Some(failure),
                         }
@@ -584,6 +600,56 @@ mod tests {
         defer_until: AtomicU64,
     }
     struct Factory(Arc<Recording>);
+
+    struct ReplayFactory {
+        creations: AtomicU64,
+        ready: Arc<Notify>,
+        entered: Arc<Notify>,
+        block: bool,
+    }
+    struct ReplaySink {
+        initial: bool,
+        ready: Arc<Notify>,
+        entered: Arc<Notify>,
+        block: bool,
+    }
+    impl SinkFactory for ReplayFactory {
+        fn create(&self, _: &str, _: &str) -> anyhow::Result<Box<dyn Sink>> {
+            Ok(Box::new(ReplaySink {
+                initial: self.creations.fetch_add(1, Ordering::SeqCst) == 0,
+                ready: self.ready.clone(),
+                entered: self.entered.clone(),
+                block: self.block,
+            }))
+        }
+    }
+    #[async_trait::async_trait]
+    impl Sink for ReplaySink {
+        async fn emit(&mut self, _ops: &[SpanOp]) -> anyhow::Result<u64> {
+            Ok(u64::from(!self.initial))
+        }
+        async fn flush(&mut self) -> anyhow::Result<()> {
+            if self.initial {
+                self.ready.notify_one();
+            } else {
+                self.entered.notify_one();
+                if self.block {
+                    std::future::pending::<()>().await;
+                }
+            }
+            Ok(())
+        }
+        fn has_pending_delivery(&self) -> bool {
+            self.initial
+        }
+        fn pending_delivery_span_ids(&self) -> Option<Vec<String>> {
+            Some(if self.initial {
+                vec!["one".into()]
+            } else {
+                Vec::new()
+            })
+        }
+    }
     struct CheckedSink {
         record: Arc<Recording>,
         pending: u64,
@@ -1102,6 +1168,56 @@ mod tests {
         assert_eq!(record.submitted.load(Ordering::SeqCst), 129);
         assert_eq!(record.accepted.load(Ordering::SeqCst), 129);
         assert_eq!(progress.pending(), 0);
+        consumer.shutdown().await;
+    }
+
+    async fn setup_deferred_replay(
+        block: bool,
+    ) -> (tempfile::TempDir, Arc<Consumer>, Arc<Notify>, Arc<Counters>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        stored(&journal).await;
+        let route = SessionRoute::default();
+        let mut opts = options(tmp.path(), &route, Arc::new(Recording::default()));
+        let (policy, receiver) =
+            watch::channel(crate::system_trace_config::Policy::Valid(Vec::new()));
+        opts.system_policy = receiver;
+        let ready = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let counters = opts.counters.clone();
+        opts.factory = Arc::new(ReplayFactory {
+            creations: AtomicU64::new(0),
+            ready: ready.clone(),
+            entered: entered.clone(),
+            block,
+        });
+        let (consumer, _, _) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified())
+            .await
+            .unwrap();
+        let plugin = tmp.path().join("plugin.mjs");
+        std::fs::write(&plugin, "export default span => span").unwrap();
+        policy.send_replace(crate::system_trace_config::Policy::Valid(vec![plugin]));
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        (tmp, consumer, entered, counters)
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_stalled_deferred_replay() {
+        let (_tmp, consumer, _entered, _) = setup_deferred_replay(true).await;
+        tokio::time::timeout(std::time::Duration::from_secs(4), consumer.shutdown())
+            .await
+            .expect("shutdown must not wait for the backend");
+    }
+
+    #[tokio::test]
+    async fn counts_rows_emitted_during_deferred_replay() {
+        let (_tmp, consumer, _entered, counters) = setup_deferred_replay(false).await;
+        wait_for(|| counters.spans_emitted.load(Ordering::SeqCst) == 1).await;
         consumer.shutdown().await;
     }
 
