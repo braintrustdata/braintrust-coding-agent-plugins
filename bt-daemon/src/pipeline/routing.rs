@@ -15,7 +15,22 @@ use tokio::sync::{mpsc, oneshot};
 struct Request {
     config: SessionConfig,
     operation: Operation,
+    policy_guard: Option<PolicyGuard>,
     reply: oneshot::Sender<Response>,
+}
+
+#[derive(Clone)]
+struct PolicyGuard {
+    receiver: tokio::sync::watch::Receiver<crate::system_trace_config::Policy>,
+    policy: crate::system_trace_config::Policy,
+    digests: Vec<Option<[u8; 32]>>,
+}
+
+impl PolicyGuard {
+    fn changed(&self) -> bool {
+        *self.receiver.borrow() != self.policy
+            || super::consumer::global_plugin_digests(&self.policy) != self.digests
+    }
 }
 struct Response {
     result: anyhow::Result<u64>,
@@ -35,6 +50,7 @@ pub(crate) struct RoutingSink {
     tx: mpsc::Sender<Delivery<Request>>,
     task: tokio::task::JoinHandle<()>,
     config: Option<SessionConfig>,
+    policy_guard: Option<PolicyGuard>,
     pending: bool,
     permalink: Option<String>,
 }
@@ -57,6 +73,7 @@ impl RoutingSink {
                 let request = delivery.value();
                 let (result, state) = match &request.operation {
                     Operation::Emit(ops) => {
+                        let was_stopped = stopped;
                         let mut ops = ops.clone();
                         prepare.apply_shared(&mut ops, &request.config);
                         plugins.configure(&request.config.span_plugins);
@@ -113,6 +130,37 @@ impl RoutingSink {
                             }
                         }
                         super::prepare::unique_tags(&mut prepared);
+                        if request
+                            .policy_guard
+                            .as_ref()
+                            .is_some_and(PolicyGuard::changed)
+                        {
+                            stopped = was_stopped;
+                            let request = match delivery.into_completed().await {
+                                Ok(request) => request,
+                                Err(failed) => {
+                                    *last_error.lock() = Some(format!(
+                                        "routing completion failed: {}",
+                                        failed.error
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let state = submission.state();
+                            let _ = request.reply.send(Response {
+                                result: Err(anyhow::Error::new(RouteFailure {
+                                    cause: anyhow::anyhow!(
+                                        "global tracing policy changed during processing"
+                                    ),
+                                    retry: RetryCondition::Transient,
+                                    emitted: 0,
+                                    report: false,
+                                })),
+                                pending: state.pending,
+                                permalink: state.permalink,
+                            });
+                            continue;
+                        }
                         let submit_input = SubmissionInput {
                             config: request.config.clone(),
                             operation: Operation::Emit(prepared),
@@ -198,9 +246,23 @@ impl RoutingSink {
             tx,
             task,
             config: None,
+            policy_guard: None,
             pending: false,
             permalink: None,
         }
+    }
+
+    pub fn guard_policy(
+        &mut self,
+        receiver: tokio::sync::watch::Receiver<crate::system_trace_config::Policy>,
+        policy: crate::system_trace_config::Policy,
+        digests: Vec<Option<[u8; 32]>>,
+    ) {
+        self.policy_guard = Some(PolicyGuard {
+            receiver,
+            policy,
+            digests,
+        });
     }
 
     pub async fn shutdown(self) {
@@ -226,6 +288,7 @@ impl RoutingSink {
         let delivery = Delivery::new(operation, Forward).map(|operation| Request {
             config,
             operation,
+            policy_guard: self.policy_guard.clone(),
             reply,
         });
         // Retain ownership on a failed send; no upstream completion is implied.
@@ -289,6 +352,48 @@ mod tests {
         async fn flush(&mut self) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn changed_global_plugin_is_not_submitted_to_sink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin = tmp.path().join("global.mjs");
+        std::fs::write(&plugin, "export default span => span;").unwrap();
+        let policy = crate::system_trace_config::Policy::Valid(vec![plugin.clone()]);
+        let digests = super::super::consumer::global_plugin_digests(&policy);
+        let (_sender, receiver) = tokio::sync::watch::channel(policy.clone());
+        let emitted = Arc::new(AtomicU64::new(0));
+        let mut sink = RoutingSink::spawn(
+            Box::new(CountingSink(emitted.clone())),
+            "debug".into(),
+            "session".into(),
+            tmp.path().into(),
+            Arc::new(Mutex::new(None)),
+        );
+        let config = SessionRoute {
+            span_plugins: vec![plugin.clone()],
+            ..Default::default()
+        }
+        .with_auth(BackendAuth {
+            token: "test".into(),
+            api_url: None,
+            app_url: None,
+            org_name: None,
+            org_id: None,
+        });
+        sink.configure(&config);
+        sink.guard_policy(receiver, policy, digests);
+        std::fs::write(
+            &plugin,
+            "export default span => ({ ...span, name: 'new' });",
+        )
+        .unwrap();
+        assert!(sink
+            .emit(&[SpanOp::Insert(SpanRow::default())])
+            .await
+            .is_err());
+        assert_eq!(emitted.load(Ordering::SeqCst), 0);
+        sink.shutdown().await;
     }
 
     #[tokio::test]

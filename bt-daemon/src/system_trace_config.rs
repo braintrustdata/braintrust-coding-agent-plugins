@@ -208,6 +208,11 @@ fn policy_locations(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
     }
 }
 
+fn read_watched_policy(path: &Path, locations: &[PathBuf]) -> anyhow::Result<Option<Policy>> {
+    let policy = Policy::read(path);
+    Ok((policy_locations(path)? == locations).then_some(policy))
+}
+
 pub(crate) fn watch(path: PathBuf) -> tokio::sync::watch::Receiver<Policy> {
     use notify::{RecursiveMode, Watcher};
 
@@ -291,9 +296,20 @@ pub(crate) fn watch(path: PathBuf) -> tokio::sync::watch::Receiver<Policy> {
                         Some("system tracing configuration has no parent directory".into());
                 }
                 let failed = watch_error.is_some();
+                // A symlink can be retargeted after resolving its locations but
+                // before installing the corresponding watches. Do not publish a
+                // policy read from an unwatched target.
                 let next = match watch_error {
                     Some(error) => Policy::Invalid(error),
-                    None => Policy::read(&path),
+                    None => match read_watched_policy(&path, &locations) {
+                        Ok(Some(policy)) => policy,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            sender.send_replace(Policy::Invalid(format!("{error:#}")));
+                            tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
+                            continue 'restart;
+                        }
+                    },
                 };
                 sender.send_if_modified(|current| {
                     if *current == next {
@@ -364,6 +380,33 @@ pub(crate) fn fixed(plugins: Vec<PathBuf>) -> tokio::sync::watch::Receiver<Polic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_policy_read_after_symlink_retarget_during_watch_setup() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("trace.json"), "{}").unwrap();
+        std::fs::write(second.join("trace.json"), "{}").unwrap();
+        let link = tmp.path().join("config");
+        symlink(&first, &link).unwrap();
+        let path = link.join("trace.json");
+        let old_locations = policy_locations(&path).unwrap();
+        let replacement = tmp.path().join("replacement");
+        symlink(&second, &replacement).unwrap();
+        std::fs::rename(replacement, &link).unwrap();
+
+        assert_eq!(read_watched_policy(&path, &old_locations).unwrap(), None);
+        let current_locations = policy_locations(&path).unwrap();
+        assert_eq!(
+            read_watched_policy(&path, &current_locations).unwrap(),
+            Some(Policy::Valid(Vec::new()))
+        );
+    }
     #[tokio::test]
     async fn watches_new_directories_and_atomic_file_replacements() {
         let tmp = tempfile::tempdir().unwrap();

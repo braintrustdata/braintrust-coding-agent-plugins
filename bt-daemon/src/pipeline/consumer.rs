@@ -177,7 +177,9 @@ impl ConsumerOptions {
     }
 }
 
-fn global_plugin_digests(policy: &crate::system_trace_config::Policy) -> Vec<Option<[u8; 32]>> {
+pub(super) fn global_plugin_digests(
+    policy: &crate::system_trace_config::Policy,
+) -> Vec<Option<[u8; 32]>> {
     match policy {
         crate::system_trace_config::Policy::Valid(plugins) => plugins
             .iter()
@@ -410,6 +412,11 @@ impl Consumer {
                             )
                         })?;
                         routing.configure(&current);
+                        routing.guard_policy(
+                            policy.clone(),
+                            current_policy.clone(),
+                            current_digests.clone(),
+                        );
                         match routing.emit_shared(ops).await {
                             Err(error) if error.is::<crate::span_processor::StopTracing>() => {
                                 // Never resubmit after the signal, including when

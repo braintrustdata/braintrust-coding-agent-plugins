@@ -97,7 +97,7 @@ impl Submission {
         Self { sink }
     }
 
-    fn state(&self) -> State {
+    pub(super) fn state(&self) -> State {
         State {
             pending: self.sink.has_pending_delivery(),
             permalink: self.sink.permalink(),
