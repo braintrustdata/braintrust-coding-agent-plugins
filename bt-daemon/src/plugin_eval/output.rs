@@ -21,6 +21,9 @@ pub struct EvalSyncSummary {
     pub traces_imported: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Transcripts whose import failed; their sandboxes are kept for a retry.
+    #[serde(skip)]
+    pub(crate) failed_transcripts: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]

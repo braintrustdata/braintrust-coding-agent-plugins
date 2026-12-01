@@ -87,10 +87,7 @@ impl<'a> SyncPlan<'a> {
     }
 
     fn plugin_name(&self) -> &str {
-        self.result
-            .plugin()
-            .map(|plugin| plugin.name.as_str())
-            .unwrap_or(DEFAULT_PREFIX)
+        self.result.plugin_name().unwrap_or(DEFAULT_PREFIX)
     }
 
     pub fn dataset_name(&self) -> Option<String> {
@@ -192,7 +189,7 @@ impl<'a> SyncPlan<'a> {
                     input: CaseInput::of(case),
                     metadata: Namespaced {
                         claude_plugin_eval: CaseMetadata {
-                            case: &case.name,
+                            case: case.name(),
                             case_dir: case.dir.as_deref(),
                             max_turns: case.max_turns,
                             timeout_seconds: case.timeout_seconds,
@@ -269,7 +266,7 @@ impl<'a> SyncPlan<'a> {
                 scores: BTreeMap::new(),
                 metadata: Some(Namespaced {
                     claude_plugin_eval: RunMetadata {
-                        case: &case.name,
+                        case: case.name(),
                         case_dir: case.dir.as_deref(),
                         run_index: index,
                         passed: run.passed,
@@ -326,13 +323,13 @@ impl<'a> SyncPlan<'a> {
                 )?);
             }
             for grader in &run.graders {
-                let Some(passed) = grader.passed else {
+                let (Some(name), Some(passed)) = (grader.name.as_deref(), grader.passed) else {
                     continue;
                 };
                 rows.push(score(
-                    &format!("grader{SEP}{}", grader.name),
-                    &grader.name,
-                    case.grader(&grader.name),
+                    &format!("grader{SEP}{name}"),
+                    name,
+                    case.grader(name),
                     serde_json::to_value(grader)?,
                     f64::from(u8::from(passed)),
                 )?);
@@ -460,7 +457,7 @@ struct CaseInput<'a> {
 impl<'a> CaseInput<'a> {
     fn of(case: &'a Case) -> Self {
         Self {
-            case: &case.name,
+            case: case.name(),
             prompt: case.prompt_markdown.as_deref(),
         }
     }

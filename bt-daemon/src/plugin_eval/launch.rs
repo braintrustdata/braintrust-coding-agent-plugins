@@ -5,7 +5,8 @@ use super::claude_result::RESULT_FILE_NAME;
 use crate::managed_run::ManagedRun;
 use crate::{env, subprocess};
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// How an eval invocation was adjusted, and where its results land.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,15 +20,29 @@ pub(crate) struct EvalInvocation {
     pub owns_sandboxes: bool,
 }
 
+/// Whether `claude plugin eval` arguments run a suite that produces results.
+/// Authoring (`init`) and help invocations do not.
+pub(crate) fn runs_suite(args: &[OsString]) -> bool {
+    !(args.first().is_some_and(|arg| arg == "init")
+        || args.iter().any(|arg| arg == "--help" || arg == "-h"))
+}
+
+/// A result file's modification time, if it exists. A result is new only if
+/// this changed across the invocation, so a stale result left in a reused
+/// `--output-dir` is never synced.
+pub(crate) fn result_stamp(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
 impl EvalInvocation {
     /// Add `--keep-temp` so each run's native transcript survives the suite,
     /// and `--output-dir` when the user did not choose where results go.
     /// Authoring (`init`) and help invocations pass through unchanged. The
     /// plugin trust prompt is never answered on the user's behalf.
     pub fn new(user_args: Vec<OsString>, default_output_dir: impl FnOnce() -> PathBuf) -> Self {
-        let passthrough = user_args.first().is_some_and(|arg| arg == "init")
-            || user_args.iter().any(|arg| arg == "--help" || arg == "-h");
-        if passthrough {
+        if !runs_suite(&user_args) {
             return Self {
                 args: user_args,
                 result_file: None,
@@ -156,6 +171,10 @@ mod tests {
     #[test]
     fn authoring_and_help_pass_through() {
         for user in [args(&["init", "--bare", "case"]), args(&["--help"])] {
+            assert!(
+                !runs_suite(&user),
+                "{user:?} needs no Braintrust destination"
+            );
             let invocation = EvalInvocation::new(user.clone(), || unreachable!());
             assert_eq!(invocation.args, user);
             assert_eq!(invocation.result_file, None);

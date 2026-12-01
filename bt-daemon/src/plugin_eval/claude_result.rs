@@ -31,6 +31,10 @@ pub(crate) struct EvalResult {
     #[serde(default)]
     pub cases: Vec<Case>,
     pub aggregates: Option<SuiteAggregates>,
+    /// Cases dropped while parsing because they have neither a name nor a
+    /// directory to identify them.
+    #[serde(skip)]
+    pub skipped_cases: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -47,7 +51,8 @@ pub(crate) struct Suite {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct SuitePlugin {
-    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
 }
@@ -70,7 +75,7 @@ pub(crate) struct SuiteAggregates {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Case {
-    pub name: String,
+    name: Option<String>,
     /// The case directory relative to the plugin, such as `evals/greets`.
     pub dir: Option<String>,
     pub prompt_markdown: Option<String>,
@@ -85,19 +90,37 @@ pub(crate) struct Case {
 
 impl Case {
     /// The stable identity of a case within its suite. Directory names are
-    /// unique; display names repeat across nested groups.
+    /// unique; display names repeat across nested groups. Parsing drops cases
+    /// that have neither.
     pub fn key(&self) -> &str {
-        self.dir.as_deref().unwrap_or(&self.name)
+        self.dir
+            .as_deref()
+            .or(self.name.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub fn name(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.dir.as_deref())
+            .unwrap_or_default()
+    }
+
+    fn is_identified(&self) -> bool {
+        self.dir.is_some() || self.name.is_some()
     }
 
     pub fn grader(&self, name: &str) -> Option<&GraderDefinition> {
-        self.graders.iter().find(|grader| grader.name == name)
+        self.graders
+            .iter()
+            .find(|grader| grader.name.as_deref() == Some(name))
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct GraderDefinition {
-    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,8 +198,9 @@ impl Aborted {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(crate) struct GraderResult {
+    /// Verdicts without a name cannot be matched to a score and are skipped.
     #[serde(skip_serializing)]
-    pub name: String,
+    pub name: Option<String>,
     pub passed: Option<bool>,
     /// Whether the verdict counts toward the run score. Claude Code excludes
     /// plugin-fired indicators, such as `tool_used: Skill`, in two-arm runs.
@@ -194,14 +218,19 @@ pub(crate) struct GraderResult {
 
 impl EvalResult {
     pub fn parse(bytes: &[u8], path: &Path) -> anyhow::Result<Self> {
-        let result: Self = serde_json::from_slice(bytes).map_err(|error| {
+        let mut result: Self = serde_json::from_slice(bytes).map_err(|error| {
             anyhow::anyhow!(
                 "{} is not a claude plugin eval result: {error}",
                 path.display()
             )
         })?;
         match result.schema_version {
-            Some(SUPPORTED_SCHEMA_VERSION) => Ok(result),
+            Some(SUPPORTED_SCHEMA_VERSION) => {
+                let total = result.cases.len();
+                result.cases.retain(Case::is_identified);
+                result.skipped_cases = total - result.cases.len();
+                Ok(result)
+            }
             Some(version) => anyhow::bail!(
                 "{} has unsupported claude plugin eval schemaVersion {version}; expected {SUPPORTED_SCHEMA_VERSION}",
                 path.display()
@@ -228,7 +257,11 @@ impl EvalResult {
 
     /// The plugin under test, when the suite resolved one.
     pub fn plugin(&self) -> Option<&SuitePlugin> {
-        self.suite.as_ref().and_then(|suite| suite.plugins.first())
+        self.suite.as_ref()?.plugins.first()
+    }
+
+    pub fn plugin_name(&self) -> Option<&str> {
+        self.plugin()?.name.as_deref()
     }
 
     pub fn model_override(&self) -> Option<&str> {

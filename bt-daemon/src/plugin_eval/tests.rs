@@ -5,6 +5,7 @@
 )]
 
 use super::claude_result::{Arm, EvalResult};
+use super::output::EvalSyncSummary;
 use super::plan::{PlanOptions, RunArtifacts, SyncPlan, RUN_SCORE};
 use super::{sandbox, sync};
 use serde_json::{json, Map, Value};
@@ -33,6 +34,85 @@ fn rejects_other_schema_versions() {
         .to_string();
     assert!(error.contains("unsupported"), "{error}");
     assert!(EvalResult::parse(br#"{"cases":[]}"#, Path::new("r.json")).is_err());
+}
+
+#[test]
+fn entries_without_names_are_skipped_instead_of_rejecting_the_result() {
+    let document = json!({
+        "schemaVersion": 1,
+        "suite": {"plugins": [{"version": "1.0.0"}]},
+        "cases": [
+            {"graders": []},
+            {"dir": "evals/only-dir", "arms": {"with": [{"score": 1, "graders": [
+                {"passed": true},
+                {"name": "named", "passed": true}
+            ]}]}}
+        ]
+    });
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let result = EvalResult::parse(&bytes, Path::new("r.json")).unwrap();
+    assert_eq!(result.skipped_cases, 1);
+    assert_eq!(result.cases[0].name(), "evals/only-dir");
+    let options = PlanOptions::default();
+    let plan = SyncPlan::new(&result, &options, &bytes);
+    assert!(plan
+        .experiment_name(Arm::WithPlugin)
+        .starts_with("claude-plugin-eval · "));
+    let rows = plan
+        .experiment_rows(Arm::WithPlugin, "exp", None, &BTreeMap::new())
+        .unwrap();
+    // The root, its run score, and the one named verdict.
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows_named(&rows, "named").len(), 1);
+}
+
+#[test]
+fn sandboxes_are_kept_when_their_traces_were_not_imported() {
+    // Both sit directly in a temp root, so either could be deleted.
+    let sandbox = || {
+        let root = tempfile::Builder::new()
+            .prefix("e-")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap()
+            .keep();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        root
+    };
+    let imported = sandbox();
+    let failed = sandbox();
+    let mut result = fixture();
+    result.cases[0].arms.with[0].trace_path = Some(imported.join("out/trace.jsonl"));
+    result.cases[1].arms.with[0].trace_path = Some(failed.join("out/trace.jsonl"));
+    let document = (result, PathBuf::from("aggregate-result.json"), Vec::new());
+    let summary = || EvalSyncSummary {
+        results_path: PathBuf::new(),
+        partial: false,
+        project_id: String::new(),
+        project_name: None,
+        dataset: None,
+        experiments: Vec::new(),
+        rows: 0,
+        traces_imported: 1,
+        warnings: Vec::new(),
+        failed_transcripts: vec![failed.join("config/projects/p/s.jsonl")],
+    };
+
+    let mut failed_sync: anyhow::Result<EvalSyncSummary> = Err(anyhow::anyhow!("offline"));
+    super::clean_up_sandboxes(&document, &mut failed_sync);
+    assert!(
+        imported.exists() && failed.exists(),
+        "a failed sync keeps every sandbox"
+    );
+
+    let mut synced = Ok(summary());
+    super::clean_up_sandboxes(&document, &mut synced);
+    assert!(!imported.exists());
+    assert!(failed.exists());
+    let warnings = synced.unwrap().warnings;
+    assert!(
+        warnings[0].contains("--from aggregate-result.json"),
+        "{warnings:?}"
+    );
 }
 
 #[test]

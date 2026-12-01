@@ -129,6 +129,12 @@ pub(crate) async fn sync_result(
     }
 
     let mut warnings = Vec::new();
+    if plan.result.skipped_cases > 0 {
+        warnings.push(format!(
+            "skipped {} case(s) without a name or directory",
+            plan.result.skipped_cases
+        ));
+    }
     let mut unavailable = artifacts
         .values()
         .filter_map(|found| found.transcript.as_ref().err());
@@ -143,14 +149,18 @@ pub(crate) async fn sync_result(
         .map(|(experiment_id, root, transcript)| {
             import_run_trace(&target, experiment_id, root, transcript)
         })
-        .buffer_unordered(CONCURRENT_IMPORTS)
+        .buffered(CONCURRENT_IMPORTS)
         .collect::<Vec<_>>()
         .await;
     let mut imported = 0;
-    for result in imports {
+    let mut failed_transcripts = Vec::new();
+    for ((_, _, transcript), result) in traces.iter().zip(imports) {
         match result {
             Ok(()) => imported += 1,
-            Err(error) => warnings.push(format!("{error:#}")),
+            Err(error) => {
+                warnings.push(format!("{error:#}"));
+                failed_transcripts.push(transcript.clone());
+            }
         }
     }
 
@@ -167,6 +177,7 @@ pub(crate) async fn sync_result(
         rows,
         traces_imported: imported,
         warnings,
+        failed_transcripts,
     })
 }
 

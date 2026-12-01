@@ -33,6 +33,10 @@ impl RunSandbox {
         })
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The run's native Claude Code transcript.
     pub fn transcript(&self, session_id: &str) -> anyhow::Result<PathBuf> {
         crate::transcript_import::find_in_config(
