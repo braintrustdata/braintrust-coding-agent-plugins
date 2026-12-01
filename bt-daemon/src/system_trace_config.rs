@@ -14,28 +14,51 @@ pub(crate) fn path() -> anyhow::Result<PathBuf> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
-        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+        };
         use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+        // COM initialization is thread-local; an existing apartment may use
+        // a different model, in which case it is already initialized.
+        let init = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+        anyhow::ensure!(
+            init >= 0 || init == RPC_E_CHANGED_MODE,
+            "cannot initialize COM (Windows error {init:#x})"
+        );
         let mut raw = std::ptr::null_mut();
         // Windows allocates the returned UTF-16 string with CoTaskMemAlloc.
         let status = unsafe {
             SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut raw)
         };
-        anyhow::ensure!(
-            status >= 0 && !raw.is_null(),
-            "cannot resolve system tracing configuration directory (Windows error {status:#x})"
-        );
-        let mut len = 0;
-        unsafe {
-            while *raw.add(len) != 0 {
-                len += 1;
+        let result = if status >= 0 && !raw.is_null() {
+            let mut len = 0;
+            unsafe {
+                while *raw.add(len) != 0 {
+                    len += 1;
+                }
+                Ok(
+                    PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
+                        raw, len,
+                    )))
+                    .join("Braintrust")
+                    .join("trace.json"),
+                )
             }
-            let path = PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
-                raw, len,
-            )));
-            CoTaskMemFree(raw.cast());
-            Ok(path.join("Braintrust").join("trace.json"))
+        } else {
+            Err(anyhow::anyhow!(
+                "cannot resolve system tracing configuration directory (Windows error {status:#x})"
+            ))
+        };
+        unsafe {
+            if !raw.is_null() {
+                CoTaskMemFree(raw.cast());
+            }
+            if init >= 0 {
+                CoUninitialize();
+            }
         }
+        result
     }
     #[cfg(not(windows))]
     {
@@ -45,7 +68,7 @@ pub(crate) fn path() -> anyhow::Result<PathBuf> {
 
 impl SystemTraceConfig {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let raw = match std::fs::read(path) {
+        let raw = match crate::regular_file::read(path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 for entry in path.ancestors() {
@@ -123,6 +146,63 @@ fn canonical_location(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+// Keep each link entry as well as its target: an intermediate symlink can be
+// retargeted independently of the final file, including while it is missing.
+fn policy_locations(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut locations = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut current = path.to_path_buf();
+    loop {
+        anyhow::ensure!(
+            visited.len() < 40 && visited.insert(current.clone()),
+            "cyclic system tracing configuration symlink at {}",
+            current.display()
+        );
+        let mut link = None;
+        for entry in current.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            match std::fs::symlink_metadata(entry) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    link = Some(entry.to_path_buf());
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("inspect system tracing configuration {}", entry.display())
+                    })
+                }
+            }
+        }
+        let Some(link) = link else {
+            let entry = current
+                .parent()
+                .map(|parent| {
+                    canonical_location(parent).join(current.file_name().unwrap_or_default())
+                })
+                .unwrap_or(current);
+            locations.push(entry);
+            return Ok(locations);
+        };
+        let entry = link
+            .parent()
+            .map(|parent| canonical_location(parent).join(link.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| link.clone());
+        if !locations.contains(&entry) {
+            locations.push(entry);
+        }
+        let target = std::fs::read_link(&link).with_context(|| {
+            format!("read system tracing configuration link {}", link.display())
+        })?;
+        let target = if target.is_absolute() {
+            target
+        } else {
+            link.parent().unwrap_or_else(|| Path::new(".")).join(target)
+        };
+        current = target.join(current.strip_prefix(&link)?);
+    }
+}
+
 pub(crate) fn watch(path: PathBuf) -> tokio::sync::watch::Receiver<Policy> {
     use notify::{RecursiveMode, Watcher};
 
@@ -147,22 +227,17 @@ pub(crate) fn watch(path: PathBuf) -> tokio::sync::watch::Receiver<Policy> {
                 // Watch existing ancestors individually so a newly created or replaced
                 // configuration directory can be registered without a recursive watch.
                 let mut watch_error = None;
-                let canonical_target = match std::fs::read_link(&path) {
-                    Ok(target) if target.is_absolute() => canonical_location(&target),
-                    Ok(target) => canonical_location(
-                        &path.parent().unwrap_or_else(|| Path::new(".")).join(target),
-                    ),
-                    Err(_) => canonical_location(&path),
+                let locations = match policy_locations(&path) {
+                    Ok(locations) => locations,
+                    Err(error) => {
+                        sender.send_replace(Policy::Invalid(format!("{error:#}")));
+                        tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
+                        continue 'restart;
+                    }
                 };
-                let configured_target = path
-                    .parent()
-                    .map(|parent| {
-                        canonical_location(parent).join(path.file_name().unwrap_or_default())
-                    })
-                    .unwrap_or_else(|| path.clone());
-                if let Some(parent) = path.parent() {
+                if path.parent().is_some() {
                     let mut directories = Vec::new();
-                    for location in [parent, canonical_target.parent().unwrap_or(parent)] {
+                    for location in locations.iter().filter_map(|location| location.parent()) {
                         for directory in location
                             .ancestors()
                             .filter(|directory| directory.is_dir())
@@ -246,8 +321,7 @@ pub(crate) fn watch(path: PathBuf) -> tokio::sync::watch::Receiver<Policy> {
                                 if !event.need_rescan() && matches!(event.kind, EventKind::Access(kind) if !matches!(kind, AccessKind::Close(AccessMode::Write))) { continue; }
                                 if event.need_rescan() || event.paths.is_empty() || event.paths.iter().any(|changed| {
                                     let entry = changed.parent().map(|parent| canonical_location(parent).join(changed.file_name().unwrap_or_default())).unwrap_or_else(|| changed.clone());
-                                    let changed = canonical_location(changed);
-                                    canonical_target.starts_with(&changed) || configured_target.starts_with(&entry)
+                                    locations.iter().any(|location| location.starts_with(&entry))
                                 }) {
                                     for changed in &event.paths {
                                         let mut index = 0;
@@ -336,7 +410,11 @@ mod tests {
         std::fs::create_dir(&target_dir).unwrap();
         let config = config_dir.join("trace.json");
         let target = target_dir.join("policy.json");
-        symlink(&target, &config).unwrap();
+        let intermediate_dir = tmp.path().join("intermediate");
+        std::fs::create_dir(&intermediate_dir).unwrap();
+        let intermediate = intermediate_dir.join("link.json");
+        symlink(&target, &intermediate).unwrap();
+        symlink(&intermediate, &config).unwrap();
         assert!(SystemTraceConfig::load(&config).is_err());
         let mut policy = watch(config.clone());
         async fn wait(
@@ -379,6 +457,23 @@ mod tests {
         std::fs::create_dir(&other_dir).unwrap();
         let other = other_dir.join("new.json");
         std::fs::write(&other, r#"{"span_plugins":["new.mjs"]}"#).unwrap();
+        let intermediate_replacement = intermediate_dir.join("replacement");
+        symlink(&other, &intermediate_replacement).unwrap();
+        std::fs::rename(&intermediate_replacement, &intermediate).unwrap();
+        wait(&mut policy, |p| {
+            *p == Policy::Valid(vec![config_dir.join("new.mjs")])
+        })
+        .await;
+        std::fs::write(&other, r#"{"span_plugins":["intermediate.mjs"]}"#).unwrap();
+        wait(&mut policy, |p| {
+            *p == Policy::Valid(vec![config_dir.join("intermediate.mjs")])
+        })
+        .await;
+        std::fs::write(&other, r#"{"span_plugins":["new.mjs"]}"#).unwrap();
+        wait(&mut policy, |p| {
+            *p == Policy::Valid(vec![config_dir.join("new.mjs")])
+        })
+        .await;
         let replacement = config_dir.join("replacement");
         symlink(&other, &replacement).unwrap();
         std::fs::rename(&replacement, &config).unwrap();
@@ -391,6 +486,53 @@ mod tests {
             *p == Policy::Valid(vec![config_dir.join("newer.mjs")])
         })
         .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn follows_retargeted_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(
+            first.join("trace.json"),
+            r#"{"span_plugins":["first.mjs"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            second.join("trace.json"),
+            r#"{"span_plugins":["second.mjs"]}"#,
+        )
+        .unwrap();
+        let link = tmp.path().join("config");
+        symlink(&first, &link).unwrap();
+        let mut policy = watch(link.join("trace.json"));
+        async fn wait(policy: &mut tokio::sync::watch::Receiver<Policy>, expected: Policy) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if *policy.borrow_and_update() == expected {
+                        return;
+                    }
+                    policy.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        }
+        wait(&mut policy, Policy::Valid(vec![link.join("first.mjs")])).await;
+        let replacement = tmp.path().join("replacement");
+        symlink(&second, &replacement).unwrap();
+        std::fs::rename(replacement, &link).unwrap();
+        wait(&mut policy, Policy::Valid(vec![link.join("second.mjs")])).await;
+        std::fs::write(
+            second.join("trace.json"),
+            r#"{"span_plugins":["updated.mjs"]}"#,
+        )
+        .unwrap();
+        wait(&mut policy, Policy::Valid(vec![link.join("updated.mjs")])).await;
     }
 
     #[test]

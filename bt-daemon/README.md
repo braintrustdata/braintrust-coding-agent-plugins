@@ -164,7 +164,8 @@ Raw events and translated operations are stored locally before plugins run.
 sink-neutral span row after translation and immediately before delivery. Repeat
 the flag to compose plugins from left to right. `enable` persists its ordered list
 for ordinary agent sessions. Managed runs and imports are isolated from that
-list and use only the `--plugin` flags passed to their command. Each path is
+list and use the `--plugin` flags passed to their command as route plugins.
+Global plugins still run first. Each path is
 canonicalized to an absolute path before it is validated or stored.
 
 Each module must default-export a synchronous function. It receives a span and
@@ -228,7 +229,7 @@ merge with, plugins saved by `enable`:
 # local.mjs replaces the user-level redact.mjs and tag-ci.mjs for this run.
 bt trace run --plugin ./local.mjs codex -- "summarize this change"
 
-# Only sanitize-history.mjs transforms spans produced by this import.
+# sanitize-history.mjs runs after any global plugins for this import.
 bt trace import codex SESSION_ID --plugin ./sanitize-history.mjs
 ```
 

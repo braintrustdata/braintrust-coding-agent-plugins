@@ -241,6 +241,9 @@ impl Consumer {
                     .as_ref()
                     .is_some_and(|previous| previous != &current_revision)
                     && !pending.is_empty()
+                    && !held
+                        .as_ref()
+                        .is_some_and(|held| matches!(held.1, Work::Complete))
                 {
                     if let Some(previous) = sink.take() {
                         previous.shutdown().await;
@@ -255,7 +258,10 @@ impl Consumer {
                     current_policy,
                     crate::system_trace_config::Policy::Starting
                         | crate::system_trace_config::Policy::Invalid(_)
-                ) {
+                ) && !held
+                    .as_ref()
+                    .is_some_and(|held| matches!(held.1, Work::Complete))
+                {
                     input.pause();
                     if let crate::system_trace_config::Policy::Invalid(error) = &current_policy {
                         *options.error.lock() = Some(format!("system tracing settings: {error}"));
@@ -1044,6 +1050,40 @@ mod tests {
         assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
         consumer.shutdown().await;
     }
+    #[tokio::test]
+    async fn policy_change_preserves_accepted_completion_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("spans.sqlite");
+        let journal = SessionStorage::at(&path).await.unwrap();
+        stored(&journal).await;
+        let route = SessionRoute::default();
+        let db = crate::collections::inspect::Inspector::open(&path).unwrap();
+        db.inject(crate::collections::inspect::Fault::AdvanceHead)
+            .unwrap();
+        let plugin = tmp.path().join("reject.mjs");
+        std::fs::write(
+            &plugin,
+            "export default () => { throw new Error('new policy'); }",
+        )
+        .unwrap();
+        let record = Arc::new(Recording::default());
+        let mut opts = options(tmp.path(), &route, record.clone());
+        let (policy, receiver) =
+            watch::channel(crate::system_trace_config::Policy::Valid(Vec::new()));
+        opts.system_policy = receiver;
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| error.lock().is_some()).await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
+        policy.send_replace(crate::system_trace_config::Policy::Valid(vec![plugin]));
+        db.clear(crate::collections::inspect::Fault::AdvanceHead)
+            .unwrap();
+        wait_for(|| progress.completed() == 1).await;
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 1);
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
+        consumer.shutdown().await;
+    }
+
     #[tokio::test]
     async fn plugin_hold_survives_restart_and_file_edit_recovers_without_native_input() {
         let tmp = tempfile::tempdir().unwrap();

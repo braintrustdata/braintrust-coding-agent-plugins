@@ -33,6 +33,7 @@ mod muse;
 mod pipeline;
 mod plugin_diagnostics;
 pub(crate) mod process;
+mod regular_file;
 mod route;
 mod server;
 mod settings;
