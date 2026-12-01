@@ -9,7 +9,7 @@ pub(crate) mod antigravity;
 mod claude;
 mod codex;
 pub(crate) mod cursor;
-mod grok;
+pub(crate) mod grok;
 mod muse;
 mod opencode;
 mod pi;

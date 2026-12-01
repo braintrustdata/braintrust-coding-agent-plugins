@@ -76,7 +76,9 @@ pub enum DoctorAgent {
     OpenCode,
     Pi,
     Antigravity,
+    #[value(name = "grok-build", alias = "grok")]
     Grok,
+    #[value(name = "grok-build-desktop", alias = "cursor")]
     Cursor,
 }
 
@@ -183,9 +185,11 @@ pub enum SetupAgent {
     OpenCode,
     /// Install the published Pi tracing extension.
     Pi,
-    /// Install the published Grok tracing plugin.
+    /// Install tracing for the Grok Build TUI and legacy Grok CLI.
+    #[command(name = "grok-build", visible_alias = "grok")]
     Grok,
-    /// Install the published Cursor tracing plugin.
+    /// Install tracing for Grok Build desktop and legacy Cursor.
+    #[command(name = "grok-build-desktop", visible_alias = "cursor")]
     Cursor,
     /// Install the Google Antigravity tracing hooks.
     Antigravity,
@@ -379,8 +383,20 @@ mod tests {
                 "antigravity",
                 "Google Antigravity",
             ),
-            ("grok", DoctorAgent::Grok, "grok", "Grok"),
-            ("cursor", DoctorAgent::Cursor, "cursor", "Cursor"),
+            ("grok", DoctorAgent::Grok, "grok", "Grok Build TUI"),
+            ("grok-build", DoctorAgent::Grok, "grok", "Grok Build TUI"),
+            (
+                "cursor",
+                DoctorAgent::Cursor,
+                "cursor",
+                "Grok Build desktop",
+            ),
+            (
+                "grok-build-desktop",
+                DoctorAgent::Cursor,
+                "cursor",
+                "Grok Build desktop",
+            ),
         ] {
             let cli = Cli::try_parse_from(["bt", "doctor", agent]).unwrap();
             assert!(matches!(
@@ -418,26 +434,45 @@ mod tests {
     }
 
     #[test]
-    fn grok_uses_shared_enable_and_disable_commands() {
-        {
-            let parsed = Cli::try_parse_from(["bt", "setup", "grok"]).unwrap();
-            assert!(matches!(
-                parsed.trace.command,
-                TraceCommand::Install(SetupArgs {
-                    agent: SetupAgent::Grok,
-                    ..
-                })
-            ));
+    fn grok_build_names_use_the_existing_setup_adapters_and_settings() {
+        for (old, new) in [("grok", "grok-build"), ("cursor", "grok-build-desktop")] {
+            for command in [
+                "install",
+                "setup",
+                "enable",
+                "disable",
+                "update",
+                "uninstall",
+            ] {
+                for name in [old, new] {
+                    let parsed = Cli::try_parse_from(["bt", command, name]).unwrap();
+                    let agent = match parsed.trace.command {
+                        TraceCommand::Install(args) => args.agent,
+                        TraceCommand::Enable(args) => args.agent,
+                        TraceCommand::Disable(args) | TraceCommand::Uninstall(args) => args.agent,
+                        TraceCommand::Update(args) => args.agent,
+                        other => panic!("unexpected command for {command} {name}: {other:?}"),
+                    };
+                    let identity = agent.identity();
+                    assert_eq!(identity.id, old);
+                    assert_eq!(identity.source, old);
+                }
+            }
         }
+    }
 
-        let parsed = Cli::try_parse_from(["bt", "disable", "grok"]).unwrap();
-        assert!(matches!(
-            parsed.trace.command,
-            TraceCommand::Disable(DisableArgs {
-                agent: SetupAgent::Grok,
-                ..
-            })
-        ));
+    #[test]
+    fn desktop_import_names_use_the_cursor_transcript_source() {
+        for name in ["cursor", "grok-build-desktop"] {
+            let parsed =
+                Cli::try_parse_from(["bt", "import", name, "session-id", "--attach"]).unwrap();
+            let TraceCommand::Import(args) = parsed.trace.command else {
+                panic!("expected import command for {name}");
+            };
+            assert_eq!(args.source, crate::ImportSource::Cursor);
+            assert_eq!(args.source.identity().source, "cursor");
+            assert!(args.attach);
+        }
     }
 
     #[test]

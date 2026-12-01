@@ -116,7 +116,8 @@ Each coding agent reads an independent non-credential `braintrust.json` file:
 - OpenCode: `$XDG_CONFIG_HOME/opencode/braintrust.json`, falling back to
   `~/.config/opencode/braintrust.json`
 - Pi: `~/.pi/agent/braintrust.json`
-- Grok: `~/.grok/braintrust.json`
+- Grok Build desktop (`cursor`): `~/.cursor/braintrust.json`
+- Grok Build TUI (`grok`): `~/.grok/braintrust.json`
 - Antigravity: `~/.gemini/config/braintrust.json`
 
 `BRAINTRUST_DAEMON_CONFIG` can override the path for isolated tests and managed

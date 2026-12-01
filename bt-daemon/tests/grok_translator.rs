@@ -109,6 +109,77 @@ fn drain(translator: &mut dyn AgentTranslator) -> Vec<SpanOp> {
 }
 
 #[test]
+fn unified_grok_uses_native_hooks_after_the_transcript_layout_is_known() {
+    let hooks = [
+        (
+            "user_prompt_submit",
+            json!({"promptId":"prompt-1", "prompt":"check the shell"}),
+        ),
+        (
+            "pre_tool_use",
+            json!({"toolUseId":"call-1", "toolName":"run_terminal_command", "toolInput":{"command":"false"}}),
+        ),
+        (
+            "post_tool_use",
+            json!({"toolUseId":"call-1", "toolName":"run_terminal_command", "toolResult":{"type":"Bash", "exit_code":1}}),
+        ),
+        (
+            "stop",
+            json!({"promptId":"prompt-1", "reason":"end_turn", "lastAssistantMessage":"The shell command failed."}),
+        ),
+        ("session_end", json!({"reason":"shutdown"})),
+        ("stop", json!({"reason":"shutdown"})),
+    ];
+    let mut translator = Registry::default_agents().create("grok", "unified-session");
+    let mut ops = Vec::new();
+    for (index, (name, mut payload)) in hooks.into_iter().enumerate() {
+        // The unified CLI omits transcriptPath on UserPromptSubmit and sends
+        // both spellings once it creates the conversation transcript.
+        if index > 0 {
+            let path = "/grok/agent-host/projects/work/agent-transcripts/unified-session/unified-session.jsonl";
+            payload["transcriptPath"] = json!(path);
+            payload["transcript_path"] = json!(path);
+        }
+        let event = Envelope {
+            source: "grok".into(),
+            event: name.into(),
+            session_id: "unified-session".into(),
+            ts_ms: 1000 + index as i64,
+            payload,
+            ..envelope(0, 0)
+        };
+        let batch = handle(translator.as_mut(), &event);
+        if index == 0 || index == 5 {
+            assert!(batch.is_empty());
+        }
+        ops.extend(batch);
+    }
+    let inserts: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            SpanOp::Insert(row) => Some(row),
+            SpanOp::Merge(_) => None,
+        })
+        .collect();
+    assert_eq!(inserts.len(), 3);
+    let root = inserts[0];
+    assert_eq!(root.name, "Grok Build TUI");
+    assert_eq!(root.metadata.as_ref().unwrap()["source"], "grok");
+    let turn = inserts[1];
+    assert_eq!(turn.start_ms, Some(1000));
+    assert_eq!(turn.input, Some(json!("check the shell")));
+    let tool = inserts[2];
+    assert_eq!(tool.parent_span_ids, vec![turn.span_id.clone()]);
+    assert!(ops.iter().any(|op| matches!(op, SpanOp::Merge(row)
+        if row.span_id == tool.span_id && row.error.as_deref() == Some("Command exited with status 1"))));
+    assert!(ops.iter().any(|op| matches!(op, SpanOp::Merge(row)
+        if row.span_id == turn.span_id && row.end_ms == Some(1003)
+            && row.output == Some(json!([{"type":"text", "text":"The shell command failed."}])))));
+    assert!(ops.iter().any(|op| matches!(op, SpanOp::Merge(row)
+        if row.span_id == root.span_id && row.end_ms == Some(1004))));
+}
+
+#[test]
 fn grok_spans_under_a_turn_carry_its_turn_span_id() {
     let updates = std::fs::metadata(fixture("updates.jsonl")).unwrap().len();
     let events = std::fs::metadata(fixture("events.jsonl")).unwrap().len();

@@ -2,7 +2,9 @@
 //!
 //! Hooks are wake-up and flush signals. `updates.jsonl` is the authoritative
 //! trace data source; `events.jsonl` is independently tailed, best-effort tool
-//! enrichment. Both are mirrored into daemon-owned storage at hook boundaries.
+//! enrichment for legacy Grok. The unified CLI reports turns directly in hooks.
+
+mod agent_host;
 
 use super::git::GitMetadataCache;
 use super::recent::{RecentMap, RecentSet};
@@ -10,10 +12,11 @@ use super::tool::nonempty_error_text;
 use super::{
     local_username, AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory,
 };
+use crate::agents::grok::HookTranscript;
 use crate::agents::usage::CamelCaseUsage as NativeUsage;
 use crate::ids;
 use crate::json::Extensions;
-use crate::transcript_mirror::{Reference, TranscriptPayload};
+use crate::transcript_mirror::{GrokReferences, Reference};
 use crate::wire::Envelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -321,6 +324,10 @@ struct GrokTranslator {
     first_llm_parent_span_id: Option<String>,
     first_llm_user_input: Option<Value>,
     pending: Option<PendingWork>,
+    #[serde(default)]
+    agent_host: bool,
+    #[serde(default)]
+    pending_prompt: Option<agent_host::PendingPrompt>,
     cwd: Option<String>,
     #[serde(skip, default = "GitMetadataCache::shared")]
     git: Arc<GitMetadataCache>,
@@ -353,6 +360,8 @@ impl GrokTranslator {
             first_llm_parent_span_id: None,
             first_llm_user_input: None,
             pending: None,
+            agent_host: false,
+            pending_prompt: None,
             cwd: None,
             git,
             last_ts_ms: 0,
@@ -374,13 +383,7 @@ impl GrokTranslator {
         self.last_ts_ms = 0;
     }
 
-    fn ensure_root(
-        &mut self,
-        ts_ms: i64,
-        event: &Envelope,
-        _ctx: &SessionCtx,
-        ops: &mut Vec<SpanOp>,
-    ) {
+    fn ensure_root(&mut self, ts_ms: i64, event: &Envelope, ops: &mut Vec<SpanOp>) {
         if self.root_open {
             return;
         }
@@ -410,7 +413,12 @@ impl GrokTranslator {
         metadata.retain(|key, _| !key.starts_with("_bt_"));
         metadata.insert("source".into(), json!("grok"));
         metadata.insert("session_id".into(), json!(self.session_id));
-        metadata.insert("trace_source".into(), json!("session_transcript"));
+        let (name, trace_source) = if self.agent_host {
+            ("Grok Build TUI", "hook")
+        } else {
+            ("Grok", "session_transcript")
+        };
+        metadata.insert("trace_source".into(), json!(trace_source));
         metadata.insert("username".into(), json!(local_username()));
         for field in ["cwd", "workspaceRoot", "permissionMode", "transcriptPath"] {
             if let Some(value) = event.payload.get(field) {
@@ -427,7 +435,7 @@ impl GrokTranslator {
             span_id: self.session_span_id.clone(),
             root_span_id: self.root_span_id.clone(),
             parent_span_ids: self.session_parent_span_ids.clone(),
-            name: "Grok".into(),
+            name: name.into(),
             span_type: SpanType::Task,
             start_ms: Some(ts_ms),
             metadata: Some(Value::Object(metadata)),
@@ -490,7 +498,7 @@ impl GrokTranslator {
         record: &NativeRecord,
         record_end_offset: u64,
         event: &Envelope,
-        ctx: &SessionCtx,
+        ts_ms: i64,
         ops: &mut Vec<SpanOp>,
     ) {
         let Some(params) = record.params.as_ref() else {
@@ -502,8 +510,6 @@ impl GrokTranslator {
         let Some(kind) = update.session_update.as_deref() else {
             return;
         };
-        let ts_ms = record_ts_ms(record).unwrap_or(event.ts_ms);
-
         if matches!(
             kind,
             "user_message_chunk" | "agent_thought_chunk" | "agent_message_chunk"
@@ -552,7 +558,7 @@ impl GrokTranslator {
                 }
                 self.emitted_turns.insert(turn_key.clone());
                 self.close_incomplete_turn(ts_ms, "new_turn", None, false, false, ops);
-                self.ensure_root(ts_ms, event, ctx, ops);
+                self.ensure_root(ts_ms, event, ops);
                 self.turn_seq = next_number;
                 let span_id = ids::span_id(&self.session_id, &format!("turn:{turn_key}"));
                 let model = meta.and_then(|m| m.model_id.clone());
@@ -1218,11 +1224,10 @@ impl GrokTranslator {
     fn process_transcripts(
         &mut self,
         event: &Envelope,
-        ctx: &SessionCtx,
+        mirrors: Option<&GrokReferences>,
     ) -> anyhow::Result<(Vec<SpanOp>, bool)> {
         let mut ops = Vec::new();
-        let fields = TranscriptPayload::decode(&event.payload)?;
-        let Some(mirrors) = fields.grok_mirrors else {
+        let Some(mirrors) = mirrors else {
             return Ok((ops, true));
         };
         // Updates are authoritative and advance before optional event
@@ -1236,7 +1241,8 @@ impl GrokTranslator {
         self.updates = updates.cursor;
         self.process_system_prompt(mirrors.system_prompt.as_ref(), &mut ops);
         for record in updates.records {
-            self.process_update(&record.value, record.end_offset, event, ctx, &mut ops);
+            let ts_ms = record_ts_ms(&record.value).unwrap_or(event.ts_ms);
+            self.process_update(&record.value, record.end_offset, event, ts_ms, &mut ops);
         }
         let events_complete = self.process_event_enrichment(mirrors.events.as_ref(), &mut ops);
         Ok((ops, updates_complete && events_complete))
@@ -1300,7 +1306,7 @@ impl GrokTranslator {
 }
 
 impl AgentTranslator for GrokTranslator {
-    fn handle(&mut self, event: &Envelope, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
+    fn handle(&mut self, event: &Envelope, _ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
         anyhow::ensure!(
             self.pending.is_none(),
             "Grok translator has pending catch-up work; drain it before handling another event"
@@ -1308,7 +1314,23 @@ impl AgentTranslator for GrokTranslator {
         if let Some(cwd) = event.payload.get("cwd").and_then(Value::as_str) {
             self.cwd = Some(cwd.to_string());
         }
-        let (mut ops, complete) = self.process_transcripts(event, ctx)?;
+        let transcript = HookTranscript::decode(&event.payload)?;
+        self.agent_host |= transcript.is_agent_host();
+        let (mut ops, complete) = if self.agent_host {
+            (self.process_agent_host_hook(event)?, true)
+        } else {
+            if transcript.path().is_some() || transcript.mirrors.is_some() {
+                self.pending_prompt = None;
+            } else if matches!(
+                event.event.as_str(),
+                "UserPromptSubmit" | "user_prompt_submit"
+            ) {
+                // The first prompt can precede the transcript path. Legacy
+                // hooks may omit these fields and are reduced from transcripts.
+                self.pending_prompt = agent_host::PendingPrompt::decode(event).ok();
+            }
+            self.process_transcripts(event, transcript.mirrors.as_ref())?
+        };
         if complete {
             self.finish_hook(event, &mut ops);
         } else {
@@ -1320,11 +1342,13 @@ impl AgentTranslator for GrokTranslator {
         Ok(ops)
     }
 
-    fn drain_pending(&mut self, ctx: &SessionCtx) -> anyhow::Result<Option<Vec<SpanOp>>> {
+    fn drain_pending(&mut self, _ctx: &SessionCtx) -> anyhow::Result<Option<Vec<SpanOp>>> {
         let Some(pending) = self.pending.clone() else {
             return Ok(None);
         };
-        let (mut ops, complete) = self.process_transcripts(&pending.event, ctx)?;
+        let transcript = HookTranscript::decode(&pending.event.payload)?;
+        let (mut ops, complete) =
+            self.process_transcripts(&pending.event, transcript.mirrors.as_ref())?;
         if complete {
             self.pending = None;
             self.finish_hook(&pending.event, &mut ops);

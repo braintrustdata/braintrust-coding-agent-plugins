@@ -8,7 +8,7 @@ pub(crate) const IDENTITY: Identity = Identity {
     id: "cursor",
     source: "cursor",
     aliases: &[],
-    display_name: "Cursor",
+    display_name: "Grok Build desktop",
 };
 
 impl Agent for Cursor {

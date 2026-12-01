@@ -3718,6 +3718,7 @@ async fn packaged_grok_hook_replays_bounded_transcripts_to_isolated_debug_routes
         "sessionId": "grok-primary",
         "hookEventName": "stop",
         "transcriptPath": primary_chat,
+        "transcript_path": primary_chat,
         "cwd": "/repo/primary",
         "workspaceRoot": "/repo"
     });
