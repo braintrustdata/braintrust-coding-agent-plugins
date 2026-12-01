@@ -239,6 +239,18 @@ impl Failure {
         }
         failure
     }
+    pub fn is_legacy_binding_mismatch(&self) -> bool {
+        self.boundary == Boundary::Sink
+            && matches!(
+                self.condition,
+                Condition::Configuration {
+                    recheck_ms: None,
+                    ..
+                }
+            )
+            && self.reason == crate::collections::BindingChanged.to_string()
+    }
+
     pub fn legacy(reason: String, position: u64, config: &SessionConfig) -> Self {
         Self {
             boundary: Boundary::Sink,

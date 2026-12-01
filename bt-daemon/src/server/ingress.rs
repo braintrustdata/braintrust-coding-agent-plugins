@@ -271,7 +271,7 @@ pub(super) async fn accept_resolved_event(
     let session_lock = daemon.dispatch_lock(&source, &session_id);
     let _session_guard = session_lock.lock().await;
 
-    let result = async {
+    let result: Result<_, Failure> = async {
         let delivery_key = daemon
             .configure_event(&mut env)
             .await
@@ -312,6 +312,15 @@ pub(super) async fn accept_resolved_event(
                     .await;
             }
             tracing::debug!(source, event, session_id, "event accepted")
+        }
+        Err(error) if error.boundary == crate::pipeline::recovery::Boundary::Credentials => {
+            if attempt == 0 {
+                tracing::warn!(
+                    source,
+                    session_id,
+                    "trace delivery paused; captures are queued locally. Run `bt trace status` for credential recovery instructions"
+                );
+            }
         }
         Err(error) => tracing::warn!(source, event, session_id, %error, "event rejected"),
     }

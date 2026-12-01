@@ -4886,3 +4886,151 @@ async fn managed_run_flush_shares_one_budget_and_returns_pending_counts() {
     assert!(result.pending > 0);
     handle.abort();
 }
+
+#[tokio::test]
+async fn durable_binding_holds_until_original_credentials_return() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ChangingAuth {
+        destination: AtomicUsize,
+        retries: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AuthProvider for ChangingAuth {
+        async fn resolve(
+            &self,
+            selection: &AuthSelection,
+            reason: AuthResolveReason,
+        ) -> anyhow::Result<AuthLease> {
+            let destination = self.destination.load(Ordering::SeqCst);
+            if reason == AuthResolveReason::Unauthorized {
+                self.retries.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(AuthLease {
+                selection: selection.clone(),
+                auth: BackendAuth {
+                    token: "test-replacement-token".into(),
+                    api_url: Some(if destination == 0 {
+                        "https://other.example.test".into()
+                    } else {
+                        "https://original.example.test".into()
+                    }),
+                    org_id: Some(if destination == 1 {
+                        "test-other-org".into()
+                    } else {
+                        "test-org".into()
+                    }),
+                    ..Default::default()
+                },
+                expires_at_ms: None,
+            })
+        }
+    }
+
+    for legacy in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let socket = test_endpoint(tmp.path());
+        let event = envelope("binding-recovery", "SessionStart", 1);
+        let route = event.route.as_ref().unwrap();
+        seed_dormant_route(&data, &event.source, &event.session_id, route);
+        let db_path =
+            bt_daemon::storage_inspect::session_path(&data, &event.source, &event.session_id);
+        let failure = legacy.then(|| serde_json::json!({
+            "boundary": "sink",
+            "position": 1,
+            "through": null,
+            "reason": "credential resolution changed the durable head's pinned backend or organization",
+            "attempt": 0,
+            "condition": {"when": "configuration", "signature": "old", "recheck_ms": null},
+        }).to_string());
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute(
+                "UPDATE heads SET binding=?, failure=? WHERE route=?",
+                rusqlite::params![
+                    serde_json::json!({
+                        "api_url": "https://original.example.test",
+                        "org_id": "test-org",
+                        "org_name": null,
+                    })
+                    .to_string(),
+                    failure,
+                    serde_json::to_string(route).unwrap(),
+                ],
+            )
+            .unwrap();
+        let auth = Arc::new(ChangingAuth {
+            destination: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+        });
+        let mut options = debug_serve_options("test", &data);
+        options.auth_provider = Some(auth.clone());
+        let args = ServeArgs {
+            socket: Some(socket.clone()),
+            data_dir: Some(data.clone()),
+            idle_timeout_secs: 0,
+            session_idle_timeout_secs: 0,
+            retention: None,
+        };
+        let handle = tokio::spawn(async move { run_serve(args, options).await.unwrap() });
+        wait_for(&socket).await;
+        forward_envelope(&event, &socket, &dummy_host(), false)
+            .await
+            .unwrap();
+        let output = data.join("spans/binding-recovery.ndjson");
+        for (destination, retries) in [(0, 1), (1, 2)] {
+            auth.destination.store(destination, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let status = run_status(StatusArgs {
+                        socket: Some(socket.clone()),
+                        session_id: Some(event.session_id.clone()),
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    if auth.retries.load(Ordering::SeqCst) >= retries
+                        && status.sessions.iter().any(|session| {
+                            session.recovery.as_ref().is_some_and(|recovery| {
+                                recovery.stage == "credentials"
+                                    && recovery.attempt >= retries as u32
+                                    && !recovery.eligible
+                            })
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("held head must attempt credential resolution");
+            assert!(
+                !output.exists(),
+                "wrong destination must never reach the sink"
+            );
+        }
+
+        auth.destination.store(2, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if std::fs::read_to_string(&output).is_ok_and(|rows| rows.lines().count() >= 2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("restored credentials must drain the original event");
+        assert!(
+            flush_session(&event.session_id, &socket, 5000)
+                .await
+                .unwrap()
+                .flushed
+        );
+        shutdown(&socket).await;
+        handle.await.unwrap();
+    }
+}

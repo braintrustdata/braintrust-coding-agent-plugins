@@ -8,7 +8,7 @@ use crate::{
     attachments::Attachment,
     pipeline::live::{Multiplexer, Receiver, Record, SharedOp, BYTE_BUDGET, WINDOW},
     translate::{OriginSnapshot, SinkFields, SpanOp, SpanRow, SpanType},
-    wire::{SessionConfig, SessionRoute},
+    wire::{BackendAuth, SessionConfig, SessionRoute},
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -590,13 +590,38 @@ impl SessionStorage {
         .await
     }
 
+    fn binding(auth: &BackendAuth) -> anyhow::Result<String> {
+        Ok(serde_json::to_string(&serde_json::json!({
+            "api_url": auth.api_url.as_deref().unwrap_or("https://api.braintrust.dev"),
+            "org_id": auth.org_id,
+            "org_name": auth.org_name,
+        }))?)
+    }
+
+    /// Validate refreshed credentials without creating or changing a binding.
+    pub async fn check_binding(&self, route: &str, auth: &BackendAuth) -> anyhow::Result<bool> {
+        let route = route.to_owned();
+        let binding = Self::binding(auth)?;
+        self.run(move |db| {
+            let previous: Option<String> = db
+                .query_row("SELECT binding FROM heads WHERE route=?", [route], |row| {
+                    row.get(0)
+                })
+                .optional()?
+                .flatten();
+            if let Some(previous) = previous {
+                anyhow::ensure!(previous == binding, BindingChanged);
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .await
+    }
+
     /// Tokens can change; a durable head's backend and organization cannot.
     pub async fn bind(&self, route: &str, config: &SessionConfig) -> anyhow::Result<()> {
         let route = route.to_owned();
-        let binding = serde_json::to_string(&serde_json::json!({
-            "api_url": config.auth.api_url.as_deref().unwrap_or("https://api.braintrust.dev"),
-            "org_id":config.auth.org_id,"org_name":config.auth.org_name,
-        }))?;
+        let binding = Self::binding(&config.auth)?;
         self.write(move |tx| {
             let previous: Option<String> =
                 tx.one("SELECT binding FROM heads WHERE route=?", [&route])?;

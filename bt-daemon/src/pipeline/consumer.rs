@@ -89,14 +89,6 @@ impl ConsumerOptions {
             route.auth.profile_id.is_none() || route.auth.profile_id == lease.selection.profile_id,
             "credential refresh changed the pinned profile"
         );
-        anyhow::ensure!(
-            config.auth.org_id.is_none() || config.auth.org_id == lease.auth.org_id,
-            "credential refresh changed the pinned organization"
-        );
-        anyhow::ensure!(
-            config.auth.api_url.is_none() || config.auth.api_url == lease.auth.api_url,
-            "credential refresh changed the pinned backend"
-        );
         config.auth = lease.auth;
         Ok(())
     }
@@ -233,7 +225,8 @@ impl Consumer {
                     if matches!(failure.boundary, Boundary::Credentials) {
                         if let Err(error) = options.credentials(&mut current).await {
                             held = Some(Box::new((
-                                Failure::credentials(error.to_string(), attempts),
+                                Failure::credentials(error.to_string(), attempts)
+                                    .at(failure.position),
                                 work,
                             )));
                             continue;

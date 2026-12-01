@@ -38,6 +38,7 @@ pub(crate) async fn resolve_route_auth(
 struct RouteAuthProvider {
     provider: Arc<dyn AuthProvider>,
     key: DeliveryKey,
+    storage: Option<SessionStorage>,
     states: Arc<tokio::sync::Mutex<HashMap<DeliveryKey, SessionAuthState>>>,
 }
 #[async_trait::async_trait]
@@ -48,6 +49,10 @@ impl AuthProvider for RouteAuthProvider {
         reason: AuthResolveReason,
     ) -> anyhow::Result<AuthLease> {
         let lease = self.provider.resolve(selection, reason).await?;
+        let durably_bound = match &self.storage {
+            Some(storage) => storage.check_binding(&self.key.route, &lease.auth).await?,
+            None => false,
+        };
         let mut states = self.states.lock().await;
         if let Some(state) = states.get_mut(&self.key) {
             anyhow::ensure!(
@@ -55,9 +60,10 @@ impl AuthProvider for RouteAuthProvider {
                 "credential refresh changed the pinned auth selection"
             );
             anyhow::ensure!(
-                lease.auth.api_url == state.lease.auth.api_url
-                    && lease.auth.org_id == state.lease.auth.org_id
-                    && lease.auth.org_name == state.lease.auth.org_name,
+                durably_bound
+                    || (lease.auth.api_url == state.lease.auth.api_url
+                        && lease.auth.org_id == state.lease.auth.org_id
+                        && lease.auth.org_name == state.lease.auth.org_name),
                 "credential refresh changed the pinned backend or organization"
             );
             state.lease = lease.clone();
@@ -67,11 +73,16 @@ impl AuthProvider for RouteAuthProvider {
 }
 
 impl Daemon {
-    pub(super) fn route_auth_provider(&self, key: &DeliveryKey) -> Option<Arc<dyn AuthProvider>> {
+    pub(super) fn route_auth_provider(
+        &self,
+        key: &DeliveryKey,
+        storage: Option<SessionStorage>,
+    ) -> Option<Arc<dyn AuthProvider>> {
         self.auth_provider.as_ref().map(|provider| {
             Arc::new(RouteAuthProvider {
                 provider: provider.clone(),
                 key: key.clone(),
+                storage,
                 states: self.session_auth.clone(),
             }) as Arc<dyn AuthProvider>
         })
@@ -119,7 +130,7 @@ impl Daemon {
         };
 
         let provider = self
-            .route_auth_provider(&key)
+            .route_auth_provider(&key, None)
             .ok_or_else(|| anyhow::anyhow!("daemon host has no Braintrust auth provider"))?;
         let lease = resolve_route_auth(
             provider.as_ref(),
@@ -220,15 +231,16 @@ impl Daemon {
         &self,
         key: &DeliveryKey,
     ) -> anyhow::Result<()> {
-        let Some(provider) = self.route_auth_provider(key) else {
-            return Ok(());
-        };
         let Some(state) = self.session_auth.lock().await.get(key).cloned() else {
             return Ok(());
         };
         if !lease_is_expiring(&state.lease) {
             return Ok(());
         }
+        let storage = self.storage_for(&key.source, &key.session_id).await?;
+        let Some(provider) = self.route_auth_provider(key, Some(storage)) else {
+            return Ok(());
+        };
         let selection = state.lease.selection.clone();
         let lease = provider
             .resolve(&selection, AuthResolveReason::Expiring)

@@ -116,6 +116,7 @@ impl Daemon {
         translation.advance(replay_through).await?;
         let _ = translation.barrier().await;
         let input = translation.subscribe(&route).await?;
+        let storage = self.storage_for(&env.source, &env.session_id).await?;
         let mut map = self.sessions.lock();
         if let Some(s) = map.get(key) {
             return Ok(s.clone());
@@ -126,7 +127,7 @@ impl Daemon {
                 translation,
                 input,
                 route: route.clone(),
-                auth_provider: self.route_auth_provider(key),
+                auth_provider: self.route_auth_provider(key, Some(storage)),
                 session_id: env.session_id.clone(),
                 source: env.source.clone(),
                 bt_version: self.version.clone(),
