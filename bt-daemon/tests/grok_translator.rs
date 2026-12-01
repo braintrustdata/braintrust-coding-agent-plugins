@@ -132,22 +132,8 @@ fn unified_grok_uses_native_hooks_after_the_transcript_layout_is_known() {
     ];
     let mut translator = Registry::default_agents().create("grok", "unified-session");
     let mut ops = Vec::new();
-    for (index, (name, mut payload)) in hooks.into_iter().enumerate() {
-        // The unified CLI omits transcriptPath on UserPromptSubmit and sends
-        // both spellings once it creates the conversation transcript.
-        if index > 0 {
-            let path = "/grok/agent-host/projects/work/agent-transcripts/unified-session/unified-session.jsonl";
-            payload["transcriptPath"] = json!(path);
-            payload["transcript_path"] = json!(path);
-        }
-        let event = Envelope {
-            source: "grok".into(),
-            event: name.into(),
-            session_id: "unified-session".into(),
-            ts_ms: 1000 + index as i64,
-            payload,
-            ..envelope(0, 0)
-        };
+    for (index, (name, payload)) in hooks.into_iter().enumerate() {
+        let event = unified_hook(name, 1000 + index as i64, payload);
         let batch = handle(translator.as_mut(), &event);
         if index == 0 || index == 5 {
             assert!(batch.is_empty());
@@ -177,6 +163,109 @@ fn unified_grok_uses_native_hooks_after_the_transcript_layout_is_known() {
             && row.output == Some(json!([{"type":"text", "text":"The shell command failed."}])))));
     assert!(ops.iter().any(|op| matches!(op, SpanOp::Merge(row)
         if row.span_id == root.span_id && row.end_ms == Some(1004))));
+}
+
+fn unified_hook(name: &str, ts_ms: i64, mut payload: serde_json::Value) -> Envelope {
+    // The first prompt arrives before the CLI creates the transcript. Later
+    // hooks carry both spellings of its path.
+    if name != "user_prompt_submit" {
+        let path = "/grok/agent-host/projects/work/agent-transcripts/unified-session/unified-session.jsonl";
+        payload["transcriptPath"] = json!(path);
+        payload["transcript_path"] = json!(path);
+    }
+    Envelope {
+        event: name.into(),
+        session_id: "unified-session".into(),
+        ts_ms,
+        payload,
+        ..envelope(0, 0)
+    }
+}
+
+#[test]
+fn unified_grok_finalizes_at_the_last_reply_without_session_end() {
+    let mut translator = Registry::default_agents().create("grok", "unified-session");
+    let prompt = unified_hook(
+        "user_prompt_submit",
+        1000,
+        json!({"promptId":"first", "prompt":"hello"}),
+    );
+    assert!(handle(translator.as_mut(), &prompt).is_empty());
+    let stop = unified_hook(
+        "stop",
+        5000,
+        json!({"reason":"end_turn", "lastAssistantMessage":"Hi"}),
+    );
+    let ops = handle(translator.as_mut(), &stop);
+    let root = ops
+        .iter()
+        .find_map(|op| match op {
+            SpanOp::Insert(row) if row.span_id == row.root_span_id => Some(row),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(root.start_ms, Some(1000));
+    assert!(ops.iter().any(|op| matches!(op, SpanOp::Merge(row)
+        if row.output == Some(json!([{"type":"text", "text":"Hi"}])) && row.end_ms == Some(5000))));
+    let final_ops = translator.finalize(&ctx()).unwrap();
+    assert!(matches!(final_ops.as_slice(), [SpanOp::Merge(row)]
+        if row.span_id == root.span_id && row.end_ms == Some(5000)));
+}
+
+#[test]
+fn unified_grok_handles_null_and_missing_prompt_and_tool_fields() {
+    let mut translator = Registry::default_agents().create("grok", "unified-session");
+    for (index, input) in [json!({"promptId":null, "prompt":null}), json!({})]
+        .into_iter()
+        .enumerate()
+    {
+        let ts_ms = 1000 + index as i64 * 100;
+        let prompt = handle(
+            translator.as_mut(),
+            &unified_hook("user_prompt_submit", ts_ms, input),
+        );
+        let pre = handle(
+            translator.as_mut(),
+            &unified_hook(
+                "pre_tool_use",
+                ts_ms + 1,
+                json!({"toolUseId":null, "toolName":"unknown tool"}),
+            ),
+        );
+        let turn = prompt
+            .iter()
+            .chain(&pre)
+            .find_map(|op| match op {
+                SpanOp::Insert(row) if row.is_turn => Some(row),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(turn.start_ms, Some(ts_ms));
+        assert!(turn.input.is_none());
+        assert!(pre
+            .iter()
+            .all(|op| !matches!(op, SpanOp::Insert(row) if row.span_type == SpanType::Tool)));
+        let post = handle(
+            translator.as_mut(),
+            &unified_hook(
+                "post_tool_use",
+                ts_ms + 2,
+                json!({"toolUseId":format!("call-{index}"), "toolName":null, "toolResult":{"text":"tool result"}}),
+            ),
+        );
+        assert!(post.iter().any(|op| matches!(op, SpanOp::Insert(row)
+            if row.span_type == SpanType::Tool && row.name == "Tool" && row.parent_span_ids == [turn.span_id.clone()])));
+        let stop = handle(
+            translator.as_mut(),
+            &unified_hook(
+                "stop",
+                ts_ms + 3,
+                json!({"promptId":"reported-only-at-stop", "reason":"end_turn"}),
+            ),
+        );
+        assert!(stop.iter().any(|op| matches!(op, SpanOp::Merge(row)
+            if row.span_id == turn.span_id && row.end_ms == Some(ts_ms + 3))));
+    }
 }
 
 #[test]

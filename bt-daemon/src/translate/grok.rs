@@ -510,10 +510,21 @@ impl GrokTranslator {
         let Some(kind) = update.session_update.as_deref() else {
             return;
         };
-        if matches!(
-            kind,
-            "user_message_chunk" | "agent_thought_chunk" | "agent_message_chunk"
-        ) {
+        // Each listener notification is a complete prompt. Without a native
+        // ID, identical text can be submitted in separate turns.
+        let unidentified_hook_prompt = self.agent_host
+            && kind == "user_message_chunk"
+            && update
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.prompt_id.as_ref())
+                .is_none();
+        if !unidentified_hook_prompt
+            && matches!(
+                kind,
+                "user_message_chunk" | "agent_thought_chunk" | "agent_message_chunk"
+            )
+        {
             if kind != "user_message_chunk" && self.current_turn.is_none() {
                 return;
             }

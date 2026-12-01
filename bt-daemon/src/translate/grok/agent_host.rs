@@ -25,15 +25,15 @@ impl PendingPrompt {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Prompt {
-    prompt_id: String,
-    prompt: String,
+    prompt_id: Option<String>,
+    prompt: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Tool {
-    tool_use_id: String,
-    tool_name: String,
+    tool_use_id: Option<String>,
+    tool_name: Option<String>,
     // Arguments and results are tool-defined JSON.
     tool_input: Option<Value>,
     tool_result: Option<Value>,
@@ -120,8 +120,8 @@ impl GrokTranslator {
                     event.ts_ms,
                     NativeUpdate {
                         session_update: Some("tool_call".into()),
-                        tool_call_id: Some(tool.tool_use_id),
-                        title: Some(tool.tool_name),
+                        tool_call_id: tool.tool_use_id,
+                        title: tool.tool_name,
                         raw_input: tool.tool_input,
                         ..Default::default()
                     },
@@ -137,8 +137,8 @@ impl GrokTranslator {
                     event.ts_ms,
                     NativeUpdate {
                         session_update: Some("tool_call_update".into()),
-                        tool_call_id: Some(tool.tool_use_id),
-                        title: Some(tool.tool_name),
+                        tool_call_id: tool.tool_use_id,
+                        title: tool.tool_name,
                         raw_input: tool.tool_input,
                         raw_output: tool.tool_result,
                         content: error.map(Value::String),
@@ -150,12 +150,18 @@ impl GrokTranslator {
             }
             Hook::Stop(stop) => {
                 if let Some(turn) = self.current_turn.as_mut().filter(|turn| {
-                    stop.reason.as_deref() == Some("end_turn") && turn.prompt_id == stop.prompt_id
+                    stop.reason.as_deref() == Some("end_turn")
+                        && turn
+                            .prompt_id
+                            .as_ref()
+                            .zip(stop.prompt_id.as_ref())
+                            .is_none_or(|(active, stopped)| active == stopped)
                 }) {
                     if let Some(text) = stop.last_assistant_message {
                         turn.assistant_output
                             .push(json!({"type": "text", "text": text}));
                     }
+                    self.last_ts_ms = self.last_ts_ms.max(event.ts_ms);
                     self.close_turn(
                         event.ts_ms,
                         "end_turn",
@@ -186,10 +192,10 @@ impl GrokTranslator {
             NativeUpdate {
                 session_update: Some("user_message_chunk".into()),
                 meta: Some(NativeMeta {
-                    prompt_id: Some(prompt.fields.prompt_id),
+                    prompt_id: prompt.fields.prompt_id,
                     ..Default::default()
                 }),
-                content: Some(Value::String(prompt.fields.prompt)),
+                content: prompt.fields.prompt.map(Value::String),
                 ..Default::default()
             },
             ops,
