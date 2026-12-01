@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     dispatch::Counters,
-    sink::{Sink, SinkFactory},
+    sink::SinkFactory,
     wire::{RecoveryInfo, SessionConfig, SessionRoute},
     AuthProvider, AuthResolveReason,
 };
@@ -51,17 +51,16 @@ pub(crate) struct ConsumerOptions {
 }
 
 impl ConsumerOptions {
-    async fn sink(&self, config: &SessionConfig) -> anyhow::Result<RoutingSink> {
+    fn sink(&self) -> anyhow::Result<RoutingSink> {
         let inner = self.factory.create(&self.session_id, &self.source)?;
-        let mut sink = RoutingSink::spawn(
+        Ok(RoutingSink::spawn(
             inner,
             self.source.clone(),
             self.session_id.clone(),
             self.data_dir.clone(),
             self.error.clone(),
-        );
-        sink.configure(config);
-        Ok(sink)
+            self.system_policy.clone(),
+        ))
     }
     async fn hold(&self, pending: &mut VecDeque<Delivery<()>>, failure: &mut Failure) -> bool {
         let result = match pending.front_mut() {
@@ -159,7 +158,7 @@ impl ConsumerOptions {
                         Work::Flush,
                     )
                 })?;
-                sink.flush()
+                sink.flush(config)
                     .await
                     .map_err(|error| self.routing(&error, config, attempt))?;
                 *self.permalink.lock() = sink.permalink();
@@ -179,27 +178,13 @@ impl ConsumerOptions {
     }
 }
 
-pub(super) fn global_plugin_digests(
-    policy: &crate::system_trace_config::Policy,
-) -> Vec<Option<[u8; 32]>> {
-    match policy {
-        crate::system_trace_config::Policy::Valid(plugins) => plugins
-            .iter()
-            .map(|path| crate::span_processor::file_digest(path))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn apply_policy(
     config: &watch::Sender<SessionConfig>,
     route_config: &Mutex<SessionConfig>,
     policy: &crate::system_trace_config::Policy,
 ) {
-    if let crate::system_trace_config::Policy::Valid(plugins) = policy {
-        let route = route_config.lock();
-        let mut effective = route.clone();
-        effective.span_plugins.splice(0..0, plugins.iter().cloned());
+    let route = route_config.lock();
+    if let Some(effective) = policy.effective_config(&route) {
         config.send_if_modified(|current| {
             if serde_json::to_value(&*current).ok() == serde_json::to_value(&effective).ok() {
                 false
@@ -236,13 +221,13 @@ impl Consumer {
             let mut attempts = 0;
             let mut recorded = None;
             let mut record_retry = 0;
-            let mut previous_policy = None;
+            let mut previous_revision = None;
             let mut deferred_replay: Option<Vec<super::live::SharedOp>> = None;
             loop {
                 let current_policy = policy.borrow_and_update().clone();
-                let current_digests = global_plugin_digests(&current_policy);
-                let current_revision = (current_policy.clone(), current_digests.clone());
-                if previous_policy
+                let current_revision = current_policy.revision();
+                let current_policy = current_revision.policy();
+                if previous_revision
                     .as_ref()
                     .is_some_and(|previous| previous != &current_revision)
                     && !pending.is_empty()
@@ -271,7 +256,7 @@ impl Consumer {
                     recorded = None;
                     attempts = 0;
                 }
-                previous_policy = Some(current_revision);
+                previous_revision = Some(current_revision.clone());
                 if matches!(
                     current_policy,
                     crate::system_trace_config::Policy::Starting
@@ -281,7 +266,7 @@ impl Consumer {
                     .is_some_and(|held| matches!(held.1, Work::Complete))
                 {
                     input.pause();
-                    if let crate::system_trace_config::Policy::Invalid(error) = &current_policy {
+                    if let crate::system_trace_config::Policy::Invalid(error) = current_policy {
                         *options.error.lock() = Some(format!("system tracing settings: {error}"));
                     }
                     tokio::select! {
@@ -290,7 +275,7 @@ impl Consumer {
                     }
                     continue;
                 }
-                apply_policy(&config, &route_config, &current_policy);
+                apply_policy(&config, &route_config, current_policy);
                 {
                     let mut error = options.error.lock();
                     if error
@@ -319,9 +304,7 @@ impl Consumer {
                         result=settings.changed()=>if result.is_err() { break; },
                         result=policy.changed()=>if result.is_err() { break; },
                     }
-                    if *policy.borrow() != current_policy
-                        || global_plugin_digests(&current_policy) != current_digests
-                    {
+                    if !current_revision.is_current(&policy) {
                         held = Some(Box::new((failure, work)));
                         continue;
                     }
@@ -350,12 +333,12 @@ impl Consumer {
                             )));
                             continue;
                         }
-                        if *policy.borrow() != current_policy {
+                        if &*policy.borrow() != current_policy {
                             held = Some(Box::new((failure, work)));
                             continue;
                         }
                         route_config.lock().auth = current.auth.clone();
-                        apply_policy(&config, &route_config, &current_policy);
+                        apply_policy(&config, &route_config, current_policy);
                         current = config.borrow().clone();
                     }
                     match options
@@ -391,12 +374,14 @@ impl Consumer {
                             None => return Ok(None),
                         }
                     };
-                    if *policy.borrow() != current_policy
-                        || global_plugin_digests(&current_policy) != current_digests
-                    {
+                    if !current_revision.is_current(&policy) {
                         return Ok(Some(false));
                     }
-                    let current = settings.borrow_and_update().clone();
+                    settings.mark_unchanged();
+                    let Some(current) = current_policy.effective_config(&route_config.lock())
+                    else {
+                        return Ok(Some(false));
+                    };
                     let ops = delivery
                         .as_ref()
                         .map(Delivery::value)
@@ -404,18 +389,12 @@ impl Consumer {
                         .map_or(&[][..], Vec::as_slice);
                     let result = async {
                         if sink.is_none() {
-                            sink = Some(options.sink(&current).await?);
+                            sink = Some(options.sink()?);
                         }
                         let routing = sink
                             .as_mut()
                             .ok_or_else(|| anyhow::anyhow!("configured sink is missing"))?;
-                        routing.configure(&current);
-                        routing.guard_policy(
-                            policy.clone(),
-                            current_policy.clone(),
-                            current_digests,
-                        );
-                        routing.emit_shared(ops).await
+                        routing.emit(&current, current_revision.clone(), ops).await
                     }
                     .await;
                     if result
@@ -511,6 +490,7 @@ impl Consumer {
 mod tests {
     use super::*;
     use crate::{
+        sink::Sink,
         translate::{SpanOp, SpanRow},
         wire::BackendAuth,
         {collections::SessionStorage, pipeline::cursor::Cursor},

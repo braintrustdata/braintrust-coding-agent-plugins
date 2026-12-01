@@ -12,6 +12,7 @@ pub(crate) struct Input {
     pub operation: Operation,
 }
 
+#[derive(Default)]
 pub(crate) struct State {
     pub pending: bool,
     pub pending_span_ids: Option<Vec<String>>,

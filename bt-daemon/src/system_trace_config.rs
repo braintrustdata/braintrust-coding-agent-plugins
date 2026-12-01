@@ -126,7 +126,54 @@ pub(crate) enum Policy {
     Invalid(String),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PolicyRevision {
+    policy: Policy,
+    digests: Vec<Option<[u8; 32]>>,
+}
+
+impl PolicyRevision {
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub fn is_current(&self, policy: &tokio::sync::watch::Receiver<Policy>) -> bool {
+        // Release the watch lock before reading plugin files.
+        let same_policy = *policy.borrow() == self.policy;
+        same_policy && self.policy.plugin_digests() == self.digests
+    }
+}
+
 impl Policy {
+    pub fn revision(self) -> PolicyRevision {
+        PolicyRevision {
+            digests: self.plugin_digests(),
+            policy: self,
+        }
+    }
+
+    fn plugin_digests(&self) -> Vec<Option<[u8; 32]>> {
+        match self {
+            Self::Valid(plugins) => plugins
+                .iter()
+                .map(|path| crate::span_processor::file_digest(path))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn effective_config(
+        &self,
+        route: &crate::wire::SessionConfig,
+    ) -> Option<crate::wire::SessionConfig> {
+        let Self::Valid(plugins) = self else {
+            return None;
+        };
+        let mut effective = route.clone();
+        effective.span_plugins.splice(0..0, plugins.iter().cloned());
+        Some(effective)
+    }
+
     fn read(path: &Path) -> Self {
         match SystemTraceConfig::load(path) {
             Ok(config) => Self::Valid(config.span_plugins),
