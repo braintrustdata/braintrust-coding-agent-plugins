@@ -251,14 +251,27 @@ impl OpenAiMock {
     }
 
     pub fn router(&self) -> Router {
-        Router::new()
+        Self::inference_routes()
             .route("/v1/models", get(models))
-            .route("/muse-code/models", get(models))
-            .route("/responses", post(muse_responses))
             .route("/v1/responses", post(responses))
+            .with_state(Arc::clone(&self.state))
+    }
+
+    pub fn grok_router(&self) -> Router {
+        Self::inference_routes()
+            .route("/", get(grok_models))
+            .route("/v1/api-key", get(grok_models))
+            .route("/v1/models", get(grok_models))
+            .route("/v1/responses", post(complete_responses))
+            .with_state(Arc::clone(&self.state))
+    }
+
+    fn inference_routes() -> Router<Arc<MockState>> {
+        Router::new()
+            .route("/muse-code/models", get(models))
+            .route("/responses", post(complete_responses))
             .route("/v1/chat/completions", post(chat_completions))
             .route("/backend-api/plugins/featured", get(featured_plugins))
-            .with_state(Arc::clone(&self.state))
     }
 
     pub fn requests(&self) -> Vec<OpenAiRequest> {
@@ -275,13 +288,20 @@ async fn models() -> axum::Json<Value> {
     }))
 }
 
+async fn grok_models() -> axum::Json<Value> {
+    axum::Json(json!({
+        "object": "list",
+        "data": [{"id": "grok-4.1-fast", "object": "model", "owned_by": "xai"}]
+    }))
+}
+
 async fn featured_plugins() -> axum::Json<Value> {
     axum::Json(json!([]))
 }
 
-// Muse validates the complete Responses envelope, including sequence numbers.
-// Other agents intentionally also exercise the sparse mock response path.
-async fn muse_responses(
+// Muse and Grok use the complete Responses envelope, including sequence numbers.
+// The default router still exercises the sparse response path.
+async fn complete_responses(
     State(state): State<Arc<MockState>>,
     headers: HeaderMap,
     body: Bytes,

@@ -449,7 +449,7 @@ jobs:
           download_dir="$(mktemp -d "$RUNNER_TEMP/grok-compatibility.XXXXXX")"
           trap 'rm -rf "$download_dir"' EXIT
           test_grok() {
-            local version="$1" artifact="$2" sha="$3" trace_source="$4"
+            local version="$1" artifact="$2" sha="$3"
             local target="$download_dir/$version"
             mkdir "$target" &&
             curl --fail --silent --show-error --location --retry 3 \
@@ -457,15 +457,16 @@ jobs:
               gzip -dc "$target/grok.gz" > "$target/grok" &&
               printf '%s  %s\n' "$sha" "$target/grok" | shasum -a 256 -c &&
               chmod 755 "$target/grok" &&
-              python3 .github/scripts/run-grok-smoke.py \
-                --grok "$target/grok" --daemon bt-daemon/target/debug/bt-daemon \
-                --plugin dist/grok --version "$version" --trace-source "$trace_source"
+              BT_AGENT_INFERENCE_MODE=mock BT_AGENT_INGEST_MODE=mock \
+                GROK_BIN="$target/grok" GROK_TEST_VERSION="$version" GROK_TEST_PLUGIN_DIR="$PWD/dist/grok" \
+                cargo test --manifest-path bt-daemon/Cargo.toml --all-features --locked \
+                  --test grok_integration -- --ignored --nocapture --exact grok_session_emits_traces
           }
           failed=0
           test_grok 1.0.97 grok-1.0.97-macos-aarch64 \
-            0b42371fb80db63b310a90cfef4ddcdab960dcaaae8ee6a7d23e7d18e190ecd1 session_transcript || failed=1
+            0b42371fb80db63b310a90cfef4ddcdab960dcaaae8ee6a7d23e7d18e190ecd1 || failed=1
           test_grok 2.0.6 unified/agent-host-2.0.6-macos-aarch64 \
-            32e4ea936bfbe4465b8bc8dc663e8c48c10f80b0496afb54bc323d15aaf1c2cd hook || failed=1
+            32e4ea936bfbe4465b8bc8dc663e8c48c10f80b0496afb54bc323d15aaf1c2cd || failed=1
           exit "$failed"
       # `bt trace install/update codex` activation against the latest Codex,
       # in an isolated CODEX_HOME. Needs no credentials.
