@@ -5,7 +5,7 @@
 //! dispatch these commands without duplicating agent-specific CLI knowledge.
 
 use crate::agents::{self, Agent, Identity};
-use crate::{HookArgs, ImportArgs, RunArgs, ServeArgs, StatusArgs};
+use crate::{EvalArgs, HookArgs, ImportArgs, RunArgs, ServeArgs, StatusArgs};
 use clap::{Args, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -49,6 +49,8 @@ pub enum TraceCommand {
     Import(ImportArgs),
     /// Launch a coding agent with tracing enabled for this invocation.
     Run(RunArgs),
+    /// Run a coding agent's plugin eval suite and sync it to a Braintrust experiment.
+    Eval(EvalArgs),
 }
 
 #[derive(Debug, Clone, Args)]

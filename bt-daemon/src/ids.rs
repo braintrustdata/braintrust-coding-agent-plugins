@@ -12,7 +12,7 @@ use uuid::Uuid;
 /// a v4 uuid, pinned as a constant so it never changes across builds).
 const NAMESPACE: Uuid = Uuid::from_u128(0x8f2b_4e11_9c7a_4d3e_b6a1_5f0c_2d84_71ae);
 
-const SEP: char = '\u{1f}'; // ASCII unit separator; will not appear in ids/keys.
+pub(crate) const SEP: char = '\u{1f}'; // ASCII unit separator; will not appear in ids/keys.
 
 /// A stable namespace for one agent's native session. Source qualification
 /// prevents two agents that choose the same native session id from sharing
