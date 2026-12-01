@@ -171,8 +171,15 @@ use **Re-run failed jobs** to preserve the completed distribution release.
 The manual `test-release.yml` workflow calls `_release.yml` at the selected
 commit, stamps versions only on the runner, and **overwrites the shared test
 distribution repository** without committing source changes or creating tags
-or releases. It does not require a PR. Pi and OpenCode retain their separate
-npm workflows, dispatched against an already-merged version-bump SHA.
+or releases. It does not require a PR.
+
+Prepare a separate version-bump PR for each Pi or OpenCode release, using a
+branch outside `release/`: that prefix is reserved for the distribution release
+workflow. After merging, delete its branch and dispatch the corresponding npm
+workflow against the merge SHA before creating the next version-bump branch.
+Wait for its configure job to finish before creating another branch. Configure
+checks the first remote branch containing the SHA, which must be `main`; check
+the job output for other existing branches that may cause validation to fail.
 
 Codex and Cursor deployments can run their installed-plugin smoke workflows,
 which trace a real CLI session through the daemon when `OPENAI_API_KEY` or
