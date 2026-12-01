@@ -108,18 +108,25 @@ mod tests {
     #[test]
     fn delegation_preserves_input_arguments_streams_and_status() {
         let current = std::env::current_exe().unwrap();
-        // On Linux, another test's concurrent fork can briefly inherit the
-        // write handle used by copy and cause exec to fail with ETXTBSY.
-        // Hard-link the built harness on the same filesystem to avoid a writer.
-        #[cfg(target_os = "linux")]
-        let tmp = tempfile::tempdir_in(current.parent().unwrap()).unwrap();
-        #[cfg(not(target_os = "linux"))]
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp
             .path()
             .join(format!("selected bt{}", std::env::consts::EXE_SUFFIX));
         #[cfg(target_os = "linux")]
-        std::fs::hard_link(&current, &target).unwrap();
+        {
+            // A concurrent test's fork can inherit a write handle opened in
+            // this process and cause exec to fail with ETXTBSY. Let cp own the
+            // handle and wait for it to exit before launching the fixture.
+            let output = crate::subprocess::background_command("cp")
+                .arg("--")
+                .arg(&current)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            std::fs::set_permissions(&target, std::fs::metadata(&current).unwrap().permissions())
+                .unwrap();
+        }
         #[cfg(not(target_os = "linux"))]
         std::fs::copy(&current, &target).unwrap();
         let output = child(&target, false);
