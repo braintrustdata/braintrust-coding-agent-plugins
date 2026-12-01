@@ -6,6 +6,12 @@ pub(super) struct Events {
     open: HashMap<String, OpenOp>,
     closed: RecentSet<String>,
 }
+impl Events {
+    /// Spans still open, for retirement to flag.
+    pub(super) fn open_ops(&mut self) -> impl Iterator<Item = &mut OpenOp> {
+        self.open.values_mut()
+    }
+}
 impl MuseTranslator {
     pub(super) fn handle_events(&mut self, e: &Envelope, event: MuseEvent) -> Result<Vec<SpanOp>> {
         if !self.opened {
