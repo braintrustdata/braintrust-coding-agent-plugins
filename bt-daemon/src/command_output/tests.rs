@@ -158,7 +158,7 @@ fn doctor_json_is_structured_and_contains_no_credentials() {
         display_name: "Codex".into(),
         settings_path: PathBuf::from("/tmp/braintrust.json"),
         system_settings_path: PathBuf::from("/etc/braintrust/trace.json"),
-        mandatory_span_plugins: Some(Vec::new()),
+        global_span_plugins: Some(Vec::new()),
         settings_present: true,
         project_settings_path: None,
         project_settings_fields: Vec::new(),

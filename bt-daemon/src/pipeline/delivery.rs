@@ -66,6 +66,8 @@ impl<T> Delivery<T> {
 #[async_trait::async_trait]
 pub(crate) trait InputPort: Send {
     type Item: Send;
+    /// Pause live delivery while retaining durable replay obligations.
+    fn pause(&mut self) {}
     /// Permanently remove this subscription's delivery obligation.
     async fn detach(&mut self) -> anyhow::Result<()> {
         anyhow::bail!("input does not support route detachment")
@@ -92,6 +94,9 @@ impl<T: Send + 'static> InputPort for mpsc::Receiver<Delivery<T>> {
 #[async_trait::async_trait]
 impl<T: InputPort + ?Sized> InputPort for Box<T> {
     type Item = T::Item;
+    fn pause(&mut self) {
+        (**self).pause();
+    }
     async fn detach(&mut self) -> anyhow::Result<()> {
         (**self).detach().await
     }

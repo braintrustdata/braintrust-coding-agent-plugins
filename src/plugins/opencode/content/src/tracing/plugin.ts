@@ -28,14 +28,21 @@ export async function readPluginConfig(input: {
           } else {
             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
               throw new TypeError("project settings must be an object");
-            const { route: projectRoute, inherit_plugins: inheritPlugins, ...safe } = parsed;
+            const {
+              route: projectRoute,
+              inherit_user_plugins: inheritUserPlugins,
+              inherit_plugins: legacyInheritPlugins,
+              ...safe
+            } = parsed;
+            const inheritPlugins =
+              inheritUserPlugins !== undefined ? inheritUserPlugins : legacyInheritPlugins;
             if (
               projectRoute !== undefined &&
               (!projectRoute || typeof projectRoute !== "object" || Array.isArray(projectRoute))
             )
               throw new TypeError("project route must be an object");
             if (inheritPlugins !== undefined && typeof inheritPlugins !== "boolean")
-              throw new TypeError("inherit_plugins must be a boolean");
+              throw new TypeError("inherit_user_plugins must be a boolean");
             const userRoute = mergeProjectRoute(
               pluginConfig?.route,
               projectRoute,

@@ -9,7 +9,7 @@ pub struct DoctorCommandOutput {
     pub display_name: String,
     pub settings_path: PathBuf,
     pub system_settings_path: PathBuf,
-    pub mandatory_span_plugins: Option<Vec<PathBuf>>,
+    pub global_span_plugins: Option<Vec<PathBuf>>,
     pub settings_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_settings_path: Option<PathBuf>,
@@ -43,9 +43,9 @@ impl DoctorCommandOutput {
             route,
                 );
         rendered.push_str(&format!(
-            "\nSystem tracing settings: {}\nMandatory span plugins: {}",
+            "\nSystem tracing settings: {}\nGlobal span plugins (configured): {}",
             self.system_settings_path.display(),
-            match &self.mandatory_span_plugins {
+            match &self.global_span_plugins {
                 None => "(unavailable)".into(),
                 Some(paths) if paths.is_empty() => "(none)".into(),
                 Some(paths) => paths

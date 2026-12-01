@@ -174,11 +174,12 @@ fn write_project_setup_at(
                 settings.insert(key.into(), Value::String(value.to_owned()));
             }
         }
-        if args.no_inherit_plugins {
-            settings.insert("inherit_plugins".into(), Value::Bool(false));
-        }
-        if args.inherit_plugins {
-            settings.insert("inherit_plugins".into(), Value::Bool(true));
+        if args.no_inherit_plugins || args.inherit_plugins {
+            settings.remove("inherit_plugins");
+            settings.insert(
+                "inherit_user_plugins".into(),
+                Value::Bool(args.inherit_plugins),
+            );
         }
         if !plugins.is_empty() {
             let route = settings
@@ -485,6 +486,9 @@ mod tests {
         std::fs::create_dir(&plugins).unwrap();
         std::fs::write(plugins.join("redact.mjs"), "export default span => span").unwrap();
         args.plugin.push("plugins/redact.mjs".into());
+        let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        legacy["inherit_plugins"] = Value::Bool(true);
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         args.no_inherit_plugins = true;
         write_project_setup_at(&path, &args, &selection).unwrap();
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -492,12 +496,13 @@ mod tests {
             value["route"]["span_plugins"],
             serde_json::json!(["plugins/redact.mjs"])
         );
-        assert_eq!(value["inherit_plugins"], false);
+        assert_eq!(value["inherit_user_plugins"], false);
+        assert!(value.get("inherit_plugins").is_none());
         args.no_inherit_plugins = false;
         args.inherit_plugins = true;
         write_project_setup_at(&path, &args, &selection).unwrap();
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(value["inherit_plugins"], true);
+        assert_eq!(value["inherit_user_plugins"], true);
         args.plugin.clear();
         args.plugin.push("bad.js".into());
         assert!(write_project_setup_at(&path, &args, &selection).is_err());

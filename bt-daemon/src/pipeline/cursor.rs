@@ -297,6 +297,9 @@ struct SharedCursor(Cursor);
 #[async_trait::async_trait]
 impl InputPort for SharedCursor {
     type Item = Vec<SharedOp>;
+    fn pause(&mut self) {
+        self.0.live.control().pause();
+    }
     async fn detach(&mut self) -> anyhow::Result<()> {
         self.0.session.detach(&self.0.route).await?;
         self.0.live.control().pause();

@@ -126,13 +126,16 @@ export function loadConfig(cwd = process.cwd()): PiConfig {
     try {
       const {
         route: projectRoute,
-        inherit_plugins: inheritPlugins,
+        inherit_user_plugins: inheritUserPlugins,
+        inherit_plugins: legacyInheritPlugins,
         ...safeProjectConfig
       } = projectConfig;
+      const inheritPlugins =
+        inheritUserPlugins !== undefined ? inheritUserPlugins : legacyInheritPlugins;
       if (projectRoute !== undefined && !record(projectRoute))
         throw new TypeError("project route must be an object");
       if (inheritPlugins !== undefined && typeof inheritPlugins !== "boolean")
-        throw new TypeError("inherit_plugins must be a boolean");
+        throw new TypeError("inherit_user_plugins must be a boolean");
       if (record(projectRoute) || inheritPlugins === false) {
         config.route =
           mergeProjectRoute(

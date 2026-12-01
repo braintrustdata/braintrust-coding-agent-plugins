@@ -26,6 +26,7 @@ export interface PluginConfig {
   debug?: boolean;
   additional_metadata?: Record<string, unknown>;
   tags?: string[];
+  inherit_user_plugins?: boolean;
   inherit_plugins?: boolean;
   route?: DaemonSessionRoute;
 }

@@ -118,11 +118,20 @@ pub struct SetupArgs {
     /// Tag applied to each root span. May be repeated or comma-separated.
     #[arg(long = "tag", global = true, value_delimiter = ',')]
     pub tags: Vec<String>,
-    /// Replace inherited span plugins instead of appending to them.
-    #[arg(long, global = true, conflicts_with = "inherit_plugins")]
+    /// Replace inherited user span plugins instead of appending to them.
+    #[arg(
+        long = "no-inherit-user-plugins",
+        alias = "no-inherit-plugins",
+        global = true,
+        conflicts_with = "inherit_plugins"
+    )]
     pub no_inherit_plugins: bool,
     /// Restore inheritance of user-level span plugins.
-    #[arg(long, global = true)]
+    #[arg(
+        long = "inherit-user-plugins",
+        alias = "inherit-plugins",
+        global = true
+    )]
     pub inherit_plugins: bool,
     /// JavaScript span transform to persist for this agent. Repeat to compose
     /// transforms in order.
@@ -143,11 +152,20 @@ pub struct EnableArgs {
     /// Tag applied to each root span. May be repeated or comma-separated.
     #[arg(long = "tag", global = true, value_delimiter = ',')]
     pub tags: Vec<String>,
-    /// Replace inherited span plugins instead of appending to them.
-    #[arg(long, global = true, conflicts_with = "inherit_plugins")]
+    /// Replace inherited user span plugins instead of appending to them.
+    #[arg(
+        long = "no-inherit-user-plugins",
+        alias = "no-inherit-plugins",
+        global = true,
+        conflicts_with = "inherit_plugins"
+    )]
     pub no_inherit_plugins: bool,
     /// Restore inheritance of user-level span plugins.
-    #[arg(long, global = true)]
+    #[arg(
+        long = "inherit-user-plugins",
+        alias = "inherit-plugins",
+        global = true
+    )]
     pub inherit_plugins: bool,
     /// JavaScript span transform to persist. May be repeated.
     #[arg(long, global = true, value_name = "PATH")]
@@ -461,6 +479,17 @@ mod tests {
 
     #[test]
     fn project_plugin_inheritance_flags_are_exclusive() {
+        for flag in [
+            "--no-inherit-user-plugins",
+            "--no-inherit-plugins",
+            "--inherit-user-plugins",
+            "--inherit-plugins",
+        ] {
+            assert!(
+                Cli::try_parse_from(["bt", "install", "claude", "--scope", "project", flag])
+                    .is_ok()
+            );
+        }
         assert!(Cli::try_parse_from([
             "bt",
             "install",

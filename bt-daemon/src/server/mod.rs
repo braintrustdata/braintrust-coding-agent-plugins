@@ -254,6 +254,15 @@ fn now_ms() -> i64 {
 /// drain sessions and remove the socket.
 pub async fn run(args: ServeArgs, opts: ServeOptions) -> anyhow::Result<()> {
     let policy_path = crate::system_trace_config::path()?;
+    let mut system_policy = crate::system_trace_config::watch(policy_path);
+    while matches!(
+        *system_policy.borrow_and_update(),
+        crate::system_trace_config::Policy::Starting
+    ) {
+        system_policy.changed().await.map_err(|_| {
+            anyhow::anyhow!("system tracing configuration watch stopped during startup")
+        })?;
+    }
     let socket = paths::socket_path(args.socket.as_deref());
     let data_dir = paths::data_dir(args.data_dir.as_deref());
     paths::ensure_private_dir(&data_dir)?;
@@ -282,13 +291,7 @@ pub async fn run(args: ServeArgs, opts: ServeOptions) -> anyhow::Result<()> {
 
     let (ready, startup) = oneshot::channel();
     let retention = args.retention();
-    let daemon = Daemon::new_with_startup(
-        opts,
-        data_dir,
-        Some(startup),
-        retention,
-        crate::system_trace_config::watch(policy_path),
-    );
+    let daemon = Daemon::new_with_startup(opts, data_dir, Some(startup), retention, system_policy);
     let idle_timeout = Duration::from_secs(args.idle_timeout_secs);
     let session_idle_timeout = Duration::from_secs(args.session_idle_timeout_secs);
     let recovery_daemon = daemon.clone();

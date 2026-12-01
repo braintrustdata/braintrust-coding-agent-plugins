@@ -534,7 +534,7 @@ async fn doctor_output_at(
     let enabled = settings.tracing_enabled();
     let mut warnings = Vec::new();
     let system_settings_path = crate::system_trace_config::path();
-    let mandatory_span_plugins = match system_settings_path
+    let global_span_plugins = match system_settings_path
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error:#}"))
         .and_then(|path| crate::system_trace_config::SystemTraceConfig::load(path))
@@ -661,7 +661,7 @@ async fn doctor_output_at(
         display_name: args.agent.identity().display_name.into(),
         settings_path,
         system_settings_path: system_settings_path.unwrap_or_default(),
-        mandatory_span_plugins,
+        global_span_plugins,
         settings_present,
         project_settings_path: None,
         project_settings_fields: Vec::new(),

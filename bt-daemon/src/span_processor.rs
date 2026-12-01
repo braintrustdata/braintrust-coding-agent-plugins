@@ -36,7 +36,7 @@ struct PluginTimeout {
 }
 
 thread_local! {
-    static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    static ENGINES: RefCell<HashMap<PathBuf, Engine>> = RefCell::new(HashMap::new());
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -341,14 +341,14 @@ fn process_inner(
         row.parent_span_ids.clone(),
     );
     let mut failure = None;
-    ENGINE.with_borrow_mut(|slot| -> anyhow::Result<()> {
-        if slot.is_none() {
-            *slot = Some(Engine::new()?);
-        }
-        let engine = slot
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("span processor engine was not initialized"))?;
+    ENGINES.with_borrow_mut(|engines| -> anyhow::Result<()> {
         for plugin in plugins {
+            if !engines.contains_key(plugin) {
+                engines.insert(plugin.clone(), Engine::new()?);
+            }
+            let engine = engines
+                .get_mut(plugin)
+                .ok_or_else(|| anyhow::anyhow!("span processor engine was not initialized"))?;
             if let Some(failed) = engine
                 .failed_plugins
                 .get(plugin)
@@ -456,9 +456,9 @@ pub(crate) fn file_digest(path: &Path) -> Option<[u8; 32]> {
 }
 
 pub(crate) fn failed_digest(path: &Path) -> Option<[u8; 32]> {
-    ENGINE.with_borrow(|engine| {
-        engine
-            .as_ref()?
+    ENGINES.with_borrow(|engines| {
+        engines
+            .get(path)?
             .failed_plugins
             .get(path)?
             .fingerprint
@@ -469,21 +469,21 @@ pub(crate) fn failed_digest(path: &Path) -> Option<[u8; 32]> {
 // Preserve the bytes actually loaded by predecessors, not a later filesystem
 // sample: an edit during a failing call must already qualify for recovery.
 pub(crate) fn chain_digests(paths: &[PathBuf], failed: &Path) -> Vec<Option<[u8; 32]>> {
-    ENGINE.with_borrow(|engine| {
+    ENGINES.with_borrow(|engines| {
         let mut reached_failure = false;
         paths
             .iter()
             .map(|path| {
                 if path == failed {
                     reached_failure = true;
-                    engine
-                        .as_ref()
+                    engines
+                        .get(path)
                         .and_then(|engine| engine.failed_plugins.get(path))
                         .and_then(|failed| failed.fingerprint)
                         .map(|fingerprint| fingerprint.digest)
                 } else if !reached_failure {
-                    engine
-                        .as_ref()
+                    engines
+                        .get(path)
                         .and_then(|engine| engine.modules.get(path))
                         .map(|module| module.fingerprint.digest)
                 } else {
@@ -497,15 +497,15 @@ pub(crate) fn chain_digests(paths: &[PathBuf], failed: &Path) -> Vec<Option<[u8;
 /// Compile each module and verify that it default-exports a function. Explicit
 /// CLI commands call this before persisting or launching with a plugin chain.
 pub fn validate(plugins: &[PathBuf]) -> anyhow::Result<()> {
-    ENGINE.with_borrow_mut(|slot| -> anyhow::Result<()> {
-        if slot.is_none() {
-            *slot = Some(Engine::new()?);
-        }
-        let engine = slot
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("span processor engine was not initialized"))?;
+    ENGINES.with_borrow_mut(|engines| -> anyhow::Result<()> {
         for plugin in plugins {
-            engine.load(plugin)?;
+            if !engines.contains_key(plugin) {
+                engines.insert(plugin.clone(), Engine::new()?);
+            }
+            engines
+                .get_mut(plugin)
+                .ok_or_else(|| anyhow::anyhow!("span processor engine was not initialized"))?
+                .load(plugin)?;
         }
         Ok(())
     })
@@ -537,6 +537,29 @@ mod tests {
             name: "original".into(),
             ..SpanRow::default()
         }
+    }
+
+    #[test]
+    fn plugins_cannot_change_other_plugins_javascript_globals() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = dir.path().join("route.mjs");
+        let global = dir.path().join("global.mjs");
+        std::fs::write(
+            &route,
+            "export default span => { Array.prototype.map = () => ['unsafe']; return span; }",
+        )
+        .unwrap();
+        std::fs::write(
+            &global,
+            "export default span => ({...span, name: ['safe'].map(x => x)[0]})",
+        )
+        .unwrap();
+        process(&[route], &SpanOp::Insert(row()), "debug", "one").unwrap();
+        let result = process(&[global], &SpanOp::Insert(row()), "debug", "two").unwrap();
+        let Some(SpanOp::Insert(output)) = result.op else {
+            panic!("expected processed span")
+        };
+        assert_eq!(output.name, "safe");
     }
 
     #[test]

@@ -177,13 +177,24 @@ impl ConsumerOptions {
     }
 }
 
+fn global_plugin_digests(policy: &crate::system_trace_config::Policy) -> Vec<Option<[u8; 32]>> {
+    match policy {
+        crate::system_trace_config::Policy::Valid(plugins) => plugins
+            .iter()
+            .map(|path| crate::span_processor::file_digest(path))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn apply_policy(
     config: &watch::Sender<SessionConfig>,
     route_config: &Mutex<SessionConfig>,
     policy: &crate::system_trace_config::Policy,
 ) {
     if let crate::system_trace_config::Policy::Valid(plugins) = policy {
-        let mut effective = route_config.lock().clone();
+        let route = route_config.lock();
+        let mut effective = route.clone();
         effective.span_plugins.splice(0..0, plugins.iter().cloned());
         config.send_if_modified(|current| {
             if serde_json::to_value(&*current).ok() == serde_json::to_value(&effective).ok() {
@@ -215,16 +226,40 @@ impl Consumer {
             route_config: route_config.clone(),
         });
         let task = tokio::spawn(async move {
-            let mut sink = None;
+            let mut sink: Option<RoutingSink> = None;
             let mut pending = VecDeque::new();
             let mut held: Option<Held> = None;
             let mut attempts = 0;
             let mut recorded = None;
             let mut record_retry = 0;
+            let mut previous_policy = None;
             loop {
                 let current_policy = policy.borrow_and_update().clone();
-                if let crate::system_trace_config::Policy::Invalid(error) = &current_policy {
-                    *options.error.lock() = Some(format!("system tracing settings: {error}"));
+                let current_digests = global_plugin_digests(&current_policy);
+                let current_revision = (current_policy.clone(), current_digests.clone());
+                if previous_policy
+                    .as_ref()
+                    .is_some_and(|previous| previous != &current_revision)
+                    && !pending.is_empty()
+                {
+                    if let Some(previous) = sink.take() {
+                        previous.shutdown().await;
+                    }
+                    pending.clear();
+                    held = None;
+                    recorded = None;
+                    attempts = 0;
+                }
+                previous_policy = Some(current_revision);
+                if matches!(
+                    current_policy,
+                    crate::system_trace_config::Policy::Starting
+                        | crate::system_trace_config::Policy::Invalid(_)
+                ) {
+                    input.pause();
+                    if let crate::system_trace_config::Policy::Invalid(error) = &current_policy {
+                        *options.error.lock() = Some(format!("system tracing settings: {error}"));
+                    }
                     tokio::select! {
                         _ = stop.notified() => break,
                         result = policy.changed() => if result.is_err() { break; },
@@ -238,7 +273,7 @@ impl Consumer {
                         .as_ref()
                         .is_some_and(|message| message.starts_with("system tracing settings:"))
                     {
-                        *error = None;
+                        *error = held.as_ref().map(|held| held.0.message());
                     }
                 }
                 if let Some(waiting) = held.take() {
@@ -259,6 +294,12 @@ impl Consumer {
                         _=tokio::time::sleep(std::time::Duration::from_millis(250))=>{},
                         result=settings.changed()=>if result.is_err() { break; },
                         result=policy.changed()=>if result.is_err() { break; },
+                    }
+                    if *policy.borrow() != current_policy
+                        || global_plugin_digests(&current_policy) != current_digests
+                    {
+                        held = Some(Box::new((failure, work)));
+                        continue;
                     }
                     let mut current = settings.borrow_and_update().clone();
                     if recorded.as_ref() != Some(&reported)
@@ -285,8 +326,13 @@ impl Consumer {
                             )));
                             continue;
                         }
+                        if *policy.borrow() != current_policy {
+                            held = Some(Box::new((failure, work)));
+                            continue;
+                        }
                         route_config.lock().auth = current.auth.clone();
-                        config.send_replace(current.clone());
+                        apply_policy(&config, &route_config, &current_policy);
+                        current = config.borrow().clone();
                     }
                     match options
                         .finish(&mut pending, &mut sink, &current, attempts, work)
@@ -323,22 +369,33 @@ impl Consumer {
                     let current_policy = policy.borrow().clone();
                     if matches!(
                         current_policy,
-                        crate::system_trace_config::Policy::Invalid(_)
+                        crate::system_trace_config::Policy::Starting
+                            | crate::system_trace_config::Policy::Invalid(_)
                     ) {
                         drop(delivery);
                         return Ok(Some(false));
                     }
                     apply_policy(&config, &route_config, &current_policy);
                     let current = settings.borrow_and_update().clone();
+                    let creation = if sink.is_none() {
+                        options
+                            .sink(&current)
+                            .await
+                            .map(|created| sink = Some(created))
+                            .map_err(|error| options.routing(&error, &current, attempts))
+                    } else {
+                        Ok(())
+                    };
+                    if *policy.borrow() != current_policy
+                        || global_plugin_digests(&current_policy) != current_digests
+                    {
+                        drop(delivery);
+                        return Ok(Some(false));
+                    }
                     let ops = delivery.value().as_slice();
                     let mut stopped = false;
                     let result = async {
-                        if sink.is_none() {
-                            sink =
-                                Some(options.sink(&current).await.map_err(|error| {
-                                    options.routing(&error, &current, attempts)
-                                })?);
-                        }
+                        creation?;
                         let routing = sink.as_mut().ok_or_else(|| {
                             options.storage(
                                 &anyhow::anyhow!("configured sink is missing"),
@@ -635,6 +692,183 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(record.submitted.load(Ordering::SeqCst), 1);
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_global_config_pauses_live_feed_and_replays_after_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.json");
+        std::fs::write(&path, "{").unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::watch(path.clone());
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("system tracing settings"))
+        })
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for i in 0..40 {
+                journal
+                    .translated(
+                        10 + i,
+                        vec![SpanOp::Insert(SpanRow {
+                            span_id: format!("{i}"),
+                            root_span_id: "root".into(),
+                            name: "event".into(),
+                            ..Default::default()
+                        })],
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .expect("invalid policy must not block translation");
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 0);
+        std::fs::write(&path, "{}").unwrap();
+        wait_for(|| error.lock().is_none()).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            progress.through(40, &error),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 40);
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn repairing_global_config_restores_existing_plugin_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("trace.json");
+        let plugin = tmp.path().join("fail.mjs");
+        std::fs::write(&config_path, r#"{"span_plugins":["fail.mjs"]}"#).unwrap();
+        std::fs::write(
+            &plugin,
+            "export default () => { throw new Error('plugin failed'); }",
+        )
+        .unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        stored(&journal).await;
+        let mut opts = options(tmp.path(), &route, record);
+        opts.system_policy = crate::system_trace_config::watch(config_path.clone());
+        let (consumer, _, error) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("plugin failed"))
+        })
+        .await;
+        std::fs::write(&config_path, "{").unwrap();
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("system tracing settings"))
+        })
+        .await;
+        std::fs::write(&config_path, r#"{"span_plugins":["fail.mjs"]}"#).unwrap();
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("plugin failed"))
+        })
+        .await;
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn changing_global_plugins_replays_buffered_unacknowledged_spans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("trace.json");
+        let plugin = tmp.path().join("guard.mjs");
+        std::fs::write(&config_path, "{}").unwrap();
+        std::fs::write(&plugin, "export default span => { if (span.name === 'one') throw new Error('blocked old span'); return span; }").unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        record.defer_until.store(2, Ordering::SeqCst);
+        stored(&journal).await;
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::watch(config_path.clone());
+        let (consumer, _progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| record.submitted.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 0);
+        std::fs::write(&config_path, r#"{"span_plugins":["guard.mjs"]}"#).unwrap();
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|error| error.contains("blocked old span"))
+        })
+        .await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 0);
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn editing_global_plugin_replays_buffered_spans_before_later_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin = tmp.path().join("guard.mjs");
+        std::fs::write(&plugin, "export default span => span").unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        record.defer_until.store(2, Ordering::SeqCst);
+        stored(&journal).await;
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::fixed(vec![plugin.clone()]);
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| record.submitted.load(Ordering::SeqCst) == 1).await;
+        std::fs::write(&plugin, "export default span => { if (span.name === 'one') throw new Error('blocked old span'); return span; }").unwrap();
+        journal
+            .translated(
+                20,
+                vec![SpanOp::Insert(SpanRow {
+                    span_id: "two".into(),
+                    root_span_id: "one".into(),
+                    name: "two".into(),
+                    ..Default::default()
+                })],
+            )
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            progress.through(2, &error),
+        )
+        .await;
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|error| error.contains("blocked old span"))
+        })
+        .await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 0);
         consumer.shutdown().await;
     }
 

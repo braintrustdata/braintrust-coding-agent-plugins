@@ -92,12 +92,15 @@ user-level plugins, and their paths are relative to `.braintrust.json`:
 bt trace install claude --scope project --plugin ./scripts/redact.mjs
 ```
 
-Use `--no-inherit-plugins` to run only the project's plugins; use
-`--inherit-plugins` to restore the default. A project configuration can execute
+Use `--no-inherit-user-plugins` to omit the user-level plugins; use
+`--inherit-user-plugins` to restore the default. The project setting is
+`inherit_user_plugins`; the earlier `inherit_plugins` spelling remains supported.
+If both are present, `inherit_user_plugins` takes precedence. The earlier `--no-inherit-plugins` and `--inherit-plugins` flags are also aliases.
+A project configuration can execute
 the JavaScript plugins it names when tracing runs, so review them before using
 tracing in a repository.
 
-Managed `bt trace run` takes precedence over both scopes. For example,
+Managed `bt trace run` takes precedence over user and project settings. For example,
 `bt trace run codex --inherit` starts from user and project settings before
 applying invocation options; `--no-inherit-plugins` replaces the inherited
 plugin chain for that invocation. `bt trace doctor <agent>` shows the current
@@ -133,9 +136,9 @@ destination, flush mode, and metadata. Setup saves a stable `route.auth.profile_
 production resolves and refreshes them through `bt`. `bt trace run` supplies a
 process-local settings overlay and never changes any of these files.
 
-### System-wide mandatory plugins
+### Global span plugins
 
-Administrators can configure mandatory span plugins for all users, agents, projects,
+Administrators can configure global span plugins for all users, agents, projects,
 and invocations in `/etc/braintrust/trace.json` (macOS and Linux) or
 `%ProgramData%\Braintrust\trace.json` (Windows):
 
@@ -145,10 +148,11 @@ and invocations in `/etc/braintrust/trace.json` (macOS and Linux) or
 }
 ```
 
-Paths may be absolute or relative to this file. Mandatory plugins run first,
+Paths may be absolute or relative to this file. Global plugins run first,
 followed by route plugins; project and invocation options cannot remove them.
-Protect the configuration and plugin files with system permissions. Configuration changes are loaded automatically. `bt trace doctor <agent>`
-shows the system configuration and mandatory plugins. An invalid or unreadable
+Protect the configuration and plugin files with system permissions. Configuration
+changes are loaded automatically. `bt trace doctor <agent>` shows the configured
+global plugins. An invalid or unreadable
 configuration or a plugin failure holds delivery until it is fixed.
 An absent file leaves existing behavior unchanged. This protects delivery through
 Braintrust tracing, not against a user who can bypass or replace the software.
@@ -221,7 +225,7 @@ bt trace install codex --plugin ./redact.mjs --plugin ./tag-ci.mjs
 merge with, plugins saved by `enable`:
 
 ```bash
-# Only local.mjs runs; redact.mjs and tag-ci.mjs remain global enable behavior.
+# local.mjs replaces the user-level redact.mjs and tag-ci.mjs for this run.
 bt trace run --plugin ./local.mjs codex -- "summarize this change"
 
 # Only sanitize-history.mjs transforms spans produced by this import.
@@ -242,8 +246,8 @@ portable.
 The environment map is captured from the daemon process when each worker-local
 span processor is constructed. Plugins execute in bounded, thread-local
 QuickJS runtimes with no filesystem or network host APIs. Modules must be
-self-contained and transforms must be stateless: module globals belong to a
-worker thread, not a session. Every configured plugin is mandatory. A plugin
+self-contained and transforms must be stateless: each plugin has its own JavaScript
+context, and module globals belong to a worker thread, not a session. Every configured plugin is mandatory. A plugin
 failure holds the affected route at its earliest unresolved SpanOp; other routes
 continue independently. Calls have a one-second total budget, including input
 conversion, synchronous execution, and output conversion. Timeout diagnostics

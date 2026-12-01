@@ -115,16 +115,20 @@ impl AgentSettings {
         } else {
             Self::default()
         };
-        let inherit_plugins = object
-            .get("inherit_plugins")
+        let inherit_user_plugins = object
+            .get("inherit_user_plugins")
+            .or_else(|| object.get("inherit_plugins"))
             .map(|value| {
                 value.as_bool().ok_or_else(|| {
-                    anyhow::anyhow!("inherit_plugins in {} must be a boolean", path.display())
+                    anyhow::anyhow!(
+                        "inherit_user_plugins in {} must be a boolean",
+                        path.display()
+                    )
                 })
             })
             .transpose()?
             .unwrap_or(true);
-        if !inherit_plugins {
+        if !inherit_user_plugins {
             if let Some(route) = &mut settings.route {
                 route.span_plugins.clear();
             }
@@ -624,6 +628,41 @@ mod tests {
             .route
             .unwrap();
         assert_eq!(route.span_plugins, [plugin.canonicalize().unwrap()]);
+        std::fs::write(&project, r#"{"inherit_user_plugins":false}"#).unwrap();
+        assert!(
+            AgentSettings::load_hook_with_project(&user, Some(&project), None)
+                .unwrap()
+                .route
+                .unwrap()
+                .span_plugins
+                .is_empty()
+        );
+        std::fs::write(
+            &project,
+            r#"{"inherit_plugins":false,"inherit_user_plugins":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentSettings::load_hook_with_project(&user, Some(&project), None)
+                .unwrap()
+                .route
+                .unwrap()
+                .span_plugins,
+            [PathBuf::from("user.mjs")]
+        );
+        std::fs::write(
+            &project,
+            r#"{"inherit_plugins":true,"inherit_user_plugins":false}"#,
+        )
+        .unwrap();
+        assert!(
+            AgentSettings::load_hook_with_project(&user, Some(&project), None)
+                .unwrap()
+                .route
+                .unwrap()
+                .span_plugins
+                .is_empty()
+        );
         std::fs::write(&project, r#"{"inherit_plugins":false}"#).unwrap();
         assert!(
             AgentSettings::load_hook_with_project(&user, Some(&project), None)

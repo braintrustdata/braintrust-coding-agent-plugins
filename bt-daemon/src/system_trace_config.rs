@@ -48,7 +48,29 @@ impl SystemTraceConfig {
         let raw = match std::fs::read(path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
+                for entry in path.ancestors() {
+                    match std::fs::symlink_metadata(entry) {
+                        Ok(metadata)
+                            if metadata.file_type().is_symlink()
+                                && std::fs::metadata(entry).is_err() =>
+                        {
+                            return Err(error).with_context(|| {
+                                format!(
+                                    "broken system tracing configuration path {}",
+                                    entry.display()
+                                )
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(error).with_context(|| {
+                                format!("inspect system tracing configuration {}", entry.display())
+                            })
+                        }
+                    }
+                }
+                return Ok(Self::default());
             }
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -63,7 +85,7 @@ impl SystemTraceConfig {
             .context("system tracing configuration has no parent directory")?;
         for plugin in &mut config.span_plugins {
             if plugin.as_os_str().is_empty() {
-                anyhow::bail!("empty mandatory plugin path in {}", path.display());
+                anyhow::bail!("empty global plugin path in {}", path.display());
             }
             if plugin.is_relative() {
                 *plugin = directory.join(&*plugin);
@@ -76,6 +98,7 @@ impl SystemTraceConfig {
 /// Live system policy. An invalid policy prevents delivery until it is repaired.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Policy {
+    Starting,
     Valid(Vec<PathBuf>),
     Invalid(String),
 }
@@ -103,103 +126,143 @@ fn canonical_location(path: &Path) -> PathBuf {
 pub(crate) fn watch(path: PathBuf) -> tokio::sync::watch::Receiver<Policy> {
     use notify::{RecursiveMode, Watcher};
 
-    let (sender, receiver) = tokio::sync::watch::channel(Policy::Invalid(
-        "system tracing configuration watch is starting".into(),
-    ));
-    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = tokio::sync::watch::channel(Policy::Starting);
     tokio::spawn(async move {
-        let mut watcher = match notify::recommended_watcher(move |event| {
-            let _ = events_tx.send(event);
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                sender.send_replace(Policy::Invalid(format!(
-                    "cannot watch system tracing configuration: {error}"
-                )));
-                return;
-            }
-        };
-        let mut watched = Vec::<PathBuf>::new();
-        loop {
-            // Watch existing ancestors individually so a newly created or replaced
-            // configuration directory can be registered without a recursive watch.
-            let mut watch_error = None;
-            if let Some(parent) = path.parent() {
-                let directories: Vec<PathBuf> = parent
-                    .ancestors()
-                    .filter(|directory| directory.is_dir())
-                    .take(2)
-                    .map(Path::to_path_buf)
-                    .collect();
-                for directory in &directories {
-                    if watched.contains(directory) {
-                        continue;
-                    }
-                    match watcher.watch(directory, RecursiveMode::NonRecursive) {
-                        Ok(()) => watched.push(directory.clone()),
-                        Err(error) => {
-                            watch_error =
-                                Some(format!("cannot watch {}: {error}", directory.display()));
-                            break;
+        'restart: loop {
+            let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut watcher = match notify::recommended_watcher(move |event| {
+                let _ = events_tx.send(event);
+            }) {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    sender.send_replace(Policy::Invalid(format!(
+                        "cannot watch system tracing configuration: {error}"
+                    )));
+                    tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
+                    continue;
+                }
+            };
+            let mut watched = Vec::<PathBuf>::new();
+            loop {
+                // Watch existing ancestors individually so a newly created or replaced
+                // configuration directory can be registered without a recursive watch.
+                let mut watch_error = None;
+                let canonical_target = match std::fs::read_link(&path) {
+                    Ok(target) if target.is_absolute() => canonical_location(&target),
+                    Ok(target) => canonical_location(
+                        &path.parent().unwrap_or_else(|| Path::new(".")).join(target),
+                    ),
+                    Err(_) => canonical_location(&path),
+                };
+                let configured_target = path
+                    .parent()
+                    .map(|parent| {
+                        canonical_location(parent).join(path.file_name().unwrap_or_default())
+                    })
+                    .unwrap_or_else(|| path.clone());
+                if let Some(parent) = path.parent() {
+                    let mut directories = Vec::new();
+                    for location in [parent, canonical_target.parent().unwrap_or(parent)] {
+                        for directory in location
+                            .ancestors()
+                            .filter(|directory| directory.is_dir())
+                            .take(2)
+                        {
+                            let directory = canonical_location(directory);
+                            if !directories.contains(&directory) {
+                                directories.push(directory);
+                            }
                         }
                     }
-                }
-                if watch_error.is_none() {
-                    let mut index = 0;
-                    while index < watched.len() {
-                        if directories.contains(&watched[index]) {
-                            index += 1;
+                    if directories.is_empty() {
+                        watch_error = Some(format!(
+                            "cannot watch an existing parent of {}",
+                            path.display()
+                        ));
+                    }
+                    for directory in &directories {
+                        if watched.contains(directory) {
                             continue;
                         }
-                        let removed = watched.remove(index);
-                        if let Err(error) = watcher.unwatch(&removed) {
-                            tracing::debug!(path = %removed.display(), %error, "configuration watch already removed");
+                        match watcher.watch(directory, RecursiveMode::NonRecursive) {
+                            Ok(()) => watched.push(directory.clone()),
+                            Err(error) => {
+                                watch_error =
+                                    Some(format!("cannot watch {}: {error}", directory.display()));
+                                break;
+                            }
                         }
                     }
-                }
-            } else {
-                watch_error = Some("system tracing configuration has no parent directory".into());
-            }
-            let next = match watch_error {
-                Some(error) => Policy::Invalid(error),
-                None => Policy::read(&path),
-            };
-            sender.send_if_modified(|current| {
-                if *current == next {
-                    false
+                    if watch_error.is_none() {
+                        let mut index = 0;
+                        while index < watched.len() {
+                            if directories.contains(&watched[index]) {
+                                index += 1;
+                                continue;
+                            }
+                            let removed = watched.remove(index);
+                            if let Err(error) = watcher.unwatch(&removed) {
+                                tracing::debug!(path = %removed.display(), %error, "configuration watch already removed");
+                            }
+                        }
+                    }
                 } else {
-                    *current = next;
-                    true
+                    watch_error =
+                        Some("system tracing configuration has no parent directory".into());
                 }
-            });
-            let canonical_target = canonical_location(&path);
-            loop {
-                tokio::select! {
-                    _ = sender.closed() => return,
-                    event = events_rx.recv() => match event {
-                        None => {
-                            sender.send_replace(Policy::Invalid("system tracing configuration watch stopped".into()));
-                            return;
-                        }
-                        Some(Err(error)) => {
-                            sender.send_replace(Policy::Invalid(format!("system tracing configuration watch failed: {error}")));
-                            break;
-                        }
-                        Some(Ok(event)) => {
-                            if event.need_rescan() || event.paths.is_empty() || event.paths.iter().any(|changed| canonical_target.starts_with(changed) || changed == &canonical_target) {
-                                for changed in &event.paths {
-                                    let mut index = 0;
-                                    while index < watched.len() {
-                                        let canonical = canonical_location(&watched[index]);
-                                        if canonical == *changed {
-                                            let removed = watched.remove(index);
-                                            if let Err(error) = watcher.unwatch(&removed) {
-                                                tracing::debug!(path = %removed.display(), %error, "configuration watch already removed");
-                                            }
-                                        } else { index += 1; }
+                let failed = watch_error.is_some();
+                let next = match watch_error {
+                    Some(error) => Policy::Invalid(error),
+                    None => Policy::read(&path),
+                };
+                sender.send_if_modified(|current| {
+                    if *current == next {
+                        false
+                    } else {
+                        *current = next;
+                        true
+                    }
+                });
+                if failed {
+                    tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
+                    continue 'restart;
+                }
+                loop {
+                    tokio::select! {
+                        _ = sender.closed() => return,
+                        event = events_rx.recv() => match event {
+                            None => {
+                                sender.send_replace(Policy::Invalid("system tracing configuration watch stopped".into()));
+                                tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
+                                continue 'restart;
+                            }
+                            Some(Err(error)) => {
+                                sender.send_replace(Policy::Invalid(format!("system tracing configuration watch failed: {error}")));
+                                tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
+                                continue 'restart;
+                            }
+                            Some(Ok(event)) => {
+                                use notify::event::{AccessKind, AccessMode, EventKind};
+                                if !event.need_rescan() && matches!(event.kind, EventKind::Access(kind) if !matches!(kind, AccessKind::Close(AccessMode::Write))) { continue; }
+                                if event.need_rescan() || event.paths.is_empty() || event.paths.iter().any(|changed| {
+                                    let entry = changed.parent().map(|parent| canonical_location(parent).join(changed.file_name().unwrap_or_default())).unwrap_or_else(|| changed.clone());
+                                    let changed = canonical_location(changed);
+                                    canonical_target.starts_with(&changed) || configured_target.starts_with(&entry)
+                                }) {
+                                    for changed in &event.paths {
+                                        let mut index = 0;
+                                        while index < watched.len() {
+                                            let canonical = canonical_location(&watched[index]);
+                                            if canonical == canonical_location(changed) {
+                                                let removed = watched.remove(index);
+                                                if let Err(error) = watcher.unwatch(&removed) {
+                                                    tracing::debug!(path = %removed.display(), %error, "configuration watch already removed");
+                                                }
+                                            } else { index += 1; }
+                                        }
                                     }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
@@ -260,6 +323,74 @@ mod tests {
         .await;
         std::fs::write(&path, r#"{"span_plugins":["four.mjs"]}"#).unwrap();
         wait_for(&mut policy, Policy::Valid(vec![directory.join("four.mjs")])).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watches_symlink_target_and_holds_when_target_is_missing() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let target_dir = tmp.path().join("target");
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::create_dir(&target_dir).unwrap();
+        let config = config_dir.join("trace.json");
+        let target = target_dir.join("policy.json");
+        symlink(&target, &config).unwrap();
+        assert!(SystemTraceConfig::load(&config).is_err());
+        let mut policy = watch(config.clone());
+        async fn wait(
+            policy: &mut tokio::sync::watch::Receiver<Policy>,
+            predicate: impl Fn(&Policy) -> bool,
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if predicate(&policy.borrow_and_update()) {
+                        return;
+                    }
+                    policy.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        }
+        wait(
+            &mut policy,
+            |p| matches!(p, Policy::Invalid(message) if message.contains("broken")),
+        )
+        .await;
+        std::fs::write(&target, r#"{"span_plugins":["one.mjs"]}"#).unwrap();
+        wait(&mut policy, |p| {
+            *p == Policy::Valid(vec![config_dir.join("one.mjs")])
+        })
+        .await;
+        std::fs::write(&target, r#"{"span_plugins":["two.mjs"]}"#).unwrap();
+        wait(&mut policy, |p| {
+            *p == Policy::Valid(vec![config_dir.join("two.mjs")])
+        })
+        .await;
+        std::fs::remove_file(&target).unwrap();
+        wait(
+            &mut policy,
+            |p| matches!(p, Policy::Invalid(message) if message.contains("broken")),
+        )
+        .await;
+        let other_dir = tmp.path().join("other");
+        std::fs::create_dir(&other_dir).unwrap();
+        let other = other_dir.join("new.json");
+        std::fs::write(&other, r#"{"span_plugins":["new.mjs"]}"#).unwrap();
+        let replacement = config_dir.join("replacement");
+        symlink(&other, &replacement).unwrap();
+        std::fs::rename(&replacement, &config).unwrap();
+        wait(&mut policy, |p| {
+            *p == Policy::Valid(vec![config_dir.join("new.mjs")])
+        })
+        .await;
+        std::fs::write(&other, r#"{"span_plugins":["newer.mjs"]}"#).unwrap();
+        wait(&mut policy, |p| {
+            *p == Policy::Valid(vec![config_dir.join("newer.mjs")])
+        })
+        .await;
     }
 
     #[test]
