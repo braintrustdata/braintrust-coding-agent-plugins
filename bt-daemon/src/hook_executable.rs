@@ -107,11 +107,21 @@ mod tests {
 
     #[test]
     fn delegation_preserves_input_arguments_streams_and_status() {
+        let current = std::env::current_exe().unwrap();
+        // On Linux, another test's concurrent fork can briefly inherit the
+        // write handle used by copy and cause exec to fail with ETXTBSY.
+        // Hard-link the built harness on the same filesystem to avoid a writer.
+        #[cfg(target_os = "linux")]
+        let tmp = tempfile::tempdir_in(current.parent().unwrap()).unwrap();
+        #[cfg(not(target_os = "linux"))]
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp
             .path()
             .join(format!("selected bt{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
+        #[cfg(target_os = "linux")]
+        std::fs::hard_link(&current, &target).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        std::fs::copy(&current, &target).unwrap();
         let output = child(&target, false);
         assert_eq!(output.status.code(), Some(23), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
