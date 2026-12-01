@@ -51,8 +51,8 @@ All support `bt trace install`, `enable`, `update`, `disable`, and `doctor`.
 | [Google Antigravity](src/plugins/antigravity/content/README.md) | `antigravity` | — | Yes | [GitHub](https://github.com/braintrustdata/braintrust-antigravity-plugin) |
 | [Claude Code](src/plugins/claude/content/README.md) | `claude` | Yes | Yes | [GitHub](https://github.com/braintrustdata/braintrust-claude-plugin) |
 | [Codex](src/plugins/codex/content/README.md) | `codex` | Yes | Yes | [GitHub](https://github.com/braintrustdata/braintrust-codex-plugin) |
-| [Cursor](src/plugins/cursor/content/README.md) | `cursor` | Yes | Yes, transcript-limited | [GitHub](https://github.com/braintrustdata/braintrust-cursor-extension) |
-| [Grok](src/plugins/grok/content/README.md) | `grok` | — | — | [GitHub](https://github.com/braintrustdata/braintrust-grok-plugin) |
+| [Grok Build desktop / Cursor](src/plugins/cursor/content/README.md) | `grok-build-desktop` (`cursor`) | Legacy Cursor CLI only | Yes, Cursor-format transcripts | [GitHub](https://github.com/braintrustdata/braintrust-cursor-extension) |
+| [Grok Build TUI / legacy Grok](src/plugins/grok/content/README.md) | `grok-build` (`grok`) | — | — | [GitHub](https://github.com/braintrustdata/braintrust-grok-plugin) |
 | [OpenCode](src/plugins/opencode/content/README.md) | `opencode` | Yes | — | [npm](https://www.npmjs.com/package/@braintrust/trace-opencode) |
 | [Pi](src/plugins/pi/content/README.md) | `pi` | Yes | — | [npm](https://www.npmjs.com/package/@braintrust/pi-extension) |
 
@@ -64,7 +64,7 @@ bt trace run --project my-coding-agent claude -- -p "summarize this repository"
 bt trace import claude SESSION_ID
 bt trace import claude SESSION_ID --attach
 bt trace run --project my-coding-agent cursor
-bt trace import cursor SESSION_ID --attach
+bt trace import grok-build-desktop SESSION_ID --attach
 ```
 
 See the agent guides for limitations.

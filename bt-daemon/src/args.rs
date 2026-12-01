@@ -236,6 +236,7 @@ pub enum ImportSource {
     Codex,
     #[value(alias = "muse-code")]
     Muse,
+    #[value(name = "grok-build-desktop", alias = "cursor")]
     Cursor,
     #[value(name = "claude", alias = "claude-code")]
     Claude,
@@ -350,6 +351,7 @@ pub enum RunSource {
     Codex,
     #[value(alias = "muse-code")]
     Muse,
+    /// Launch the legacy Cursor CLI.
     Cursor,
     #[value(name = "claude", alias = "claude-code")]
     Claude,

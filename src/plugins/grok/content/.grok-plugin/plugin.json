@@ -1,6 +1,6 @@
 {
   "name": "trace-grok",
-  "description": "Beta Braintrust tracing for Grok sessions with transcript-reconstructed LLM and tool spans.",
+  "description": "Trace Grok Build TUI and legacy Grok CLI sessions in Braintrust.",
   "version": "0.0.7",
   "author": {
     "name": "Braintrust"

@@ -1,13 +1,16 @@
 use super::{Agent, Identity, Register, Registrar};
 use std::sync::Arc;
 
+mod hook_transcript;
+pub(crate) use hook_transcript::HookTranscript;
+
 pub(crate) struct Grok;
 
 pub(crate) const IDENTITY: Identity = Identity {
     id: "grok",
     source: "grok",
     aliases: &[],
-    display_name: "Grok",
+    display_name: "Grok Build TUI",
 };
 
 impl Agent for Grok {

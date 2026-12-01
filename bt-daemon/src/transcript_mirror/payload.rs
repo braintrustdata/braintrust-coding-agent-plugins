@@ -1,4 +1,4 @@
-use super::{ClaudeChildReference, GrokReferences, Observation, Reference, Snapshot};
+use super::{ClaudeChildReference, Observation, Reference, Snapshot};
 
 /// Decode the known capture protocol once at the envelope boundary. Native
 /// agent data remains in the raw journal and is decoded by its own translator.
@@ -15,8 +15,6 @@ pub(crate) struct TranscriptPayload {
     pub mirror: Option<Reference>,
     #[serde(rename = "_bt_claude_transcript_mirrors")]
     pub claude_mirrors: Option<std::collections::BTreeMap<String, Reference>>,
-    #[serde(rename = "_bt_grok_transcript_mirrors")]
-    pub grok_mirrors: Option<GrokReferences>,
     #[serde(rename = "_bt_transcript_observation")]
     pub observation: Option<Observation>,
     #[serde(rename = "_bt_transcript_snapshot")]

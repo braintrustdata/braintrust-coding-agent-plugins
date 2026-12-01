@@ -107,11 +107,28 @@ mod tests {
 
     #[test]
     fn delegation_preserves_input_arguments_streams_and_status() {
+        let current = std::env::current_exe().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp
             .path()
             .join(format!("selected bt{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            // A concurrent test's fork can inherit a write handle opened in
+            // this process and cause exec to fail with ETXTBSY. Let cp own the
+            // handle and wait for it to exit before launching the fixture.
+            let output = crate::subprocess::background_command("cp")
+                .arg("--")
+                .arg(&current)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            std::fs::set_permissions(&target, std::fs::metadata(&current).unwrap().permissions())
+                .unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::fs::copy(&current, &target).unwrap();
         let output = child(&target, false);
         assert_eq!(output.status.code(), Some(23), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);

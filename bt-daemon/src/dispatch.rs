@@ -510,13 +510,13 @@ const GROK_TERMINAL_SNAPSHOT_QUIET_PERIOD: std::time::Duration =
     std::time::Duration::from_millis(10);
 
 async fn hydrate_grok_transcript_references(data_dir: &std::path::Path, env: &mut Envelope) {
-    let Ok(fields) = TranscriptPayload::decode(&env.payload) else {
+    let Ok(fields) = crate::agents::grok::HookTranscript::decode(&env.payload) else {
         return;
     };
-    let Some(transcript) = fields.transcript_path.map(std::path::PathBuf::from) else {
+    if fields.is_agent_host() {
         return;
-    };
-    let Some(session_dir) = transcript.parent() else {
+    }
+    let Some(session_dir) = fields.path().and_then(std::path::Path::parent) else {
         return;
     };
     let mirror_session = crate::ids::session_namespace(&env.source, &env.session_id);
@@ -741,7 +741,8 @@ mod tests {
             managed_run_id: None,
             capture: None,
             payload: serde_json::json!({
-                "transcriptPath": session.join("chat_history.jsonl")
+                "transcriptPath": session.join("chat_history.jsonl"),
+                "transcript_path": session.join("chat_history.jsonl")
             }),
             route: None,
             config: None,
