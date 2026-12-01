@@ -35,6 +35,7 @@ impl PolicyGuard {
 struct Response {
     result: anyhow::Result<u64>,
     pending: bool,
+    pending_span_ids: Option<Vec<String>>,
     permalink: Option<String>,
 }
 
@@ -52,6 +53,8 @@ pub(crate) struct RoutingSink {
     config: Option<SessionConfig>,
     policy_guard: Option<PolicyGuard>,
     pending: bool,
+    pending_span_ids: Option<Vec<String>>,
+    deferred: Vec<super::live::SharedOp>,
     permalink: Option<String>,
 }
 
@@ -73,7 +76,6 @@ impl RoutingSink {
                 let request = delivery.value();
                 let (result, state) = match &request.operation {
                     Operation::Emit(ops) => {
-                        let was_stopped = stopped;
                         let mut ops = ops.clone();
                         prepare.apply_shared(&mut ops, &request.config);
                         plugins.configure(&request.config.span_plugins);
@@ -130,12 +132,12 @@ impl RoutingSink {
                             }
                         }
                         super::prepare::unique_tags(&mut prepared);
-                        if request
-                            .policy_guard
-                            .as_ref()
-                            .is_some_and(PolicyGuard::changed)
+                        if !stopped
+                            && request
+                                .policy_guard
+                                .as_ref()
+                                .is_some_and(PolicyGuard::changed)
                         {
-                            stopped = was_stopped;
                             let request = match delivery.into_completed().await {
                                 Ok(request) => request,
                                 Err(failed) => {
@@ -157,6 +159,7 @@ impl RoutingSink {
                                     report: false,
                                 })),
                                 pending: state.pending,
+                                pending_span_ids: state.pending_span_ids,
                                 permalink: state.permalink,
                             });
                             continue;
@@ -238,6 +241,7 @@ impl RoutingSink {
                 let _ = request.reply.send(Response {
                     result,
                     pending: state.pending,
+                    pending_span_ids: state.pending_span_ids,
                     permalink: state.permalink,
                 });
             }
@@ -248,6 +252,8 @@ impl RoutingSink {
             config: None,
             policy_guard: None,
             pending: false,
+            pending_span_ids: None,
+            deferred: Vec::new(),
             permalink: None,
         }
     }
@@ -263,6 +269,14 @@ impl RoutingSink {
             policy,
             digests,
         });
+    }
+
+    /// Return the original operations that have not reached the sink yet.
+    /// Unknown sink state cannot safely distinguish accepted from deferred.
+    pub fn deferred_ops(&self) -> Option<Vec<super::live::SharedOp>> {
+        self.pending_span_ids
+            .as_ref()
+            .map(|_| self.deferred.clone())
     }
 
     pub async fn shutdown(self) {
@@ -300,6 +314,7 @@ impl RoutingSink {
             .await
             .map_err(|_| anyhow::anyhow!("routing actor dropped its reply"))?;
         self.pending = response.pending;
+        self.pending_span_ids = response.pending_span_ids;
         self.permalink = response.permalink;
         response.result
     }
@@ -320,10 +335,23 @@ impl Sink for RoutingSink {
         .await
     }
     async fn emit_shared(&mut self, ops: &[super::live::SharedOp]) -> anyhow::Result<u64> {
-        self.request(Operation::Emit(ops.to_vec())).await
+        let count = self.request(Operation::Emit(ops.to_vec())).await?;
+        if self.pending_span_ids.is_some() {
+            self.deferred.extend_from_slice(ops);
+        }
+        Ok(count)
     }
     async fn flush(&mut self) -> anyhow::Result<()> {
-        self.request(Operation::Flush).await.map(|_| ())
+        self.request(Operation::Flush).await?;
+        if let Some(ids) = &self.pending_span_ids {
+            self.deferred.retain(|op| {
+                let (SpanOp::Insert(row) | SpanOp::Merge(row)) = op.as_ref();
+                ids.contains(&row.span_id)
+            });
+        } else if !self.pending {
+            self.deferred.clear();
+        }
+        Ok(())
     }
     fn has_pending_delivery(&self) -> bool {
         self.pending
@@ -352,6 +380,49 @@ mod tests {
         async fn flush(&mut self) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn stop_signal_wins_over_changed_global_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin = tmp.path().join("global.mjs");
+        std::fs::write(&plugin, "export default span => span;").unwrap();
+        let policy = crate::system_trace_config::Policy::Valid(vec![plugin.clone()]);
+        let digests = super::super::consumer::global_plugin_digests(&policy);
+        let (_sender, receiver) = tokio::sync::watch::channel(policy.clone());
+        let emitted = Arc::new(AtomicU64::new(0));
+        let mut sink = RoutingSink::spawn(
+            Box::new(CountingSink(emitted.clone())),
+            "debug".into(),
+            "session".into(),
+            tmp.path().into(),
+            Arc::new(Mutex::new(None)),
+        );
+        let config = SessionRoute {
+            span_plugins: vec![plugin.clone()],
+            ..Default::default()
+        }
+        .with_auth(BackendAuth {
+            token: "test".into(),
+            api_url: None,
+            app_url: None,
+            org_name: None,
+            org_id: None,
+        });
+        sink.configure(&config);
+        sink.guard_policy(receiver, policy, digests);
+        std::fs::write(
+            &plugin,
+            "export default () => { throw new StopTracingError(); }",
+        )
+        .unwrap();
+        assert!(sink
+            .emit(&[SpanOp::Insert(SpanRow::default())])
+            .await
+            .unwrap_err()
+            .is::<crate::span_processor::StopTracing>());
+        assert_eq!(emitted.load(Ordering::SeqCst), 0);
+        sink.shutdown().await;
     }
 
     #[tokio::test]

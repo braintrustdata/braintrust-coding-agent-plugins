@@ -518,6 +518,10 @@ impl Sink for BraintrustSink {
         !self.pending_roots.is_empty()
     }
 
+    fn pending_delivery_span_ids(&self) -> Option<Vec<String>> {
+        Some(self.pending_roots.keys().cloned().collect())
+    }
+
     fn permalink(&self) -> Option<String> {
         let creds = self.creds.as_ref()?;
         // Logs URLs address projects by name. Experiment and attached-parent

@@ -14,6 +14,7 @@ pub(crate) struct Input {
 
 pub(crate) struct State {
     pub pending: bool,
+    pub pending_span_ids: Option<Vec<String>>,
     pub permalink: Option<String>,
 }
 
@@ -100,6 +101,7 @@ impl Submission {
     pub(super) fn state(&self) -> State {
         State {
             pending: self.sink.has_pending_delivery(),
+            pending_span_ids: self.sink.pending_delivery_span_ids(),
             permalink: self.sink.permalink(),
         }
     }

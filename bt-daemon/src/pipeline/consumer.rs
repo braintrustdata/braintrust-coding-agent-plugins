@@ -21,6 +21,7 @@ use tokio::sync::{watch, Notify};
 
 enum Work {
     Resubmit,
+    ReplayDeferred,
     Flush,
     Complete,
 }
@@ -109,7 +110,7 @@ impl ConsumerOptions {
         failure.boundary = match work {
             Work::Complete => Boundary::Completion,
             Work::Flush => Boundary::Ledger,
-            Work::Resubmit => failure.boundary,
+            Work::Resubmit | Work::ReplayDeferred => failure.boundary,
         };
         Box::new((failure, work))
     }
@@ -140,6 +141,12 @@ impl ConsumerOptions {
         work: Work,
     ) -> Result<bool, Held> {
         match work {
+            Work::ReplayDeferred => {
+                if let Some(previous) = sink.take() {
+                    previous.shutdown().await;
+                }
+                return Ok(false);
+            }
             Work::Resubmit => {
                 // Dropping unresolved obligations asks their source to replay.
                 // Recreate the consumed SDK batch too.
@@ -235,6 +242,7 @@ impl Consumer {
             let mut recorded = None;
             let mut record_retry = 0;
             let mut previous_policy = None;
+            let mut deferred_replay: Option<Vec<super::live::SharedOp>> = None;
             loop {
                 let current_policy = policy.borrow_and_update().clone();
                 let current_digests = global_plugin_digests(&current_policy);
@@ -247,10 +255,23 @@ impl Consumer {
                         .as_ref()
                         .is_some_and(|held| matches!(held.1, Work::Complete))
                 {
+                    let replaying = held
+                        .as_ref()
+                        .is_some_and(|held| matches!(held.1, Work::ReplayDeferred));
+                    let deferred = if held.is_none() && deferred_replay.is_none() {
+                        sink.as_ref().and_then(RoutingSink::deferred_ops)
+                    } else {
+                        None
+                    };
                     if let Some(previous) = sink.take() {
                         previous.shutdown().await;
                     }
-                    pending.clear();
+                    if let Some(ops) = deferred {
+                        deferred_replay = Some(ops);
+                    } else if deferred_replay.is_none() || (held.is_some() && !replaying) {
+                        pending.clear();
+                        deferred_replay = None;
+                    }
                     held = None;
                     recorded = None;
                     attempts = 0;
@@ -282,6 +303,57 @@ impl Consumer {
                         .is_some_and(|message| message.starts_with("system tracing settings:"))
                     {
                         *error = held.as_ref().map(|held| held.0.message());
+                    }
+                }
+                if held.is_none() {
+                    if let Some(ops) = deferred_replay.as_ref() {
+                        let current = settings.borrow_and_update().clone();
+                        let result = async {
+                            if sink.is_none() {
+                                sink = Some(options.sink(&current).await?);
+                            }
+                            let routing = sink
+                                .as_mut()
+                                .ok_or_else(|| anyhow::anyhow!("configured sink is missing"))?;
+                            routing.configure(&current);
+                            routing.guard_policy(
+                                policy.clone(),
+                                current_policy.clone(),
+                                current_digests.clone(),
+                            );
+                            routing.emit_shared(ops).await?;
+                            routing.flush().await?;
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            if error.is::<crate::span_processor::StopTracing>() {
+                                while let Err(error) = input.detach().await {
+                                    *options.error.lock() = Some(error.to_string());
+                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                }
+                                *options.error.lock() = None;
+                                pending.clear();
+                                break;
+                            }
+                            let mut failure = options.routing(&error, &current, attempts);
+                            failure.1 = Work::ReplayDeferred;
+                            held = Some(failure);
+                            continue;
+                        }
+                        deferred_replay = None;
+                        *options.error.lock() = None;
+                        *options.recovery.lock() = None;
+                        recorded = None;
+                        attempts = 0;
+                        match options
+                            .finish(&mut pending, &mut sink, &current, attempts, Work::Flush)
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(failure) => held = Some(failure),
+                        }
+                        continue;
                     }
                 }
                 if let Some(waiting) = held.take() {
@@ -1057,6 +1129,143 @@ mod tests {
         assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
         consumer.shutdown().await;
     }
+    #[tokio::test]
+    async fn policy_change_does_not_reprocess_accepted_rows_behind_deferred_root() {
+        use serde_json::json;
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let backend = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&backend)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/project/register"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"project":{"id":"proj-1"}})),
+            )
+            .mount(&backend)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/logs3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&backend)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let root = SpanOp::Insert(SpanRow {
+            span_id: "root-a".into(),
+            root_span_id: "root-a".into(),
+            name: "root-a".into(),
+            metadata: Some(json!({"_bt_defer_root":true})),
+            ..Default::default()
+        });
+        let accepted = SpanOp::Insert(SpanRow {
+            span_id: "accepted-b".into(),
+            root_span_id: "accepted-b".into(),
+            name: "accepted-b".into(),
+            ..Default::default()
+        });
+        journal.translated(1, vec![root, accepted]).await.unwrap();
+        let mut opts = options(tmp.path(), &route, Arc::new(Recording::default()));
+        let (policy, receiver) =
+            watch::channel(crate::system_trace_config::Policy::Valid(Vec::new()));
+        opts.system_policy = receiver;
+        opts.factory = Arc::new(crate::BraintrustSinkFactory::new(
+            crate::BraintrustSinkConfig {
+                api_url: Some(backend.uri()),
+                app_url: Some(backend.uri()),
+            },
+        ));
+        let mut config = opts.config.borrow().clone();
+        config.auth.api_url = Some(backend.uri());
+        config.auth.app_url = Some(backend.uri());
+        opts.config.send_replace(config);
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if backend.received_requests().await.unwrap().iter().any(|r| {
+                    r.url.path() == "/logs3"
+                        && String::from_utf8_lossy(&r.body).contains("accepted-b")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(progress.completed(), 0);
+        let plugin = tmp.path().join("new.mjs");
+        std::fs::write(
+            &plugin,
+            "export default span => { throw new Error('temporary policy failure'); }",
+        )
+        .unwrap();
+        policy.send_replace(crate::system_trace_config::Policy::Valid(vec![plugin]));
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|message| message.contains("temporary policy failure"))
+        })
+        .await;
+        std::fs::write(tmp.path().join("new.mjs"), "export default span => { if (span.name === 'accepted-b') throw new Error('accepted row replayed'); return span.name === 'root-a' ? {...span, name: 'redacted-root'} : span; }").unwrap();
+        wait_for(|| error.lock().is_none()).await;
+        journal
+            .translated(
+                2,
+                vec![SpanOp::Insert(SpanRow {
+                    span_id: "child-a".into(),
+                    root_span_id: "root-a".into(),
+                    parent_span_ids: vec!["root-a".into()],
+                    name: "child-a".into(),
+                    ..Default::default()
+                })],
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            progress.through(3, &error),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let rows: Vec<serde_json::Value> = backend
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/logs3")
+            .flat_map(|r| {
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["rows"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["span_id"] == "accepted-b")
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|row| row["span_id"] == "child-a"));
+        assert!(rows
+            .iter()
+            .any(|row| row["span_id"] == "root-a"
+                && row["span_attributes"]["name"] == "redacted-root"));
+        consumer.shutdown().await;
+    }
+
     #[tokio::test]
     async fn policy_change_preserves_accepted_completion_receipts() {
         let tmp = tempfile::tempdir().unwrap();
