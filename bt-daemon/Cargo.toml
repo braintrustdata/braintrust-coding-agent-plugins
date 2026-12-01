@@ -29,6 +29,7 @@ braintrust-sdk-rust = { git = "https://github.com/braintrustdata/braintrust-sdk-
 braintrust-api-client = { git = "https://github.com/braintrustdata/braintrust-sdk-rust", rev = "b29025a725125f56d97232464500f065d98dfe5d" }
 base64 = "0.22"
 mime_guess = "2"
+notify = "8.2"
 anyhow = "1"
 muse-code-sdk = "=1.4.12"
 parking_lot = "0.12"
