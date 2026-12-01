@@ -6,7 +6,7 @@
 
 use super::claude_result::{Arm, EvalResult};
 use super::output::EvalSyncSummary;
-use super::plan::{PlanOptions, RunArtifacts, SyncPlan, RUN_SCORE};
+use super::plan::{PlanOptions, RunArtifacts, SyncPlan, TraceUnavailable, RUN_SCORE};
 use super::{sandbox, sync};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -286,25 +286,35 @@ fn baseline_rows_record_failed_verdicts_and_missing_traces() {
     let result = fixture();
     let options = PlanOptions::default();
     let plan = SyncPlan::new(&result, &options, FIXTURE.as_bytes());
-    let artifacts = plan.artifacts(sandbox::run_artifacts);
+    // The fixture's sandboxes no longer exist; one run's trace is unreadable.
+    let mut artifacts = plan.artifacts(sandbox::run_artifacts);
+    let unreadable = plan.root_span_id(&result.cases[1], Arm::Baseline, 0);
+    artifacts.insert(
+        unreadable,
+        RunArtifacts::unavailable(TraceUnavailable::Unreadable("truncated trace".into())),
+    );
     let rows = plan
         .experiment_rows(Arm::Baseline, "exp-0", None, &artifacts)
         .unwrap();
     // greets: root, run score, two graders; other: root, run score, one grader.
     assert_eq!(rows.len(), 7);
-    let root = rows_named(&rows, "eval")[0];
+    let roots = rows_named(&rows, "eval");
+    let root = roots[0];
     assert!(root.get("origin").is_none());
+    // Root rows merge, so a re-sync without the sandbox keeps the output and
+    // session an earlier sync stored, and does not mark its trace missing.
+    assert_eq!(root["_is_merge"], true);
     assert!(root.get("output").is_none());
-    assert!(
-        root["metadata"]["claude_plugin_eval"]["agent_trace_unavailable"]
-            .as_str()
-            .unwrap()
-            .contains("--keep-temp")
-    );
+    assert!(root["metadata"]["claude_plugin_eval"]
+        .get("agent_trace_unavailable")
+        .is_none());
     assert_eq!(
-        rows_named(&rows, "says-ahoy")[0]["scores"],
-        json!({"says-ahoy": 0.0})
+        roots[1]["metadata"]["claude_plugin_eval"]["agent_trace_unavailable"],
+        "truncated trace"
     );
+    let verdict = rows_named(&rows, "says-ahoy")[0];
+    assert_eq!(verdict["scores"], json!({"says-ahoy": 0.0}));
+    assert!(verdict.get("_is_merge").is_none());
     let run_score = rows_named(&rows, RUN_SCORE)[0];
     assert!((run_score["scores"][RUN_SCORE].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
     assert!(rows_named(&rows, "skill-fired").is_empty());

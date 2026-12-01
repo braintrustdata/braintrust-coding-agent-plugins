@@ -8,7 +8,7 @@
 //! sandbox read-only and `sealed/` inaccessible.
 
 use super::claude_result::{EvalResult, Run, StreamSummary};
-use super::plan::RunArtifacts;
+use super::plan::{RunArtifacts, TraceUnavailable};
 use crate::args::ImportSource;
 use std::path::{Path, PathBuf};
 
@@ -79,28 +79,32 @@ impl RunSandbox {
 /// and native transcript.
 pub(crate) fn run_artifacts(run: &Run) -> RunArtifacts {
     let Some(trace_path) = run.trace_path.as_deref() else {
-        return RunArtifacts::unavailable("the result does not record the run's trace");
-    };
-    let Some(sandbox) = RunSandbox::from_trace_path(trace_path) else {
-        return RunArtifacts::unavailable(format!(
-            "unrecognized trace location {}",
-            trace_path.display()
+        return RunArtifacts::unavailable(TraceUnavailable::Unreadable(
+            "the result does not record the run's trace".into(),
         ));
     };
+    let Some(sandbox) = RunSandbox::from_trace_path(trace_path) else {
+        return RunArtifacts::unavailable(TraceUnavailable::Unreadable(format!(
+            "unrecognized trace location {}",
+            trace_path.display()
+        )));
+    };
     if !sandbox.root.is_dir() {
-        return RunArtifacts::unavailable(
-            "the run's sandbox was deleted; rerun with --keep-temp to import agent traces",
-        );
+        return RunArtifacts::unavailable(TraceUnavailable::SandboxDeleted);
     }
     let summary = match StreamSummary::read(trace_path) {
         Ok(summary) => summary,
-        Err(error) => return RunArtifacts::unavailable(error.to_string()),
+        Err(error) => {
+            return RunArtifacts::unavailable(TraceUnavailable::Unreadable(error.to_string()))
+        }
     };
     let transcript = match summary.session_id.as_deref() {
         Some(session_id) => sandbox
             .transcript(session_id)
-            .map_err(|error| error.to_string()),
-        None => Err("the run's trace names no session".into()),
+            .map_err(|error| TraceUnavailable::Unreadable(error.to_string())),
+        None => Err(TraceUnavailable::Unreadable(
+            "the run's trace names no session".into(),
+        )),
     };
     RunArtifacts {
         session_id: summary.session_id,

@@ -44,15 +44,47 @@ pub(crate) struct RunArtifacts {
     pub final_message: Option<String>,
     /// The native transcript to import as the run's agent trace, or why the
     /// trace is unavailable.
-    pub transcript: Result<PathBuf, String>,
+    pub transcript: Result<PathBuf, TraceUnavailable>,
 }
 
 impl RunArtifacts {
-    pub fn unavailable(reason: impl Into<String>) -> Self {
+    pub fn unavailable(reason: TraceUnavailable) -> Self {
         Self {
             session_id: None,
             final_message: None,
-            transcript: Err(reason.into()),
+            transcript: Err(reason),
+        }
+    }
+}
+
+/// Why a run's agent trace cannot be imported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TraceUnavailable {
+    /// The sandbox is gone: the suite ran without `--keep-temp`, or an
+    /// earlier sync already imported the trace and deleted it.
+    SandboxDeleted,
+    /// The sandbox exists, but its trace cannot be read.
+    Unreadable(String),
+}
+
+impl TraceUnavailable {
+    /// The reason to record on the run's row. A deleted sandbox records
+    /// nothing, so a re-sync never marks a trace an earlier sync imported.
+    fn recorded(&self) -> Option<&str> {
+        match self {
+            Self::SandboxDeleted => None,
+            Self::Unreadable(reason) => Some(reason),
+        }
+    }
+}
+
+impl std::fmt::Display for TraceUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SandboxDeleted => f.write_str(
+                "the run's sandbox no longer exists; rerun with --keep-temp to import agent traces",
+            ),
+            Self::Unreadable(reason) => f.write_str(reason),
         }
     }
 }
@@ -258,6 +290,9 @@ impl<'a> SyncPlan<'a> {
             }
             let aborted = run.aborted.as_ref().map(|aborted| aborted.describe());
             rows.push(serde_json::to_value(ExperimentRow {
+                // A re-sync may lack the sandbox the first sync read the final
+                // reply and session from. Merging keeps those stored values.
+                is_merge: true,
                 ids: SpanIds::root(&root_id),
                 experiment_id,
                 input: Some(CaseInput::of(case)),
@@ -277,7 +312,7 @@ impl<'a> SyncPlan<'a> {
                         model: case.model.as_deref().or(self.result.model_override()),
                         agent_trace_unavailable: found
                             .and_then(|found| found.transcript.as_ref().err())
-                            .map(String::as_str),
+                            .and_then(TraceUnavailable::recorded),
                     },
                 }),
                 metrics,
@@ -357,6 +392,7 @@ struct ScoreSpan<'a> {
 fn score_row(span: ScoreSpan<'_>) -> anyhow::Result<Value> {
     let id = crate::ids::span_id(span.root_id, span.key);
     let row = ExperimentRow::<_, _, ()> {
+        is_merge: false,
         ids: SpanIds {
             id: &id,
             span_id: &id,
@@ -556,6 +592,9 @@ impl<'a> SpanIds<'a> {
 
 #[derive(Serialize)]
 struct ExperimentRow<'a, I: Serialize, O: Serialize, M: Serialize> {
+    /// Merge into an existing row, keeping fields this sync omits.
+    #[serde(rename = "_is_merge", skip_serializing_if = "std::ops::Not::not")]
+    is_merge: bool,
     #[serde(flatten)]
     ids: SpanIds<'a>,
     experiment_id: &'a str,
