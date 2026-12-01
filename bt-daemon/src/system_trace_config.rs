@@ -214,158 +214,115 @@ fn read_watched_policy(path: &Path, locations: &[PathBuf]) -> anyhow::Result<Opt
 }
 
 pub(crate) fn watch(path: PathBuf) -> tokio::sync::watch::Receiver<Policy> {
-    use notify::{RecursiveMode, Watcher};
-
     let (sender, receiver) = tokio::sync::watch::channel(Policy::Starting);
     tokio::spawn(async move {
-        'restart: loop {
-            let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut watcher = match notify::recommended_watcher(move |event| {
-                let _ = events_tx.send(event);
-            }) {
-                Ok(watcher) => watcher,
-                Err(error) => {
-                    sender.send_replace(Policy::Invalid(format!(
-                        "cannot watch system tracing configuration: {error}"
-                    )));
-                    tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
-                    continue;
-                }
-            };
-            let mut watched = Vec::<PathBuf>::new();
-            loop {
-                // Watch existing ancestors individually so a newly created or replaced
-                // configuration directory can be registered without a recursive watch.
-                let mut watch_error = None;
-                let locations = match policy_locations(&path) {
-                    Ok(locations) => locations,
-                    Err(error) => {
-                        sender.send_replace(Policy::Invalid(format!("{error:#}")));
-                        tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
-                        continue 'restart;
-                    }
-                };
-                if path.parent().is_some() {
-                    let mut directories = Vec::new();
-                    for location in locations.iter().filter_map(|location| location.parent()) {
-                        for directory in location
-                            .ancestors()
-                            .filter(|directory| directory.is_dir())
-                            .take(2)
-                        {
-                            let directory = canonical_location(directory);
-                            if !directories.contains(&directory) {
-                                directories.push(directory);
-                            }
-                        }
-                    }
-                    if directories.is_empty() {
-                        watch_error = Some(format!(
-                            "cannot watch an existing parent of {}",
-                            path.display()
-                        ));
-                    }
-                    for directory in &directories {
-                        if watched.contains(directory) {
-                            continue;
-                        }
-                        match watcher.watch(directory, RecursiveMode::NonRecursive) {
-                            Ok(()) => watched.push(directory.clone()),
-                            Err(error) => {
-                                watch_error =
-                                    Some(format!("cannot watch {}: {error}", directory.display()));
-                                break;
-                            }
-                        }
-                    }
-                    if watch_error.is_none() {
-                        let mut index = 0;
-                        while index < watched.len() {
-                            if directories.contains(&watched[index]) {
-                                index += 1;
-                                continue;
-                            }
-                            let removed = watched.remove(index);
-                            if let Err(error) = watcher.unwatch(&removed) {
-                                tracing::debug!(path = %removed.display(), %error, "configuration watch already removed");
-                            }
-                        }
-                    }
-                } else {
-                    watch_error =
-                        Some("system tracing configuration has no parent directory".into());
-                }
-                let failed = watch_error.is_some();
-                // A symlink can be retargeted after resolving its locations but
-                // before installing the corresponding watches. Do not publish a
-                // policy read from an unwatched target.
-                let next = match watch_error {
-                    Some(error) => Policy::Invalid(error),
-                    None => match read_watched_policy(&path, &locations) {
-                        Ok(Some(policy)) => policy,
-                        Ok(None) => continue,
-                        Err(error) => {
-                            sender.send_replace(Policy::Invalid(format!("{error:#}")));
-                            tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
-                            continue 'restart;
-                        }
-                    },
-                };
-                sender.send_if_modified(|current| {
-                    if *current == next {
-                        false
-                    } else {
-                        *current = next;
-                        true
-                    }
-                });
-                if failed {
-                    tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
-                    continue 'restart;
-                }
-                loop {
-                    tokio::select! {
-                        _ = sender.closed() => return,
-                        event = events_rx.recv() => match event {
-                            None => {
-                                sender.send_replace(Policy::Invalid("system tracing configuration watch stopped".into()));
-                                tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
-                                continue 'restart;
-                            }
-                            Some(Err(error)) => {
-                                sender.send_replace(Policy::Invalid(format!("system tracing configuration watch failed: {error}")));
-                                tokio::select! { _ = sender.closed() => return, _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {} }
-                                continue 'restart;
-                            }
-                            Some(Ok(event)) => {
-                                use notify::event::{AccessKind, AccessMode, EventKind};
-                                if !event.need_rescan() && matches!(event.kind, EventKind::Access(kind) if !matches!(kind, AccessKind::Close(AccessMode::Write))) { continue; }
-                                if event.need_rescan() || event.paths.is_empty() || event.paths.iter().any(|changed| {
-                                    let entry = changed.parent().map(|parent| canonical_location(parent).join(changed.file_name().unwrap_or_default())).unwrap_or_else(|| changed.clone());
-                                    locations.iter().any(|location| location.starts_with(&entry))
-                                }) {
-                                    for changed in &event.paths {
-                                        let mut index = 0;
-                                        while index < watched.len() {
-                                            let canonical = canonical_location(&watched[index]);
-                                            if canonical == canonical_location(changed) {
-                                                let removed = watched.remove(index);
-                                                if let Err(error) = watcher.unwatch(&removed) {
-                                                    tracing::debug!(path = %removed.display(), %error, "configuration watch already removed");
-                                                }
-                                            } else { index += 1; }
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+        while let Err(error) = watch_policy(&path, &sender).await {
+            sender.send_replace(Policy::Invalid(format!("{error:#}")));
+            tokio::select! {
+                _ = sender.closed() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
             }
         }
     });
     receiver
+}
+
+async fn watch_policy(
+    path: &Path,
+    sender: &tokio::sync::watch::Sender<Policy>,
+) -> anyhow::Result<()> {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+    use notify::{RecursiveMode, Watcher};
+    use std::collections::BTreeSet;
+
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let mut watcher = notify::recommended_watcher(move |event| {
+        let _ = events_tx.send(event);
+    })
+    .context("cannot watch system tracing configuration")?;
+    let mut watched = BTreeSet::new();
+    loop {
+        if sender.is_closed() {
+            return Ok(());
+        }
+        let locations = policy_locations(path)?;
+        // Watch the nearest existing directory and its parent so directory
+        // creation and replacement both trigger registration of the new path.
+        let directories: BTreeSet<_> = locations
+            .iter()
+            .filter_map(|location| location.parent())
+            .flat_map(|parent| parent.ancestors().filter(|dir| dir.is_dir()).take(2))
+            .map(canonical_location)
+            .collect();
+        anyhow::ensure!(
+            !directories.is_empty(),
+            "cannot watch an existing parent of {}",
+            path.display()
+        );
+        for directory in directories.difference(&watched) {
+            watcher
+                .watch(directory, RecursiveMode::NonRecursive)
+                .with_context(|| format!("cannot watch {}", directory.display()))?;
+        }
+        for directory in watched.difference(&directories) {
+            if let Err(error) = watcher.unwatch(directory) {
+                tracing::debug!(path = %directory.display(), %error, "configuration watch already removed");
+            }
+        }
+        watched = directories;
+
+        // Symlink targets can change during registration. Only publish a
+        // policy after verifying that its target is covered by the watches.
+        let Some(next) = read_watched_policy(path, &locations)? else {
+            continue;
+        };
+        sender.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+
+        loop {
+            let event = tokio::select! {
+                _ = sender.closed() => return Ok(()),
+                event = events.recv() => event.context("system tracing configuration watch stopped")?
+                    .context("system tracing configuration watch failed")?,
+            };
+            let rescan = event.need_rescan();
+            if !rescan
+                && matches!(event.kind, EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write))
+            {
+                continue;
+            }
+            if !rescan
+                && !event.paths.is_empty()
+                && !event.paths.iter().any(|changed| {
+                    let entry = changed
+                        .parent()
+                        .zip(changed.file_name())
+                        .map(|(parent, name)| canonical_location(parent).join(name))
+                        .unwrap_or_else(|| changed.clone());
+                    locations
+                        .iter()
+                        .any(|location| location.starts_with(entry.as_path()))
+                })
+            {
+                continue;
+            }
+            watched.retain(|directory| {
+                if !event.paths.iter().any(|changed| canonical_location(changed) == canonical_location(directory)) {
+                    return true;
+                }
+                if let Err(error) = watcher.unwatch(directory) {
+                    tracing::debug!(path = %directory.display(), %error, "configuration watch already removed");
+                }
+                false
+            });
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -380,6 +337,23 @@ pub(crate) fn fixed(plugins: Vec<PathBuf>) -> tokio::sync::watch::Receiver<Polic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn wait_until(
+        policy: &mut tokio::sync::watch::Receiver<Policy>,
+        predicate: impl Fn(&Policy) -> bool,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !predicate(&policy.borrow_and_update()) {
+                policy.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn wait_for(policy: &mut tokio::sync::watch::Receiver<Policy>, expected: Policy) {
+        wait_until(policy, |current| *current == expected).await;
+    }
 
     #[cfg(unix)]
     #[test]
@@ -413,18 +387,6 @@ mod tests {
         let directory = tmp.path().join("system");
         let path = directory.join("trace.json");
         let mut policy = watch(path.clone());
-        async fn wait_for(policy: &mut tokio::sync::watch::Receiver<Policy>, expected: Policy) {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    if *policy.borrow_and_update() == expected {
-                        break;
-                    }
-                    policy.changed().await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
-        }
         wait_for(&mut policy, Policy::Valid(Vec::new())).await;
         std::fs::create_dir(&directory).unwrap();
         let staged = directory.join("new.json");
@@ -470,38 +432,23 @@ mod tests {
         );
         assert!(SystemTraceConfig::load(&config).is_err());
         let mut policy = watch(config.clone());
-        async fn wait(
-            policy: &mut tokio::sync::watch::Receiver<Policy>,
-            predicate: impl Fn(&Policy) -> bool,
-        ) {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    if predicate(&policy.borrow_and_update()) {
-                        return;
-                    }
-                    policy.changed().await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
-        }
-        wait(
+        wait_until(
             &mut policy,
             |p| matches!(p, Policy::Invalid(message) if message.contains("broken")),
         )
         .await;
         std::fs::write(&target, r#"{"span_plugins":["one.mjs"]}"#).unwrap();
-        wait(&mut policy, |p| {
+        wait_until(&mut policy, |p| {
             *p == Policy::Valid(vec![config_dir.join("one.mjs")])
         })
         .await;
         std::fs::write(&target, r#"{"span_plugins":["two.mjs"]}"#).unwrap();
-        wait(&mut policy, |p| {
+        wait_until(&mut policy, |p| {
             *p == Policy::Valid(vec![config_dir.join("two.mjs")])
         })
         .await;
         std::fs::remove_file(&target).unwrap();
-        wait(
+        wait_until(
             &mut policy,
             |p| matches!(p, Policy::Invalid(message) if message.contains("broken")),
         )
@@ -513,29 +460,29 @@ mod tests {
         let intermediate_replacement = intermediate_dir.join("replacement");
         symlink(&other, &intermediate_replacement).unwrap();
         std::fs::rename(&intermediate_replacement, &intermediate).unwrap();
-        wait(&mut policy, |p| {
+        wait_until(&mut policy, |p| {
             *p == Policy::Valid(vec![config_dir.join("new.mjs")])
         })
         .await;
         std::fs::write(&other, r#"{"span_plugins":["intermediate.mjs"]}"#).unwrap();
-        wait(&mut policy, |p| {
+        wait_until(&mut policy, |p| {
             *p == Policy::Valid(vec![config_dir.join("intermediate.mjs")])
         })
         .await;
         std::fs::write(&other, r#"{"span_plugins":["new.mjs"]}"#).unwrap();
-        wait(&mut policy, |p| {
+        wait_until(&mut policy, |p| {
             *p == Policy::Valid(vec![config_dir.join("new.mjs")])
         })
         .await;
         let replacement = config_dir.join("replacement");
         symlink(&other, &replacement).unwrap();
         std::fs::rename(&replacement, &config).unwrap();
-        wait(&mut policy, |p| {
+        wait_until(&mut policy, |p| {
             *p == Policy::Valid(vec![config_dir.join("new.mjs")])
         })
         .await;
         std::fs::write(&other, r#"{"span_plugins":["newer.mjs"]}"#).unwrap();
-        wait(&mut policy, |p| {
+        wait_until(&mut policy, |p| {
             *p == Policy::Valid(vec![config_dir.join("newer.mjs")])
         })
         .await;
@@ -563,29 +510,17 @@ mod tests {
         let link = tmp.path().join("config");
         symlink(&first, &link).unwrap();
         let mut policy = watch(link.join("trace.json"));
-        async fn wait(policy: &mut tokio::sync::watch::Receiver<Policy>, expected: Policy) {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    if *policy.borrow_and_update() == expected {
-                        return;
-                    }
-                    policy.changed().await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
-        }
-        wait(&mut policy, Policy::Valid(vec![link.join("first.mjs")])).await;
+        wait_for(&mut policy, Policy::Valid(vec![link.join("first.mjs")])).await;
         let replacement = tmp.path().join("replacement");
         symlink(&second, &replacement).unwrap();
         std::fs::rename(replacement, &link).unwrap();
-        wait(&mut policy, Policy::Valid(vec![link.join("second.mjs")])).await;
+        wait_for(&mut policy, Policy::Valid(vec![link.join("second.mjs")])).await;
         std::fs::write(
             second.join("trace.json"),
             r#"{"span_plugins":["updated.mjs"]}"#,
         )
         .unwrap();
-        wait(&mut policy, Policy::Valid(vec![link.join("updated.mjs")])).await;
+        wait_for(&mut policy, Policy::Valid(vec![link.join("updated.mjs")])).await;
     }
 
     #[test]

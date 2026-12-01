@@ -141,19 +141,14 @@ impl ConsumerOptions {
         work: Work,
     ) -> Result<bool, Held> {
         match work {
-            Work::ReplayDeferred => {
+            Work::Resubmit | Work::ReplayDeferred => {
                 if let Some(previous) = sink.take() {
                     previous.shutdown().await;
                 }
-                return Ok(false);
-            }
-            Work::Resubmit => {
-                // Dropping unresolved obligations asks their source to replay.
-                // Recreate the consumed SDK batch too.
-                if let Some(previous) = sink.take() {
-                    previous.shutdown().await;
+                // A full resubmission asks the source to replay abandoned receipts.
+                if matches!(work, Work::Resubmit) {
+                    pending.clear();
                 }
-                pending.clear();
                 return Ok(false);
             }
             Work::Flush => {
@@ -243,7 +238,7 @@ impl Consumer {
             let mut record_retry = 0;
             let mut previous_policy = None;
             let mut deferred_replay: Option<Vec<super::live::SharedOp>> = None;
-            'consumer: loop {
+            loop {
                 let current_policy = policy.borrow_and_update().clone();
                 let current_digests = global_plugin_digests(&current_policy);
                 let current_revision = (current_policy.clone(), current_digests.clone());
@@ -303,73 +298,6 @@ impl Consumer {
                         .is_some_and(|message| message.starts_with("system tracing settings:"))
                     {
                         *error = held.as_ref().map(|held| held.0.message());
-                    }
-                }
-                if held.is_none() {
-                    if let Some(ops) = deferred_replay.as_ref() {
-                        let current = settings.borrow_and_update().clone();
-                        let result = tokio::select! {
-                          _ = stop.notified() => break,
-                          result = async {
-                            if sink.is_none() {
-                                sink = Some(options.sink(&current).await?);
-                            }
-                            let routing = sink
-                                .as_mut()
-                                .ok_or_else(|| anyhow::anyhow!("configured sink is missing"))?;
-                            routing.configure(&current);
-                            routing.guard_policy(
-                                policy.clone(),
-                                current_policy.clone(),
-                                current_digests.clone(),
-                            );
-                            let count = routing.emit_shared(ops).await?;
-                            options.counters.spans_emitted.fetch_add(count, Ordering::Relaxed);
-                            routing.flush().await?;
-                            Ok::<(), anyhow::Error>(())
-                          } => result,
-                        };
-                        if let Err(error) = result {
-                            if error.is::<crate::span_processor::StopTracing>() {
-                                loop {
-                                    let result = tokio::select! {
-                                        _ = stop.notified() => break 'consumer,
-                                        result = input.detach() => result,
-                                    };
-                                    match result {
-                                        Ok(()) => break,
-                                        Err(error) => {
-                                            *options.error.lock() = Some(error.to_string())
-                                        }
-                                    }
-                                    tokio::select! {
-                                        _ = stop.notified() => break 'consumer,
-                                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-                                    }
-                                }
-                                *options.error.lock() = None;
-                                pending.clear();
-                                break;
-                            }
-                            let mut failure = options.routing(&error, &current, attempts);
-                            failure.1 = Work::ReplayDeferred;
-                            held = Some(failure);
-                            continue;
-                        }
-                        deferred_replay = None;
-                        *options.error.lock() = None;
-                        *options.recovery.lock() = None;
-                        recorded = None;
-                        attempts = 0;
-                        let finished = tokio::select! {
-                            _ = stop.notified() => break,
-                            result = options.finish(&mut pending, &mut sink, &current, attempts, Work::Flush) => result,
-                        };
-                        match finished {
-                            Ok(_) => {}
-                            Err(failure) => held = Some(failure),
-                        }
-                        continue;
                     }
                 }
                 if let Some(waiting) = held.take() {
@@ -445,101 +373,99 @@ impl Consumer {
                     }
                     continue;
                 }
+                let replaying = deferred_replay.is_some();
                 let attempt = async {
-                    let received = tokio::select! {
-                        result=input.receive()=>result,
-                        result=settings.changed()=> {
-                            return if result.is_err() { Ok(None) } else { Ok(Some(false)) };
-                        },
-                        result=policy.changed()=> {
-                            return if result.is_err() { Ok(None) } else { Ok(Some(false)) };
-                        },
-                    };
-                    let delivery = received.map_err(|error| match error.downcast::<Failure>() {
-                        Ok(failure) => Box::new((failure, Work::Resubmit)),
-                        Err(error) => options.storage(&error, attempts, Work::Resubmit),
-                    })?;
-                    let Some(delivery) = delivery else {
-                        return Ok(None);
-                    };
-                    let current_policy = policy.borrow().clone();
-                    if matches!(
-                        current_policy,
-                        crate::system_trace_config::Policy::Starting
-                            | crate::system_trace_config::Policy::Invalid(_)
-                    ) {
-                        drop(delivery);
-                        return Ok(Some(false));
-                    }
-                    apply_policy(&config, &route_config, &current_policy);
-                    let current = settings.borrow_and_update().clone();
-                    let creation = if sink.is_none() {
-                        options
-                            .sink(&current)
-                            .await
-                            .map(|created| sink = Some(created))
-                            .map_err(|error| options.routing(&error, &current, attempts))
+                    let delivery = if replaying {
+                        None
                     } else {
-                        Ok(())
+                        let received = tokio::select! {
+                            result = input.receive() => result,
+                            result = settings.changed() => return Ok(result.ok().map(|_| false)),
+                            result = policy.changed() => return Ok(result.ok().map(|_| false)),
+                        };
+                        match received.map_err(|error| match error.downcast::<Failure>() {
+                            Ok(failure) => Box::new((failure, Work::Resubmit)),
+                            Err(error) => options.storage(&error, attempts, Work::Resubmit),
+                        })? {
+                            Some(delivery) => Some(delivery),
+                            None => return Ok(None),
+                        }
                     };
                     if *policy.borrow() != current_policy
                         || global_plugin_digests(&current_policy) != current_digests
                     {
-                        drop(delivery);
                         return Ok(Some(false));
                     }
-                    let ops = delivery.value().as_slice();
-                    let mut stopped = false;
+                    let current = settings.borrow_and_update().clone();
+                    let ops = delivery
+                        .as_ref()
+                        .map(Delivery::value)
+                        .or(deferred_replay.as_ref())
+                        .map_or(&[][..], Vec::as_slice);
                     let result = async {
-                        creation?;
-                        let routing = sink.as_mut().ok_or_else(|| {
-                            options.storage(
-                                &anyhow::anyhow!("configured sink is missing"),
-                                attempts,
-                                Work::Resubmit,
-                            )
-                        })?;
+                        if sink.is_none() {
+                            sink = Some(options.sink(&current).await?);
+                        }
+                        let routing = sink
+                            .as_mut()
+                            .ok_or_else(|| anyhow::anyhow!("configured sink is missing"))?;
                         routing.configure(&current);
                         routing.guard_policy(
                             policy.clone(),
                             current_policy.clone(),
-                            current_digests.clone(),
+                            current_digests,
                         );
-                        match routing.emit_shared(ops).await {
-                            Err(error) if error.is::<crate::span_processor::StopTracing>() => {
-                                // Never resubmit after the signal, including when
-                                // the terminal-state write temporarily fails.
-                                while let Err(error) = input.detach().await {
-                                    *options.error.lock() = Some(error.to_string());
-                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                                }
-                                *options.error.lock() = None;
-                                stopped = true;
-                                Ok(0)
-                            }
-                            result => {
-                                result.map_err(|error| options.routing(&error, &current, attempts))
-                            }
-                        }
+                        routing.emit_shared(ops).await
                     }
                     .await;
-                    if result.is_ok() {
-                        options.counters.record(ops.iter().map(|op| op.as_ref()));
-                    }
-                    pending.push_back(delivery.map(|_| ()));
-                    if stopped {
+                    if result
+                        .as_ref()
+                        .is_err_and(|error| error.is::<crate::span_processor::StopTracing>())
+                    {
+                        // Never resubmit after the signal, including when
+                        // the terminal-state write temporarily fails.
+                        while let Err(error) = input.detach().await {
+                            *options.error.lock() = Some(error.to_string());
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        *options.error.lock() = None;
                         pending.clear();
                         return Ok(None);
                     }
-                    let count = result?;
+                    if let Some(delivery) = delivery {
+                        if result.is_ok() {
+                            options
+                                .counters
+                                .record(delivery.value().iter().map(|op| op.as_ref()));
+                        }
+                        pending.push_back(delivery.map(|_| ()));
+                    }
+                    let retry = |mut failure: Held| {
+                        if replaying && matches!(failure.1, Work::Resubmit) {
+                            failure.1 = Work::ReplayDeferred;
+                        }
+                        failure
+                    };
+                    let count = result
+                        .map_err(|error| retry(options.routing(&error, &current, attempts)))?;
                     options
                         .counters
                         .spans_emitted
                         .fetch_add(count, Ordering::Relaxed);
-                    options
+                    let finished = options
                         .finish(&mut pending, &mut sink, &current, attempts, Work::Flush)
-                        .await
-                        .map(Some)
+                        .await;
+                    // A failed checkpoint can be retried without sending rows again.
+                    if finished.as_ref().is_ok()
+                        || finished
+                            .as_ref()
+                            .is_err_and(|failure| matches!(failure.1, Work::Complete))
+                    {
+                        deferred_replay = None;
+                    }
+                    finished
+                        .map(|completed| Some(completed || replaying))
+                        .map_err(retry)
                 };
                 let result = tokio::select! {
                     _=stop.notified()=>break,
@@ -605,13 +531,11 @@ mod tests {
         creations: AtomicU64,
         ready: Arc<Notify>,
         entered: Arc<Notify>,
-        block: bool,
     }
     struct ReplaySink {
         initial: bool,
         ready: Arc<Notify>,
         entered: Arc<Notify>,
-        block: bool,
     }
     impl SinkFactory for ReplayFactory {
         fn create(&self, _: &str, _: &str) -> anyhow::Result<Box<dyn Sink>> {
@@ -619,7 +543,6 @@ mod tests {
                 initial: self.creations.fetch_add(1, Ordering::SeqCst) == 0,
                 ready: self.ready.clone(),
                 entered: self.entered.clone(),
-                block: self.block,
             }))
         }
     }
@@ -633,9 +556,7 @@ mod tests {
                 self.ready.notify_one();
             } else {
                 self.entered.notify_one();
-                if self.block {
-                    std::future::pending::<()>().await;
-                }
+                std::future::pending::<()>().await;
             }
             Ok(())
         }
@@ -801,56 +722,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn system_policy_reloads_and_invalid_edits_hold_delivery_until_repaired() {
-        let tmp = tempfile::tempdir().unwrap();
-        let policy_path = tmp.path().join("trace.json");
-        let plugin = tmp.path().join("redact.mjs");
-        std::fs::write(
-            &plugin,
-            "export default span => ({...span, name: 'redacted'})",
-        )
-        .unwrap();
-        std::fs::write(&policy_path, r#"{"span_plugins":[]}"#).unwrap();
-        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
-            .await
-            .unwrap();
-        let route = SessionRoute::default();
-        let record = Arc::new(Recording::default());
-        let mut opts = options(tmp.path(), &route, record.clone());
-        opts.system_policy = crate::system_trace_config::watch(policy_path.clone());
-        let (consumer, progress, error) =
-            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
-        std::fs::write(&policy_path, r#"{"span_plugins":["redact.mjs"]}"#).unwrap();
-        wait_for(|| consumer.config.borrow().span_plugins == [plugin.clone()]).await;
-        std::fs::write(&policy_path, "{").unwrap();
-        wait_for(|| {
-            error
-                .lock()
-                .as_ref()
-                .is_some_and(|e| e.contains("system tracing settings"))
-        })
-        .await;
-        stored(&journal).await;
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        assert_eq!(record.submitted.load(Ordering::SeqCst), 0);
-        std::fs::write(&policy_path, r#"{"span_plugins":["redact.mjs"]}"#).unwrap();
-        wait_for(|| error.lock().is_none()).await;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            progress.through(1, &error),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(record.submitted.load(Ordering::SeqCst), 1);
-        consumer.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn invalid_global_config_pauses_live_feed_and_replays_after_repair() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.json");
-        std::fs::write(&path, "{").unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        let plugin = tmp.path().join("redact.mjs");
+        std::fs::write(&plugin, "export default span => span").unwrap();
         let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
             .await
             .unwrap();
@@ -860,6 +737,9 @@ mod tests {
         opts.system_policy = crate::system_trace_config::watch(path.clone());
         let (consumer, progress, error) =
             spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        std::fs::write(&path, r#"{"span_plugins":["redact.mjs"]}"#).unwrap();
+        wait_for(|| consumer.config.borrow().span_plugins == [plugin.clone()]).await;
+        std::fs::write(&path, "{").unwrap();
         wait_for(|| {
             error
                 .lock()
@@ -1171,9 +1051,8 @@ mod tests {
         consumer.shutdown().await;
     }
 
-    async fn setup_deferred_replay(
-        block: bool,
-    ) -> (tempfile::TempDir, Arc<Consumer>, Arc<Notify>, Arc<Counters>) {
+    #[tokio::test]
+    async fn deferred_replay_counts_rows_and_shuts_down_during_stalled_flush() {
         let tmp = tempfile::tempdir().unwrap();
         let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
             .await
@@ -1191,7 +1070,6 @@ mod tests {
             creations: AtomicU64::new(0),
             ready: ready.clone(),
             entered: entered.clone(),
-            block,
         });
         let (consumer, _, _) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
         tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified())
@@ -1203,22 +1081,10 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
-        (tmp, consumer, entered, counters)
-    }
-
-    #[tokio::test]
-    async fn shutdown_interrupts_a_stalled_deferred_replay() {
-        let (_tmp, consumer, _entered, _) = setup_deferred_replay(true).await;
+        assert_eq!(counters.spans_emitted.load(Ordering::SeqCst), 1);
         tokio::time::timeout(std::time::Duration::from_secs(4), consumer.shutdown())
             .await
             .expect("shutdown must not wait for the backend");
-    }
-
-    #[tokio::test]
-    async fn counts_rows_emitted_during_deferred_replay() {
-        let (_tmp, consumer, _entered, counters) = setup_deferred_replay(false).await;
-        wait_for(|| counters.spans_emitted.load(Ordering::SeqCst) == 1).await;
-        consumer.shutdown().await;
     }
 
     #[tokio::test]

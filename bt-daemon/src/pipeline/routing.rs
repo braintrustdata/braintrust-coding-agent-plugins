@@ -75,7 +75,7 @@ impl RoutingSink {
             while let Ok(Some(delivery)) = InputPort::receive(&mut rx).await {
                 let request = delivery.value();
                 let (result, state) = match &request.operation {
-                    Operation::Emit(ops) => {
+                    Operation::Emit(ops) => 'emit: {
                         let mut ops = ops.clone();
                         prepare.apply_shared(&mut ops, &request.config);
                         plugins.configure(&request.config.span_plugins);
@@ -138,19 +138,8 @@ impl RoutingSink {
                                 .as_ref()
                                 .is_some_and(PolicyGuard::changed)
                         {
-                            let request = match delivery.into_completed().await {
-                                Ok(request) => request,
-                                Err(failed) => {
-                                    *last_error.lock() = Some(format!(
-                                        "routing completion failed: {}",
-                                        failed.error
-                                    ));
-                                    continue;
-                                }
-                            };
-                            let state = submission.state();
-                            let _ = request.reply.send(Response {
-                                result: Err(anyhow::Error::new(RouteFailure {
+                            break 'emit (
+                                Err(anyhow::Error::new(RouteFailure {
                                     cause: anyhow::anyhow!(
                                         "global tracing policy changed during processing"
                                     ),
@@ -158,11 +147,8 @@ impl RoutingSink {
                                     emitted: 0,
                                     report: false,
                                 })),
-                                pending: state.pending,
-                                pending_span_ids: state.pending_span_ids,
-                                permalink: state.permalink,
-                            });
-                            continue;
+                                submission.state(),
+                            );
                         }
                         let submit_input = SubmissionInput {
                             config: request.config.clone(),
@@ -382,8 +368,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stop_signal_wins_over_changed_global_policy() {
+    async fn emit_with_changed_policy(replacement: &str) -> anyhow::Error {
         let tmp = tempfile::tempdir().unwrap();
         let plugin = tmp.path().join("global.mjs");
         std::fs::write(&plugin, "export default span => span;").unwrap();
@@ -411,60 +396,29 @@ mod tests {
         });
         sink.configure(&config);
         sink.guard_policy(receiver, policy, digests);
-        std::fs::write(
-            &plugin,
-            "export default () => { throw new StopTracingError(); }",
-        )
-        .unwrap();
-        assert!(sink
+        std::fs::write(&plugin, replacement).unwrap();
+        let error = sink
             .emit(&[SpanOp::Insert(SpanRow::default())])
             .await
-            .unwrap_err()
-            .is::<crate::span_processor::StopTracing>());
+            .unwrap_err();
         assert_eq!(emitted.load(Ordering::SeqCst), 0);
         sink.shutdown().await;
+        error
+    }
+
+    #[tokio::test]
+    async fn stop_signal_wins_over_changed_global_policy() {
+        let error =
+            emit_with_changed_policy("export default () => { throw new StopTracingError(); }")
+                .await;
+        assert!(error.is::<crate::span_processor::StopTracing>());
     }
 
     #[tokio::test]
     async fn changed_global_plugin_is_not_submitted_to_sink() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plugin = tmp.path().join("global.mjs");
-        std::fs::write(&plugin, "export default span => span;").unwrap();
-        let policy = crate::system_trace_config::Policy::Valid(vec![plugin.clone()]);
-        let digests = super::super::consumer::global_plugin_digests(&policy);
-        let (_sender, receiver) = tokio::sync::watch::channel(policy.clone());
-        let emitted = Arc::new(AtomicU64::new(0));
-        let mut sink = RoutingSink::spawn(
-            Box::new(CountingSink(emitted.clone())),
-            "debug".into(),
-            "session".into(),
-            tmp.path().into(),
-            Arc::new(Mutex::new(None)),
-        );
-        let config = SessionRoute {
-            span_plugins: vec![plugin.clone()],
-            ..Default::default()
-        }
-        .with_auth(BackendAuth {
-            token: "test".into(),
-            api_url: None,
-            app_url: None,
-            org_name: None,
-            org_id: None,
-        });
-        sink.configure(&config);
-        sink.guard_policy(receiver, policy, digests);
-        std::fs::write(
-            &plugin,
-            "export default span => ({ ...span, name: 'new' });",
-        )
-        .unwrap();
-        assert!(sink
-            .emit(&[SpanOp::Insert(SpanRow::default())])
-            .await
-            .is_err());
-        assert_eq!(emitted.load(Ordering::SeqCst), 0);
-        sink.shutdown().await;
+        let error =
+            emit_with_changed_policy("export default span => ({ ...span, name: 'new' });").await;
+        assert!(error.to_string().contains("global tracing policy changed"));
     }
 
     #[tokio::test]
