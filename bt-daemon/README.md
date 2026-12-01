@@ -95,7 +95,9 @@ bt trace install claude --scope project --plugin ./scripts/redact.mjs
 Use `--no-inherit-user-plugins` to omit the user-level plugins; use
 `--inherit-user-plugins` to restore the default. The project setting is
 `inherit_user_plugins`; the earlier `inherit_plugins` spelling remains supported.
-If both are present, `inherit_user_plugins` takes precedence. The earlier `--no-inherit-plugins` and `--inherit-plugins` flags are also aliases.
+If both are present, `inherit_user_plugins` takes precedence. Setup writes both
+names so older installations honor the same choice. The earlier
+`--no-inherit-plugins` and `--inherit-plugins` flags are also aliases.
 A project configuration can execute
 the JavaScript plugins it names when tracing runs, so review them before using
 tracing in a repository.
@@ -151,9 +153,10 @@ and invocations in `/etc/braintrust/trace.json` (macOS and Linux) or
 Paths may be absolute or relative to this file. Global plugins run first,
 followed by route plugins; project and invocation options cannot remove them.
 Protect the configuration and plugin files with system permissions. Configuration
-changes are loaded automatically. `bt trace doctor <agent>` shows the configured
-global plugins. An invalid or unreadable
-configuration or a plugin failure holds delivery until it is fixed.
+changes are loaded automatically; deliveries already in progress may finish
+under the previous configuration. `bt trace doctor <agent>` shows the configured
+global plugins. An invalid or unreadable configuration or a plugin failure holds
+delivery until it is fixed.
 An absent file leaves existing behavior unchanged. This protects delivery through
 Braintrust tracing, not against a user who can bypass or replace the software.
 Raw events and translated operations are stored locally before plugins run.
