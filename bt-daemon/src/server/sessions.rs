@@ -133,6 +133,7 @@ impl Daemon {
                 bt_version: self.version.clone(),
                 config,
                 data_dir: self.data_dir.clone(),
+                system_policy: self.system_policy.clone(),
             },
             self.sink_factory.clone(),
         );

@@ -442,6 +442,7 @@ mod tests {
                 root.into(),
                 Some(startup),
                 RETENTION,
+                crate::system_trace_config::fixed(Vec::new()),
             ),
             ready,
         )
@@ -817,7 +818,13 @@ mod tests {
         let (ready, startup) = oneshot::channel();
         let mut opts = debug_serve_options("test", tmp.path());
         opts.auth_provider = Some(Arc::new(TestAuth));
-        let daemon = Daemon::new_with_startup(opts, tmp.path().into(), Some(startup), RETENTION);
+        let daemon = Daemon::new_with_startup(
+            opts,
+            tmp.path().into(),
+            Some(startup),
+            RETENTION,
+            crate::system_trace_config::fixed(Vec::new()),
+        );
         let mut fixtures = DistributedFixtures::new();
         let parent = ProcessTree::root(1000);
         let child = ProcessTree::child(1002, 1001, &parent);

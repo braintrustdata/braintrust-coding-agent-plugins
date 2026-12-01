@@ -62,6 +62,45 @@ pub(crate) struct AgentSettings {
     pub extra: Map<String, Value>,
 }
 
+#[derive(Deserialize)]
+struct ProjectPluginInheritance {
+    #[serde(default, deserialize_with = "deserialize_inheritance_flag")]
+    inherit_user_plugins: Option<InheritanceFlag>,
+    #[serde(default, deserialize_with = "deserialize_inheritance_flag")]
+    inherit_plugins: Option<InheritanceFlag>,
+}
+
+// Invalid legacy values must not override a valid canonical field. Consume
+// them without retaining an opaque JSON value; validate whichever field wins.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InheritanceFlag {
+    Bool(bool),
+    Invalid(serde::de::IgnoredAny),
+}
+
+fn deserialize_inheritance_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<InheritanceFlag>, D::Error> {
+    InheritanceFlag::deserialize(deserializer).map(Some)
+}
+
+impl ProjectPluginInheritance {
+    fn inherited(&self) -> anyhow::Result<bool> {
+        match self
+            .inherit_user_plugins
+            .as_ref()
+            .or(self.inherit_plugins.as_ref())
+        {
+            Some(InheritanceFlag::Bool(value)) => Ok(*value),
+            Some(InheritanceFlag::Invalid(_)) => {
+                anyhow::bail!("inherit_user_plugins must be a boolean")
+            }
+            None => Ok(true),
+        }
+    }
+}
+
 impl AgentSettings {
     pub(crate) fn load_for_hook_payload(
         source: &str,
@@ -115,16 +154,12 @@ impl AgentSettings {
         } else {
             Self::default()
         };
-        let inherit_plugins = object
-            .get("inherit_plugins")
-            .map(|value| {
-                value.as_bool().ok_or_else(|| {
-                    anyhow::anyhow!("inherit_plugins in {} must be a boolean", path.display())
-                })
-            })
-            .transpose()?
-            .unwrap_or(true);
-        if !inherit_plugins {
+        let inheritance: ProjectPluginInheritance = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid plugin inheritance in {}", path.display()))?;
+        let inherit_user_plugins = inheritance
+            .inherited()
+            .with_context(|| format!("invalid plugin inheritance in {}", path.display()))?;
+        if !inherit_user_plugins {
             if let Some(route) = &mut settings.route {
                 route.span_plugins.clear();
             }
@@ -624,6 +659,60 @@ mod tests {
             .route
             .unwrap();
         assert_eq!(route.span_plugins, [plugin.canonicalize().unwrap()]);
+        std::fs::write(&project, r#"{"inherit_user_plugins":false}"#).unwrap();
+        assert!(
+            AgentSettings::load_hook_with_project(&user, Some(&project), None)
+                .unwrap()
+                .route
+                .unwrap()
+                .span_plugins
+                .is_empty()
+        );
+        std::fs::write(
+            &project,
+            r#"{"inherit_plugins":false,"inherit_user_plugins":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentSettings::load_hook_with_project(&user, Some(&project), None)
+                .unwrap()
+                .route
+                .unwrap()
+                .span_plugins,
+            [PathBuf::from("user.mjs")]
+        );
+        std::fs::write(
+            &project,
+            r#"{"inherit_plugins":true,"inherit_user_plugins":false}"#,
+        )
+        .unwrap();
+        assert!(
+            AgentSettings::load_hook_with_project(&user, Some(&project), None)
+                .unwrap()
+                .route
+                .unwrap()
+                .span_plugins
+                .is_empty()
+        );
+        std::fs::write(
+            &project,
+            r#"{"inherit_plugins":null,"inherit_user_plugins":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentSettings::load_hook_with_project(&user, Some(&project), None)
+                .unwrap()
+                .route
+                .unwrap()
+                .span_plugins,
+            [PathBuf::from("user.mjs")]
+        );
+        std::fs::write(
+            &project,
+            r#"{"inherit_plugins":true,"inherit_user_plugins":null}"#,
+        )
+        .unwrap();
+        assert!(AgentSettings::load_hook_with_project(&user, Some(&project), None).is_err());
         std::fs::write(&project, r#"{"inherit_plugins":false}"#).unwrap();
         assert!(
             AgentSettings::load_hook_with_project(&user, Some(&project), None)

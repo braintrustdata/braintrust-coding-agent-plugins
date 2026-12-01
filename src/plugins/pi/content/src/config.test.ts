@@ -199,6 +199,14 @@ describe("loadConfig", () => {
       route: { span_plugins: ["scripts/project.mjs"] },
     });
     expect(loadConfig(cwd).route.span_plugins).toEqual([join(cwd, "scripts/project.mjs")]);
+    writeJson(path, { trace_to_braintrust: true, inherit_user_plugins: false });
+    expect(loadConfig(cwd).route.span_plugins).toEqual([]);
+    writeJson(path, {
+      trace_to_braintrust: true,
+      inherit_user_plugins: true,
+      inherit_plugins: false,
+    });
+    expect(loadConfig(cwd).route.span_plugins).toEqual(["user.mjs"]);
   });
 
   it("prefers a canonical route over stale top-level routing", () => {

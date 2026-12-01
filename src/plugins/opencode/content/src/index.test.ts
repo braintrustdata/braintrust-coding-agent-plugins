@@ -270,6 +270,20 @@ describe("BraintrustPlugin", () => {
     );
     const replaced = loadConfig(await readPluginConfig({ directory: nested }));
     expect(replaced.route.span_plugins).toEqual([join(directory, "project.js")]);
+    writeFileSync(
+      join(project, ".braintrust.json"),
+      JSON.stringify({ inherit_user_plugins: false }),
+    );
+    expect(loadConfig(await readPluginConfig({ directory: nested })).route.span_plugins).toEqual(
+      [],
+    );
+    writeFileSync(
+      join(project, ".braintrust.json"),
+      JSON.stringify({ inherit_user_plugins: true, inherit_plugins: false }),
+    );
+    expect(loadConfig(await readPluginConfig({ directory: nested })).route.span_plugins).toEqual([
+      "trusted.js",
+    ]);
   });
 
   it("provides a trace-only managed entrypoint without data tools", async () => {

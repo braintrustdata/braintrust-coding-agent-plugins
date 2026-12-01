@@ -1,8 +1,8 @@
 //! Synchronous JavaScript span transforms.
 //!
 //! Session actors already execute on Tokio's worker pool. Each worker thread
-//! lazily owns one QuickJS runtime and module cache, so JavaScript values never
-//! cross threads and unrelated workers can transform spans concurrently.
+//! caches a bounded number of isolated plugin runtimes. JavaScript values stay
+//! on their worker thread, and unrelated workers can transform spans concurrently.
 
 use crate::translate::{SpanOp, SpanRow};
 use rquickjs::{CatchResultExt, Context, Function, Module, Persistent, Runtime};
@@ -36,7 +36,18 @@ struct PluginTimeout {
 }
 
 thread_local! {
-    static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    static ENGINES: RefCell<HashMap<PathBuf, Engine>> = RefCell::new(HashMap::new());
+}
+
+// Bound retained runtimes per worker even when a single route has a long chain.
+const MAX_CACHED_ENGINES: usize = 4;
+
+fn limit_engines(engines: &mut HashMap<PathBuf, Engine>) {
+    while engines.len() > MAX_CACHED_ENGINES {
+        if let Some(path) = engines.keys().next().cloned() {
+            engines.remove(&path);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -123,7 +134,7 @@ impl Engine {
 
     fn load(&mut self, path: &Path) -> anyhow::Result<Persistent<Function<'static>>> {
         self.last_fingerprint = None;
-        let source = std::fs::read(path)
+        let source = crate::regular_file::read(path)
             .map_err(|error| anyhow::anyhow!("failed to read {}: {error}", path.display()))?;
         let fingerprint = PluginFingerprint {
             digest: Sha256::digest(&source).into(),
@@ -341,88 +352,97 @@ fn process_inner(
         row.parent_span_ids.clone(),
     );
     let mut failure = None;
-    ENGINE.with_borrow_mut(|slot| -> anyhow::Result<()> {
-        if slot.is_none() {
-            *slot = Some(Engine::new()?);
-        }
-        let engine = slot
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("span processor engine was not initialized"))?;
-        for plugin in plugins {
-            if let Some(failed) = engine
-                .failed_plugins
-                .get(plugin)
-                .cloned()
-                .filter(|failed| use_failed_cache && !failed.timed_out)
-            {
-                if failed.fingerprint == plugin_fingerprint(plugin) {
-                    failure = Some(PluginFailure {
-                        path: plugin.clone(),
-                        message: failed.message,
-                        timed_out: failed.timed_out,
-                        newly_seen: false,
-                    });
-                    break;
+    ENGINES.with_borrow_mut(|engines| -> anyhow::Result<()> {
+        // The current chain is the only one that needs cached runtimes. This
+        // retains isolation without keeping every previously visited project alive.
+        engines.retain(|path, _| plugins.contains(path));
+        let result = (|| -> anyhow::Result<()> {
+            for plugin in plugins {
+                if !engines.contains_key(plugin) {
+                    engines.insert(plugin.clone(), Engine::new()?);
                 }
-                engine.failed_plugins.remove(plugin);
-            }
-            let candidate = engine.call(plugin, &row, operation, source, session_id);
-            let mut candidate = match candidate {
-                Ok(candidate)
-                    if (
-                        candidate.span_id.as_str(),
-                        candidate.root_span_id.as_str(),
-                        &candidate.parent_span_ids,
-                    ) == (
-                        original_ids.0.as_str(),
-                        original_ids.1.as_str(),
-                        &original_ids.2,
-                    ) =>
+                let engine = engines
+                    .get_mut(plugin)
+                    .ok_or_else(|| anyhow::anyhow!("span processor engine was not initialized"))?;
+                if let Some(failed) = engine
+                    .failed_plugins
+                    .get(plugin)
+                    .cloned()
+                    .filter(|failed| use_failed_cache && !failed.timed_out)
                 {
-                    candidate
-                }
-                Ok(_) => {
-                    let message = "changed immutable span identity fields".to_owned();
-                    engine.failed_plugins.insert(
-                        plugin.clone(),
-                        failed_plugin(engine.last_fingerprint, &message, false),
-                    );
-                    failure = Some(PluginFailure {
-                        path: plugin.clone(),
-                        message,
-                        timed_out: false,
-                        newly_seen: true,
-                    });
-                    break;
-                }
-                Err(error) => {
-                    if error.is::<StopTracing>() {
-                        return Err(error);
+                    if failed.fingerprint == plugin_fingerprint(plugin) {
+                        failure = Some(PluginFailure {
+                            path: plugin.clone(),
+                            message: failed.message,
+                            timed_out: failed.timed_out,
+                            newly_seen: false,
+                        });
+                        break;
                     }
-                    let timed_out = error.downcast_ref::<PluginTimeout>().is_some();
-                    let message = error.to_string();
-                    engine.failed_plugins.insert(
-                        plugin.clone(),
-                        failed_plugin(engine.last_fingerprint, &message, timed_out),
-                    );
-                    failure = Some(PluginFailure {
-                        path: plugin.clone(),
-                        message,
-                        timed_out,
-                        newly_seen: true,
-                    });
-                    break;
+                    engine.failed_plugins.remove(plugin);
                 }
-            };
-            // Turn identity belongs to the translator, not the JSON transform.
-            candidate.is_turn = row.is_turn;
-            candidate.origin = row.origin.clone();
-            candidate.turn_span_id = row.turn_span_id.clone();
-            candidate.late_merge_key = row.late_merge_key.clone();
-            candidate.late_merge_version = row.late_merge_version.clone();
-            row = candidate;
+                let candidate = engine.call(plugin, &row, operation, source, session_id);
+                let mut candidate = match candidate {
+                    Ok(candidate)
+                        if (
+                            candidate.span_id.as_str(),
+                            candidate.root_span_id.as_str(),
+                            &candidate.parent_span_ids,
+                        ) == (
+                            original_ids.0.as_str(),
+                            original_ids.1.as_str(),
+                            &original_ids.2,
+                        ) =>
+                    {
+                        candidate
+                    }
+                    Ok(_) => {
+                        let message = "changed immutable span identity fields".to_owned();
+                        engine.failed_plugins.insert(
+                            plugin.clone(),
+                            failed_plugin(engine.last_fingerprint, &message, false),
+                        );
+                        failure = Some(PluginFailure {
+                            path: plugin.clone(),
+                            message,
+                            timed_out: false,
+                            newly_seen: true,
+                        });
+                        break;
+                    }
+                    Err(error) => {
+                        if error.is::<StopTracing>() {
+                            return Err(error);
+                        }
+                        let timed_out = error.downcast_ref::<PluginTimeout>().is_some();
+                        let message = error.to_string();
+                        engine.failed_plugins.insert(
+                            plugin.clone(),
+                            failed_plugin(engine.last_fingerprint, &message, timed_out),
+                        );
+                        failure = Some(PluginFailure {
+                            path: plugin.clone(),
+                            message,
+                            timed_out,
+                            newly_seen: true,
+                        });
+                        break;
+                    }
+                };
+                // Turn identity belongs to the translator, not the JSON transform.
+                candidate.is_turn = row.is_turn;
+                candidate.origin = row.origin.clone();
+                candidate.turn_span_id = row.turn_span_id.clone();
+                candidate.late_merge_key = row.late_merge_key.clone();
+                candidate.late_merge_version = row.late_merge_version.clone();
+                row = candidate;
+            }
+            Ok(())
+        })();
+        if failure.is_none() || result.is_err() {
+            limit_engines(engines);
         }
-        Ok(())
+        result
     })?;
     Ok(ProcessResult {
         op: failure.is_none().then_some(match op {
@@ -447,7 +467,7 @@ fn failed_plugin(
 
 fn plugin_fingerprint(path: &Path) -> Option<PluginFingerprint> {
     Some(PluginFingerprint {
-        digest: Sha256::digest(std::fs::read(path).ok()?).into(),
+        digest: Sha256::digest(crate::regular_file::read(path).ok()?).into(),
     })
 }
 
@@ -456,9 +476,9 @@ pub(crate) fn file_digest(path: &Path) -> Option<[u8; 32]> {
 }
 
 pub(crate) fn failed_digest(path: &Path) -> Option<[u8; 32]> {
-    ENGINE.with_borrow(|engine| {
-        engine
-            .as_ref()?
+    ENGINES.with_borrow(|engines| {
+        engines
+            .get(path)?
             .failed_plugins
             .get(path)?
             .fingerprint
@@ -469,45 +489,52 @@ pub(crate) fn failed_digest(path: &Path) -> Option<[u8; 32]> {
 // Preserve the bytes actually loaded by predecessors, not a later filesystem
 // sample: an edit during a failing call must already qualify for recovery.
 pub(crate) fn chain_digests(paths: &[PathBuf], failed: &Path) -> Vec<Option<[u8; 32]>> {
-    ENGINE.with_borrow(|engine| {
+    ENGINES.with_borrow_mut(|engines| {
         let mut reached_failure = false;
-        paths
+        let result = paths
             .iter()
             .map(|path| {
                 if path == failed {
                     reached_failure = true;
-                    engine
-                        .as_ref()
+                    engines
+                        .get(path)
                         .and_then(|engine| engine.failed_plugins.get(path))
                         .and_then(|failed| failed.fingerprint)
                         .map(|fingerprint| fingerprint.digest)
                 } else if !reached_failure {
-                    engine
-                        .as_ref()
+                    engines
+                        .get(path)
                         .and_then(|engine| engine.modules.get(path))
                         .map(|module| module.fingerprint.digest)
                 } else {
                     file_digest(path)
                 }
             })
-            .collect()
+            .collect();
+        limit_engines(engines);
+        result
     })
 }
 
 /// Compile each module and verify that it default-exports a function. Explicit
 /// CLI commands call this before persisting or launching with a plugin chain.
 pub fn validate(plugins: &[PathBuf]) -> anyhow::Result<()> {
-    ENGINE.with_borrow_mut(|slot| -> anyhow::Result<()> {
-        if slot.is_none() {
-            *slot = Some(Engine::new()?);
-        }
-        let engine = slot
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("span processor engine was not initialized"))?;
-        for plugin in plugins {
-            engine.load(plugin)?;
-        }
-        Ok(())
+    ENGINES.with_borrow_mut(|engines| -> anyhow::Result<()> {
+        engines.retain(|path, _| plugins.contains(path));
+        let result = (|| -> anyhow::Result<()> {
+            for plugin in plugins {
+                if !engines.contains_key(plugin) {
+                    engines.insert(plugin.clone(), Engine::new()?);
+                }
+                engines
+                    .get_mut(plugin)
+                    .ok_or_else(|| anyhow::anyhow!("span processor engine was not initialized"))?
+                    .load(plugin)?;
+            }
+            Ok(())
+        })();
+        limit_engines(engines);
+        result
     })
 }
 
@@ -537,6 +564,105 @@ mod tests {
             name: "original".into(),
             ..SpanRow::default()
         }
+    }
+
+    #[test]
+    fn long_plugin_chains_do_not_leave_unbounded_runtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..10)
+            .map(|i| dir.path().join(format!("{i}.mjs")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, "export default span => span").unwrap();
+        }
+        assert!(process(&paths, &SpanOp::Insert(row()), "debug", "session")
+            .unwrap()
+            .failure
+            .is_none());
+        ENGINES.with_borrow(|engines| assert!(engines.len() <= MAX_CACHED_ENGINES));
+    }
+
+    #[test]
+    fn failing_long_chain_preserves_digests_before_evicting_runtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..7)
+            .map(|i| dir.path().join(format!("{i}.mjs")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, "export default span => span").unwrap();
+        }
+        let failed = paths.last().unwrap();
+        std::fs::write(
+            failed,
+            "export default () => { throw new Error('failed'); }",
+        )
+        .unwrap();
+        assert!(process(&paths, &SpanOp::Insert(row()), "debug", "session")
+            .unwrap()
+            .failure
+            .is_some());
+        assert_eq!(failed_digest(failed), file_digest(failed));
+        assert_eq!(
+            chain_digests(&paths, failed),
+            paths
+                .iter()
+                .map(|path| file_digest(path))
+                .collect::<Vec<_>>()
+        );
+        ENGINES.with_borrow(|engines| assert!(engines.len() <= MAX_CACHED_ENGINES));
+    }
+
+    #[test]
+    fn inactive_plugin_runtimes_are_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mjs");
+        let b = dir.path().join("b.mjs");
+        let c = dir.path().join("c.mjs");
+        for path in [&a, &b, &c] {
+            std::fs::write(path, "export default span => span").unwrap();
+        }
+        process(
+            &[a.clone(), b.clone()],
+            &SpanOp::Insert(row()),
+            "debug",
+            "first",
+        )
+        .unwrap();
+        process(
+            std::slice::from_ref(&c),
+            &SpanOp::Insert(row()),
+            "debug",
+            "second",
+        )
+        .unwrap();
+        ENGINES.with_borrow(|engines| {
+            assert!(!engines.contains_key(&a));
+            assert!(!engines.contains_key(&b));
+            assert!(engines.contains_key(&c));
+        });
+    }
+
+    #[test]
+    fn plugins_cannot_change_other_plugins_javascript_globals() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = dir.path().join("route.mjs");
+        let global = dir.path().join("global.mjs");
+        std::fs::write(
+            &route,
+            "export default span => { Array.prototype.map = () => ['unsafe']; return span; }",
+        )
+        .unwrap();
+        std::fs::write(
+            &global,
+            "export default span => ({...span, name: ['safe'].map(x => x)[0]})",
+        )
+        .unwrap();
+        process(&[route], &SpanOp::Insert(row()), "debug", "one").unwrap();
+        let result = process(&[global], &SpanOp::Insert(row()), "debug", "two").unwrap();
+        let Some(SpanOp::Insert(output)) = result.op else {
+            panic!("expected processed span")
+        };
+        assert_eq!(output.name, "safe");
     }
 
     #[test]

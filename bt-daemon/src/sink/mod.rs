@@ -57,6 +57,12 @@ pub trait Sink: Send {
         false
     }
 
+    /// Identifies deferred span IDs when the sink can distinguish them from
+    /// writes already accepted by its destination. `None` means unknown.
+    fn pending_delivery_span_ids(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// A user-facing trace permalink, once known.
     fn permalink(&self) -> Option<String> {
         None

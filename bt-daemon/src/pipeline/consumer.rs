@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     dispatch::Counters,
-    sink::{Sink, SinkFactory},
+    sink::SinkFactory,
     wire::{RecoveryInfo, SessionConfig, SessionRoute},
     AuthProvider, AuthResolveReason,
 };
@@ -21,6 +21,7 @@ use tokio::sync::{watch, Notify};
 
 enum Work {
     Resubmit,
+    ReplayDeferred,
     Flush,
     Complete,
 }
@@ -30,12 +31,15 @@ pub(crate) struct Consumer {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     config: watch::Sender<SessionConfig>,
     stop: Arc<Notify>,
+    system_policy: watch::Receiver<crate::system_trace_config::Policy>,
+    route_config: Arc<Mutex<SessionConfig>>,
 }
 pub(crate) struct ConsumerOptions {
     pub source: String,
     pub session_id: String,
     pub version: String,
     pub data_dir: PathBuf,
+    pub system_policy: watch::Receiver<crate::system_trace_config::Policy>,
     pub route: SessionRoute,
     pub config: watch::Sender<SessionConfig>,
     pub counters: Arc<Counters>,
@@ -47,17 +51,16 @@ pub(crate) struct ConsumerOptions {
 }
 
 impl ConsumerOptions {
-    async fn sink(&self, config: &SessionConfig) -> anyhow::Result<RoutingSink> {
+    fn sink(&self) -> anyhow::Result<RoutingSink> {
         let inner = self.factory.create(&self.session_id, &self.source)?;
-        let mut sink = RoutingSink::spawn(
+        Ok(RoutingSink::spawn(
             inner,
             self.source.clone(),
             self.session_id.clone(),
             self.data_dir.clone(),
             self.error.clone(),
-        );
-        sink.configure(config);
-        Ok(sink)
+            self.system_policy.clone(),
+        ))
     }
     async fn hold(&self, pending: &mut VecDeque<Delivery<()>>, failure: &mut Failure) -> bool {
         let result = match pending.front_mut() {
@@ -98,7 +101,7 @@ impl ConsumerOptions {
         failure.boundary = match work {
             Work::Complete => Boundary::Completion,
             Work::Flush => Boundary::Ledger,
-            Work::Resubmit => failure.boundary,
+            Work::Resubmit | Work::ReplayDeferred => failure.boundary,
         };
         Box::new((failure, work))
     }
@@ -129,13 +132,14 @@ impl ConsumerOptions {
         work: Work,
     ) -> Result<bool, Held> {
         match work {
-            Work::Resubmit => {
-                // Dropping unresolved obligations asks their source to replay.
-                // Recreate the consumed SDK batch too.
+            Work::Resubmit | Work::ReplayDeferred => {
                 if let Some(previous) = sink.take() {
                     previous.shutdown().await;
                 }
-                pending.clear();
+                // A full resubmission asks the source to replay abandoned receipts.
+                if matches!(work, Work::Resubmit) {
+                    pending.clear();
+                }
                 return Ok(false);
             }
             Work::Flush => {
@@ -146,7 +150,7 @@ impl ConsumerOptions {
                         Work::Flush,
                     )
                 })?;
-                sink.flush()
+                sink.flush(config)
                     .await
                     .map_err(|error| self.routing(&error, config, attempt))?;
                 *self.permalink.lock() = sink.permalink();
@@ -166,27 +170,113 @@ impl ConsumerOptions {
     }
 }
 
+fn apply_policy(
+    config: &watch::Sender<SessionConfig>,
+    route_config: &Mutex<SessionConfig>,
+    policy: &crate::system_trace_config::Policy,
+) {
+    let route = route_config.lock();
+    if let Some(effective) = policy.effective_config(&route) {
+        config.send_if_modified(|current| {
+            if serde_json::to_value(&*current).ok() == serde_json::to_value(&effective).ok() {
+                false
+            } else {
+                *current = effective;
+                true
+            }
+        });
+    }
+}
+
 impl Consumer {
     pub fn spawn(
         mut input: Box<dyn InputPort<Item = Vec<super::live::SharedOp>>>,
         options: ConsumerOptions,
     ) -> Arc<Self> {
         let config = options.config.clone();
+        let route_config = Arc::new(Mutex::new(config.borrow().clone()));
+        let mut policy = options.system_policy.clone();
+        apply_policy(&config, &route_config, &policy.borrow());
         let mut settings = config.subscribe();
         let stop = Arc::new(Notify::new());
         let handle = Arc::new(Self {
             task: Mutex::new(None),
             config: config.clone(),
             stop: stop.clone(),
+            system_policy: options.system_policy.clone(),
+            route_config: route_config.clone(),
         });
         let task = tokio::spawn(async move {
-            let mut sink = None;
+            let mut sink: Option<RoutingSink> = None;
             let mut pending = VecDeque::new();
             let mut held: Option<Held> = None;
             let mut attempts = 0;
             let mut recorded = None;
             let mut record_retry = 0;
+            let mut previous_revision = None;
+            let mut deferred_replay: Option<Vec<super::live::SharedOp>> = None;
             loop {
+                let current_policy = policy.borrow_and_update().clone();
+                let current_revision = current_policy.revision();
+                let current_policy = current_revision.policy();
+                if previous_revision
+                    .as_ref()
+                    .is_some_and(|previous| previous != &current_revision)
+                    && !pending.is_empty()
+                    && !held
+                        .as_ref()
+                        .is_some_and(|held| matches!(held.1, Work::Complete))
+                {
+                    let replaying = held
+                        .as_ref()
+                        .is_some_and(|held| matches!(held.1, Work::ReplayDeferred));
+                    let deferred = if held.is_none() && deferred_replay.is_none() {
+                        sink.as_ref().and_then(RoutingSink::deferred_ops)
+                    } else {
+                        None
+                    };
+                    if let Some(previous) = sink.take() {
+                        previous.shutdown().await;
+                    }
+                    if let Some(ops) = deferred {
+                        deferred_replay = Some(ops);
+                    } else if deferred_replay.is_none() || (held.is_some() && !replaying) {
+                        pending.clear();
+                        deferred_replay = None;
+                    }
+                    held = None;
+                    recorded = None;
+                    attempts = 0;
+                }
+                previous_revision = Some(current_revision.clone());
+                if matches!(
+                    current_policy,
+                    crate::system_trace_config::Policy::Starting
+                        | crate::system_trace_config::Policy::Invalid(_)
+                ) && !held
+                    .as_ref()
+                    .is_some_and(|held| matches!(held.1, Work::Complete))
+                {
+                    input.pause();
+                    if let crate::system_trace_config::Policy::Invalid(error) = current_policy {
+                        *options.error.lock() = Some(format!("system tracing settings: {error}"));
+                    }
+                    tokio::select! {
+                        _ = stop.notified() => break,
+                        result = policy.changed() => if result.is_err() { break; },
+                    }
+                    continue;
+                }
+                apply_policy(&config, &route_config, current_policy);
+                {
+                    let mut error = options.error.lock();
+                    if error
+                        .as_ref()
+                        .is_some_and(|message| message.starts_with("system tracing settings:"))
+                    {
+                        *error = held.as_ref().map(|held| held.0.message());
+                    }
+                }
                 if let Some(waiting) = held.take() {
                     let (mut failure, work) = *waiting;
                     let mut reported = failure.clone();
@@ -204,6 +294,11 @@ impl Consumer {
                         _=stop.notified()=>break,
                         _=tokio::time::sleep(std::time::Duration::from_millis(250))=>{},
                         result=settings.changed()=>if result.is_err() { break; },
+                        result=policy.changed()=>if result.is_err() { break; },
+                    }
+                    if !current_revision.is_current(&policy) {
+                        held = Some(Box::new((failure, work)));
+                        continue;
                     }
                     let mut current = settings.borrow_and_update().clone();
                     if recorded.as_ref() != Some(&reported)
@@ -231,7 +326,13 @@ impl Consumer {
                             )));
                             continue;
                         }
-                        config.send_replace(current.clone());
+                        if &*policy.borrow() != current_policy {
+                            held = Some(Box::new((failure, work)));
+                            continue;
+                        }
+                        route_config.lock().auth = current.auth.clone();
+                        apply_policy(&config, &route_config, current_policy);
+                        current = config.borrow().clone();
                     }
                     match options
                         .finish(&mut pending, &mut sink, &current, attempts, work)
@@ -248,73 +349,95 @@ impl Consumer {
                     }
                     continue;
                 }
+                let replaying = deferred_replay.is_some();
                 let attempt = async {
-                    let received = tokio::select! {
-                        result=input.receive()=>result,
-                        result=settings.changed()=> {
-                            return if result.is_err() { Ok(None) } else { Ok(Some(false)) };
-                        },
+                    let delivery = if replaying {
+                        None
+                    } else {
+                        let received = tokio::select! {
+                            result = input.receive() => result,
+                            result = settings.changed() => return Ok(result.ok().map(|_| false)),
+                            result = policy.changed() => return Ok(result.ok().map(|_| false)),
+                        };
+                        match received.map_err(|error| match error.downcast::<Failure>() {
+                            Ok(failure) => Box::new((failure, Work::Resubmit)),
+                            Err(error) => options.storage(&error, attempts, Work::Resubmit),
+                        })? {
+                            Some(delivery) => Some(delivery),
+                            None => return Ok(None),
+                        }
                     };
-                    let delivery = received.map_err(|error| match error.downcast::<Failure>() {
-                        Ok(failure) => Box::new((failure, Work::Resubmit)),
-                        Err(error) => options.storage(&error, attempts, Work::Resubmit),
-                    })?;
-                    let Some(delivery) = delivery else {
-                        return Ok(None);
+                    if !current_revision.is_current(&policy) {
+                        return Ok(Some(false));
+                    }
+                    settings.mark_unchanged();
+                    let Some(current) = current_policy.effective_config(&route_config.lock())
+                    else {
+                        return Ok(Some(false));
                     };
-                    let current = settings.borrow_and_update().clone();
-                    let ops = delivery.value().as_slice();
-                    let mut stopped = false;
+                    let ops = delivery
+                        .as_ref()
+                        .map(Delivery::value)
+                        .or(deferred_replay.as_ref())
+                        .map_or(&[][..], Vec::as_slice);
                     let result = async {
                         if sink.is_none() {
-                            sink =
-                                Some(options.sink(&current).await.map_err(|error| {
-                                    options.routing(&error, &current, attempts)
-                                })?);
+                            sink = Some(options.sink()?);
                         }
-                        let routing = sink.as_mut().ok_or_else(|| {
-                            options.storage(
-                                &anyhow::anyhow!("configured sink is missing"),
-                                attempts,
-                                Work::Resubmit,
-                            )
-                        })?;
-                        routing.configure(&current);
-                        match routing.emit_shared(ops).await {
-                            Err(error) if error.is::<crate::span_processor::StopTracing>() => {
-                                // Never resubmit after the signal, including when
-                                // the terminal-state write temporarily fails.
-                                while let Err(error) = input.detach().await {
-                                    *options.error.lock() = Some(error.to_string());
-                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                                }
-                                *options.error.lock() = None;
-                                stopped = true;
-                                Ok(0)
-                            }
-                            result => {
-                                result.map_err(|error| options.routing(&error, &current, attempts))
-                            }
-                        }
+                        let routing = sink
+                            .as_mut()
+                            .ok_or_else(|| anyhow::anyhow!("configured sink is missing"))?;
+                        routing.emit(&current, current_revision.clone(), ops).await
                     }
                     .await;
-                    if result.is_ok() {
-                        options.counters.record(ops.iter().map(|op| op.as_ref()));
-                    }
-                    pending.push_back(delivery.map(|_| ()));
-                    if stopped {
+                    if result
+                        .as_ref()
+                        .is_err_and(|error| error.is::<crate::span_processor::StopTracing>())
+                    {
+                        // Never resubmit after the signal, including when
+                        // the terminal-state write temporarily fails.
+                        while let Err(error) = input.detach().await {
+                            *options.error.lock() = Some(error.to_string());
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        *options.error.lock() = None;
                         pending.clear();
                         return Ok(None);
                     }
-                    let count = result?;
+                    if let Some(delivery) = delivery {
+                        if result.is_ok() {
+                            options
+                                .counters
+                                .record(delivery.value().iter().map(|op| op.as_ref()));
+                        }
+                        pending.push_back(delivery.map(|_| ()));
+                    }
+                    let retry = |mut failure: Held| {
+                        if replaying && matches!(failure.1, Work::Resubmit) {
+                            failure.1 = Work::ReplayDeferred;
+                        }
+                        failure
+                    };
+                    let count = result
+                        .map_err(|error| retry(options.routing(&error, &current, attempts)))?;
                     options
                         .counters
                         .spans_emitted
                         .fetch_add(count, Ordering::Relaxed);
-                    options
+                    let finished = options
                         .finish(&mut pending, &mut sink, &current, attempts, Work::Flush)
-                        .await
-                        .map(Some)
+                        .await;
+                    // A failed checkpoint can be retried without sending rows again.
+                    if finished.as_ref().is_ok()
+                        || finished
+                            .as_ref()
+                            .is_err_and(|failure| matches!(failure.1, Work::Complete))
+                    {
+                        deferred_replay = None;
+                    }
+                    finished
+                        .map(|completed| Some(completed || replaying))
+                        .map_err(retry)
                 };
                 let result = tokio::select! {
                     _=stop.notified()=>break,
@@ -340,13 +463,12 @@ impl Consumer {
         handle
     }
     pub fn configure(&self, config: SessionConfig) {
-        self.config.send_if_modified(|current| {
-            if serde_json::to_value(&*current).ok() == serde_json::to_value(&config).ok() {
-                return false;
-            }
-            *current = config;
-            true
-        });
+        *self.route_config.lock() = config;
+        apply_policy(
+            &self.config,
+            &self.route_config,
+            &self.system_policy.borrow(),
+        );
     }
     pub async fn shutdown(&self) {
         self.stop.notify_one();
@@ -361,6 +483,7 @@ impl Consumer {
 mod tests {
     use super::*;
     use crate::{
+        sink::Sink,
         translate::{SpanOp, SpanRow},
         wire::BackendAuth,
         {collections::SessionStorage, pipeline::cursor::Cursor},
@@ -376,6 +499,51 @@ mod tests {
         defer_until: AtomicU64,
     }
     struct Factory(Arc<Recording>);
+
+    struct ReplayFactory {
+        creations: AtomicU64,
+        ready: Arc<Notify>,
+        entered: Arc<Notify>,
+    }
+    struct ReplaySink {
+        initial: bool,
+        ready: Arc<Notify>,
+        entered: Arc<Notify>,
+    }
+    impl SinkFactory for ReplayFactory {
+        fn create(&self, _: &str, _: &str) -> anyhow::Result<Box<dyn Sink>> {
+            Ok(Box::new(ReplaySink {
+                initial: self.creations.fetch_add(1, Ordering::SeqCst) == 0,
+                ready: self.ready.clone(),
+                entered: self.entered.clone(),
+            }))
+        }
+    }
+    #[async_trait::async_trait]
+    impl Sink for ReplaySink {
+        async fn emit(&mut self, _ops: &[SpanOp]) -> anyhow::Result<u64> {
+            Ok(u64::from(!self.initial))
+        }
+        async fn flush(&mut self) -> anyhow::Result<()> {
+            if self.initial {
+                self.ready.notify_one();
+            } else {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+        fn has_pending_delivery(&self) -> bool {
+            self.initial
+        }
+        fn pending_delivery_span_ids(&self) -> Option<Vec<String>> {
+            Some(if self.initial {
+                vec!["one".into()]
+            } else {
+                Vec::new()
+            })
+        }
+    }
     struct CheckedSink {
         record: Arc<Recording>,
         pending: u64,
@@ -431,6 +599,7 @@ mod tests {
             session_id: "test".into(),
             version: "test".into(),
             data_dir: dir.into(),
+            system_policy: crate::system_trace_config::fixed(Vec::new()),
             route: route.clone(),
             config: watch::channel(route.with_auth(BackendAuth {
                 token: "never-persist-this".into(),
@@ -493,6 +662,220 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn system_plugins_run_before_route_plugins_and_survive_reconfiguration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let redactor = tmp.path().join("redact.mjs");
+        let verify = tmp.path().join("verify.mjs");
+        std::fs::write(
+            &redactor,
+            "export default span => ({...span, name: 'redacted'})",
+        )
+        .unwrap();
+        std::fs::write(&verify, "export default span => { if (span.name !== 'redacted') throw new Error('not redacted'); return span; }").unwrap();
+        let route = SessionRoute {
+            span_plugins: vec![verify.clone()],
+            ..Default::default()
+        };
+        let record = Arc::new(Recording::default());
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::fixed(vec![redactor.clone()]);
+        stored(&journal).await;
+        let (consumer, progress, _) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| progress.completed() == 1).await;
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 1);
+        let mut replacement = consumer.config.borrow().clone();
+        replacement.span_plugins.clear();
+        consumer.configure(replacement);
+        assert_eq!(consumer.config.borrow().span_plugins, [redactor]);
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_global_config_pauses_live_feed_and_replays_after_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.json");
+        std::fs::write(&path, "{}").unwrap();
+        let plugin = tmp.path().join("redact.mjs");
+        std::fs::write(&plugin, "export default span => span").unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::watch(path.clone());
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        std::fs::write(&path, r#"{"span_plugins":["redact.mjs"]}"#).unwrap();
+        wait_for(|| consumer.config.borrow().span_plugins == [plugin.clone()]).await;
+        std::fs::write(&path, "{").unwrap();
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("system tracing settings"))
+        })
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for i in 0..40 {
+                journal
+                    .translated(
+                        10 + i,
+                        vec![SpanOp::Insert(SpanRow {
+                            span_id: format!("{i}"),
+                            root_span_id: "root".into(),
+                            name: "event".into(),
+                            ..Default::default()
+                        })],
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .expect("invalid policy must not block translation");
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 0);
+        std::fs::write(&path, "{}").unwrap();
+        wait_for(|| error.lock().is_none()).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            progress.through(40, &error),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 40);
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn repairing_global_config_restores_existing_plugin_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("trace.json");
+        let plugin = tmp.path().join("fail.mjs");
+        std::fs::write(&config_path, r#"{"span_plugins":["fail.mjs"]}"#).unwrap();
+        std::fs::write(
+            &plugin,
+            "export default () => { throw new Error('plugin failed'); }",
+        )
+        .unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        stored(&journal).await;
+        let mut opts = options(tmp.path(), &route, record);
+        opts.system_policy = crate::system_trace_config::watch(config_path.clone());
+        let (consumer, _, error) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("plugin failed"))
+        })
+        .await;
+        std::fs::write(&config_path, "{").unwrap();
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("system tracing settings"))
+        })
+        .await;
+        std::fs::write(&config_path, r#"{"span_plugins":["fail.mjs"]}"#).unwrap();
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("plugin failed"))
+        })
+        .await;
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn changing_global_plugins_replays_buffered_unacknowledged_spans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("trace.json");
+        let plugin = tmp.path().join("guard.mjs");
+        std::fs::write(&config_path, "{}").unwrap();
+        std::fs::write(&plugin, "export default span => { if (span.name === 'one') throw new Error('blocked old span'); return span; }").unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        record.defer_until.store(2, Ordering::SeqCst);
+        stored(&journal).await;
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::watch(config_path.clone());
+        let (consumer, _progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| record.submitted.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 0);
+        std::fs::write(&config_path, r#"{"span_plugins":["guard.mjs"]}"#).unwrap();
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|error| error.contains("blocked old span"))
+        })
+        .await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 0);
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn editing_global_plugin_replays_buffered_spans_before_later_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin = tmp.path().join("guard.mjs");
+        std::fs::write(&plugin, "export default span => span").unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        record.defer_until.store(2, Ordering::SeqCst);
+        stored(&journal).await;
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::fixed(vec![plugin.clone()]);
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| record.submitted.load(Ordering::SeqCst) == 1).await;
+        std::fs::write(&plugin, "export default span => { if (span.name === 'one') throw new Error('blocked old span'); return span; }").unwrap();
+        journal
+            .translated(
+                20,
+                vec![SpanOp::Insert(SpanRow {
+                    span_id: "two".into(),
+                    root_span_id: "one".into(),
+                    name: "two".into(),
+                    ..Default::default()
+                })],
+            )
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            progress.through(2, &error),
+        )
+        .await;
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|error| error.contains("blocked old span"))
+        })
+        .await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 0);
+        consumer.shutdown().await;
+    }
+
     #[tokio::test]
     async fn transient_rejection_resubmits_consumed_batch_before_completing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -642,6 +1025,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_replay_counts_rows_and_shuts_down_during_stalled_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        stored(&journal).await;
+        let route = SessionRoute::default();
+        let mut opts = options(tmp.path(), &route, Arc::new(Recording::default()));
+        let (policy, receiver) =
+            watch::channel(crate::system_trace_config::Policy::Valid(Vec::new()));
+        opts.system_policy = receiver;
+        let ready = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let counters = opts.counters.clone();
+        opts.factory = Arc::new(ReplayFactory {
+            creations: AtomicU64::new(0),
+            ready: ready.clone(),
+            entered: entered.clone(),
+        });
+        let (consumer, _, _) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified())
+            .await
+            .unwrap();
+        let plugin = tmp.path().join("plugin.mjs");
+        std::fs::write(&plugin, "export default span => span").unwrap();
+        policy.send_replace(crate::system_trace_config::Policy::Valid(vec![plugin]));
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(counters.spans_emitted.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(4), consumer.shutdown())
+            .await
+            .expect("shutdown must not wait for the backend");
+    }
+
+    #[tokio::test]
     async fn head_write_recovery_retries_only_completion() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("spans.sqlite");
@@ -665,6 +1084,177 @@ mod tests {
         assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
         consumer.shutdown().await;
     }
+    #[tokio::test]
+    async fn policy_change_does_not_reprocess_accepted_rows_behind_deferred_root() {
+        use serde_json::json;
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let backend = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&backend)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/project/register"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"project":{"id":"proj-1"}})),
+            )
+            .mount(&backend)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/logs3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&backend)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let root = SpanOp::Insert(SpanRow {
+            span_id: "root-a".into(),
+            root_span_id: "root-a".into(),
+            name: "root-a".into(),
+            metadata: Some(json!({"_bt_defer_root":true})),
+            ..Default::default()
+        });
+        let accepted = SpanOp::Insert(SpanRow {
+            span_id: "accepted-b".into(),
+            root_span_id: "accepted-b".into(),
+            name: "accepted-b".into(),
+            ..Default::default()
+        });
+        journal.translated(1, vec![root, accepted]).await.unwrap();
+        let mut opts = options(tmp.path(), &route, Arc::new(Recording::default()));
+        let (policy, receiver) =
+            watch::channel(crate::system_trace_config::Policy::Valid(Vec::new()));
+        opts.system_policy = receiver;
+        opts.factory = Arc::new(crate::BraintrustSinkFactory::new(
+            crate::BraintrustSinkConfig {
+                api_url: Some(backend.uri()),
+                app_url: Some(backend.uri()),
+            },
+        ));
+        let mut config = opts.config.borrow().clone();
+        config.auth.api_url = Some(backend.uri());
+        config.auth.app_url = Some(backend.uri());
+        opts.config.send_replace(config);
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if backend.received_requests().await.unwrap().iter().any(|r| {
+                    r.url.path() == "/logs3"
+                        && String::from_utf8_lossy(&r.body).contains("accepted-b")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(progress.completed(), 0);
+        let plugin = tmp.path().join("new.mjs");
+        std::fs::write(
+            &plugin,
+            "export default span => { throw new Error('temporary policy failure'); }",
+        )
+        .unwrap();
+        policy.send_replace(crate::system_trace_config::Policy::Valid(vec![plugin]));
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|message| message.contains("temporary policy failure"))
+        })
+        .await;
+        std::fs::write(tmp.path().join("new.mjs"), "export default span => { if (span.name === 'accepted-b') throw new Error('accepted row replayed'); return span.name === 'root-a' ? {...span, name: 'redacted-root'} : span; }").unwrap();
+        wait_for(|| error.lock().is_none()).await;
+        journal
+            .translated(
+                2,
+                vec![SpanOp::Insert(SpanRow {
+                    span_id: "child-a".into(),
+                    root_span_id: "root-a".into(),
+                    parent_span_ids: vec!["root-a".into()],
+                    name: "child-a".into(),
+                    ..Default::default()
+                })],
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            progress.through(3, &error),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let rows: Vec<serde_json::Value> = backend
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/logs3")
+            .flat_map(|r| {
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["rows"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["span_id"] == "accepted-b")
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|row| row["span_id"] == "child-a"));
+        assert!(rows
+            .iter()
+            .any(|row| row["span_id"] == "root-a"
+                && row["span_attributes"]["name"] == "redacted-root"));
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn policy_change_preserves_accepted_completion_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("spans.sqlite");
+        let journal = SessionStorage::at(&path).await.unwrap();
+        stored(&journal).await;
+        let route = SessionRoute::default();
+        let db = crate::collections::inspect::Inspector::open(&path).unwrap();
+        db.inject(crate::collections::inspect::Fault::AdvanceHead)
+            .unwrap();
+        let plugin = tmp.path().join("reject.mjs");
+        std::fs::write(
+            &plugin,
+            "export default () => { throw new Error('new policy'); }",
+        )
+        .unwrap();
+        let record = Arc::new(Recording::default());
+        let mut opts = options(tmp.path(), &route, record.clone());
+        let (policy, receiver) =
+            watch::channel(crate::system_trace_config::Policy::Valid(Vec::new()));
+        opts.system_policy = receiver;
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| error.lock().is_some()).await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
+        policy.send_replace(crate::system_trace_config::Policy::Valid(vec![plugin]));
+        db.clear(crate::collections::inspect::Fault::AdvanceHead)
+            .unwrap();
+        wait_for(|| progress.completed() == 1).await;
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 1);
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
+        consumer.shutdown().await;
+    }
+
     #[tokio::test]
     async fn plugin_hold_survives_restart_and_file_edit_recovers_without_native_input() {
         let tmp = tempfile::tempdir().unwrap();
@@ -696,6 +1286,68 @@ mod tests {
         // Restart with an ordinary channel between the durable source and the
         // same consumer. Historical failure gating belongs to the source.
         let opts = options(tmp.path(), &route, record.clone());
+        let subscription = Cursor::open(&journal, &route).await.unwrap().into_input(
+            opts.config.subscribe(),
+            opts.version.clone(),
+            opts.error.clone(),
+            opts.recovery.clone(),
+        );
+        let progress = subscription.progress;
+        let mut input = subscription.input;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let forward = tokio::spawn(async move {
+            while let Ok(Some(delivery)) = input.receive().await {
+                if tx.send(delivery).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let consumer = Consumer::spawn(Box::new(rx), opts);
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 0);
+        std::fs::write(&plugin, "export default span => span").unwrap();
+        wait_for(|| progress.completed() == 1).await;
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
+        assert!(journal
+            .head(&key)
+            .await
+            .unwrap()
+            .and_then(|head| head.failure)
+            .is_none());
+        consumer.shutdown().await;
+        forward.abort();
+        let _ = forward.await;
+        drop(journal);
+    }
+    #[tokio::test]
+    async fn system_plugin_failure_survives_restart_and_recovers_after_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin = tmp.path().join("plugin.mjs");
+        std::fs::write(&plugin, "export default () => {throw new Error('bad')}").unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        stored(&journal).await;
+        let route = SessionRoute::default();
+        let key = serde_json::to_string(&route).unwrap();
+        let record = Arc::new(Recording::default());
+        let mut initial = options(tmp.path(), &route, record.clone());
+        initial.system_policy = crate::system_trace_config::fixed(vec![plugin.clone()]);
+        let (consumer, _progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), initial);
+        wait_for(|| error.lock().is_some()).await;
+        consumer.shutdown().await;
+        let evidence = journal
+            .head(&key)
+            .await
+            .unwrap()
+            .and_then(|head| head.failure)
+            .unwrap();
+        assert!(!evidence.contains("never-persist-this"));
+        // Restart with an ordinary channel between the durable source and the
+        // same consumer. Historical failure gating belongs to the source.
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::fixed(vec![plugin.clone()]);
         let subscription = Cursor::open(&journal, &route).await.unwrap().into_input(
             opts.config.subscribe(),
             opts.version.clone(),
