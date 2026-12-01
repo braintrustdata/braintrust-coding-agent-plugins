@@ -199,7 +199,12 @@ fn policy_locations(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
         } else {
             link.parent().unwrap_or_else(|| Path::new(".")).join(target)
         };
-        current = target.join(current.strip_prefix(&link)?);
+        let remainder = current.strip_prefix(&link)?;
+        current = if remainder.as_os_str().is_empty() {
+            target
+        } else {
+            target.join(remainder)
+        };
     }
 }
 
@@ -415,6 +420,11 @@ mod tests {
         let intermediate = intermediate_dir.join("link.json");
         symlink(&target, &intermediate).unwrap();
         symlink(&intermediate, &config).unwrap();
+        let locations = policy_locations(&config).unwrap();
+        assert!(
+            locations.contains(&canonical_location(&target)),
+            "missing final target must remain watched: {locations:?}"
+        );
         assert!(SystemTraceConfig::load(&config).is_err());
         let mut policy = watch(config.clone());
         async fn wait(
