@@ -442,7 +442,7 @@ mod tests {
                 root.into(),
                 Some(startup),
                 RETENTION,
-                Vec::new(),
+                crate::system_trace_config::fixed(Vec::new()),
             ),
             ready,
         )
@@ -823,7 +823,7 @@ mod tests {
             tmp.path().into(),
             Some(startup),
             RETENTION,
-            Vec::new(),
+            crate::system_trace_config::fixed(Vec::new()),
         );
         let mut fixtures = DistributedFixtures::new();
         let parent = ProcessTree::root(1000);

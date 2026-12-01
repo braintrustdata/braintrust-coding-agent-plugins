@@ -30,14 +30,15 @@ pub(crate) struct Consumer {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     config: watch::Sender<SessionConfig>,
     stop: Arc<Notify>,
-    mandatory_span_plugins: Vec<PathBuf>,
+    system_policy: watch::Receiver<crate::system_trace_config::Policy>,
+    route_config: Arc<Mutex<SessionConfig>>,
 }
 pub(crate) struct ConsumerOptions {
     pub source: String,
     pub session_id: String,
     pub version: String,
     pub data_dir: PathBuf,
-    pub mandatory_span_plugins: Vec<PathBuf>,
+    pub system_policy: watch::Receiver<crate::system_trace_config::Policy>,
     pub route: SessionRoute,
     pub config: watch::Sender<SessionConfig>,
     pub counters: Arc<Counters>,
@@ -176,24 +177,42 @@ impl ConsumerOptions {
     }
 }
 
+fn apply_policy(
+    config: &watch::Sender<SessionConfig>,
+    route_config: &Mutex<SessionConfig>,
+    policy: &crate::system_trace_config::Policy,
+) {
+    if let crate::system_trace_config::Policy::Valid(plugins) = policy {
+        let mut effective = route_config.lock().clone();
+        effective.span_plugins.splice(0..0, plugins.iter().cloned());
+        config.send_if_modified(|current| {
+            if serde_json::to_value(&*current).ok() == serde_json::to_value(&effective).ok() {
+                false
+            } else {
+                *current = effective;
+                true
+            }
+        });
+    }
+}
+
 impl Consumer {
     pub fn spawn(
         mut input: Box<dyn InputPort<Item = Vec<super::live::SharedOp>>>,
         options: ConsumerOptions,
     ) -> Arc<Self> {
         let config = options.config.clone();
-        config.send_modify(|current| {
-            current
-                .span_plugins
-                .splice(0..0, options.mandatory_span_plugins.iter().cloned());
-        });
+        let route_config = Arc::new(Mutex::new(config.borrow().clone()));
+        let mut policy = options.system_policy.clone();
+        apply_policy(&config, &route_config, &policy.borrow());
         let mut settings = config.subscribe();
         let stop = Arc::new(Notify::new());
         let handle = Arc::new(Self {
             task: Mutex::new(None),
             config: config.clone(),
             stop: stop.clone(),
-            mandatory_span_plugins: options.mandatory_span_plugins.clone(),
+            system_policy: options.system_policy.clone(),
+            route_config: route_config.clone(),
         });
         let task = tokio::spawn(async move {
             let mut sink = None;
@@ -203,6 +222,25 @@ impl Consumer {
             let mut recorded = None;
             let mut record_retry = 0;
             loop {
+                let current_policy = policy.borrow_and_update().clone();
+                if let crate::system_trace_config::Policy::Invalid(error) = &current_policy {
+                    *options.error.lock() = Some(format!("system tracing settings: {error}"));
+                    tokio::select! {
+                        _ = stop.notified() => break,
+                        result = policy.changed() => if result.is_err() { break; },
+                    }
+                    continue;
+                }
+                apply_policy(&config, &route_config, &current_policy);
+                {
+                    let mut error = options.error.lock();
+                    if error
+                        .as_ref()
+                        .is_some_and(|message| message.starts_with("system tracing settings:"))
+                    {
+                        *error = None;
+                    }
+                }
                 if let Some(waiting) = held.take() {
                     let (mut failure, work) = *waiting;
                     let mut reported = failure.clone();
@@ -220,6 +258,7 @@ impl Consumer {
                         _=stop.notified()=>break,
                         _=tokio::time::sleep(std::time::Duration::from_millis(250))=>{},
                         result=settings.changed()=>if result.is_err() { break; },
+                        result=policy.changed()=>if result.is_err() { break; },
                     }
                     let mut current = settings.borrow_and_update().clone();
                     if recorded.as_ref() != Some(&reported)
@@ -246,6 +285,7 @@ impl Consumer {
                             )));
                             continue;
                         }
+                        route_config.lock().auth = current.auth.clone();
                         config.send_replace(current.clone());
                     }
                     match options
@@ -269,6 +309,9 @@ impl Consumer {
                         result=settings.changed()=> {
                             return if result.is_err() { Ok(None) } else { Ok(Some(false)) };
                         },
+                        result=policy.changed()=> {
+                            return if result.is_err() { Ok(None) } else { Ok(Some(false)) };
+                        },
                     };
                     let delivery = received.map_err(|error| match error.downcast::<Failure>() {
                         Ok(failure) => Box::new((failure, Work::Resubmit)),
@@ -277,6 +320,15 @@ impl Consumer {
                     let Some(delivery) = delivery else {
                         return Ok(None);
                     };
+                    let current_policy = policy.borrow().clone();
+                    if matches!(
+                        current_policy,
+                        crate::system_trace_config::Policy::Invalid(_)
+                    ) {
+                        drop(delivery);
+                        return Ok(Some(false));
+                    }
+                    apply_policy(&config, &route_config, &current_policy);
                     let current = settings.borrow_and_update().clone();
                     let ops = delivery.value().as_slice();
                     let mut stopped = false;
@@ -354,17 +406,13 @@ impl Consumer {
         *handle.task.lock() = Some(task);
         handle
     }
-    pub fn configure(&self, mut config: SessionConfig) {
-        config
-            .span_plugins
-            .splice(0..0, self.mandatory_span_plugins.iter().cloned());
-        self.config.send_if_modified(|current| {
-            if serde_json::to_value(&*current).ok() == serde_json::to_value(&config).ok() {
-                return false;
-            }
-            *current = config;
-            true
-        });
+    pub fn configure(&self, config: SessionConfig) {
+        *self.route_config.lock() = config;
+        apply_policy(
+            &self.config,
+            &self.route_config,
+            &self.system_policy.borrow(),
+        );
     }
     pub async fn shutdown(&self) {
         self.stop.notify_one();
@@ -449,7 +497,7 @@ mod tests {
             session_id: "test".into(),
             version: "test".into(),
             data_dir: dir.into(),
-            mandatory_span_plugins: Vec::new(),
+            system_policy: crate::system_trace_config::fixed(Vec::new()),
             route: route.clone(),
             config: watch::channel(route.with_auth(BackendAuth {
                 token: "never-persist-this".into(),
@@ -532,7 +580,7 @@ mod tests {
         };
         let record = Arc::new(Recording::default());
         let mut opts = options(tmp.path(), &route, record.clone());
-        opts.mandatory_span_plugins = vec![redactor.clone()];
+        opts.system_policy = crate::system_trace_config::fixed(vec![redactor.clone()]);
         stored(&journal).await;
         let (consumer, progress, _) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
         wait_for(|| progress.completed() == 1).await;
@@ -541,6 +589,52 @@ mod tests {
         replacement.span_plugins.clear();
         consumer.configure(replacement);
         assert_eq!(consumer.config.borrow().span_plugins, [redactor]);
+        consumer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn system_policy_reloads_and_invalid_edits_hold_delivery_until_repaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy_path = tmp.path().join("trace.json");
+        let plugin = tmp.path().join("redact.mjs");
+        std::fs::write(
+            &plugin,
+            "export default span => ({...span, name: 'redacted'})",
+        )
+        .unwrap();
+        std::fs::write(&policy_path, r#"{"span_plugins":[]}"#).unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.system_policy = crate::system_trace_config::watch(policy_path.clone());
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        std::fs::write(&policy_path, r#"{"span_plugins":["redact.mjs"]}"#).unwrap();
+        wait_for(|| consumer.config.borrow().span_plugins == [plugin.clone()]).await;
+        std::fs::write(&policy_path, "{").unwrap();
+        wait_for(|| {
+            error
+                .lock()
+                .as_ref()
+                .is_some_and(|e| e.contains("system tracing settings"))
+        })
+        .await;
+        stored(&journal).await;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 0);
+        std::fs::write(&policy_path, r#"{"span_plugins":["redact.mjs"]}"#).unwrap();
+        wait_for(|| error.lock().is_none()).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            progress.through(1, &error),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 1);
         consumer.shutdown().await;
     }
 
@@ -793,7 +887,7 @@ mod tests {
         let key = serde_json::to_string(&route).unwrap();
         let record = Arc::new(Recording::default());
         let mut initial = options(tmp.path(), &route, record.clone());
-        initial.mandatory_span_plugins = vec![plugin.clone()];
+        initial.system_policy = crate::system_trace_config::fixed(vec![plugin.clone()]);
         let (consumer, _progress, error) =
             spawn(Cursor::open(&journal, &route).await.unwrap(), initial);
         wait_for(|| error.lock().is_some()).await;
@@ -808,7 +902,7 @@ mod tests {
         // Restart with an ordinary channel between the durable source and the
         // same consumer. Historical failure gating belongs to the source.
         let mut opts = options(tmp.path(), &route, record.clone());
-        opts.mandatory_span_plugins = vec![plugin.clone()];
+        opts.system_policy = crate::system_trace_config::fixed(vec![plugin.clone()]);
         let subscription = Cursor::open(&journal, &route).await.unwrap().into_input(
             opts.config.subscribe(),
             opts.version.clone(),

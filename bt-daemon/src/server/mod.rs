@@ -110,7 +110,7 @@ pub struct Daemon {
     data_dir: PathBuf,
     /// How long undelivered and idle state is kept on disk.
     retention: Duration,
-    mandatory_span_plugins: Vec<PathBuf>,
+    system_policy: tokio::sync::watch::Receiver<crate::system_trace_config::Policy>,
     translators: Arc<Registry>,
     sink_factory: Arc<dyn SinkFactory>,
     auth_provider: Option<Arc<dyn AuthProvider>>,
@@ -156,7 +156,13 @@ pub struct Daemon {
 impl Daemon {
     #[cfg(test)]
     fn new(opts: ServeOptions, data_dir: PathBuf) -> Arc<Self> {
-        Self::new_with_startup(opts, data_dir, None, maintenance::RETENTION, Vec::new())
+        Self::new_with_startup(
+            opts,
+            data_dir,
+            None,
+            maintenance::RETENTION,
+            crate::system_trace_config::fixed(Vec::new()),
+        )
     }
 
     fn new_with_startup(
@@ -164,7 +170,7 @@ impl Daemon {
         data_dir: PathBuf,
         startup: Option<oneshot::Receiver<()>>,
         retention: Duration,
-        mandatory_span_plugins: Vec<PathBuf>,
+        system_policy: tokio::sync::watch::Receiver<crate::system_trace_config::Policy>,
     ) -> Arc<Self> {
         let (ingress_tx, ingress_rx) = mpsc::channel(INGRESS_QUEUE_CAPACITY);
         let startup_cutoffs = startup.as_ref().map(|_| HashMap::new());
@@ -172,7 +178,7 @@ impl Daemon {
             version: opts.version,
             data_dir,
             retention,
-            mandatory_span_plugins,
+            system_policy,
             translators: opts.translators,
             sink_factory: opts.sink_factory,
             auth_provider: opts.auth_provider,
@@ -247,8 +253,7 @@ fn now_ms() -> i64 {
 /// Bind the socket (handling a stale/rival socket), serve until shutdown, then
 /// drain sessions and remove the socket.
 pub async fn run(args: ServeArgs, opts: ServeOptions) -> anyhow::Result<()> {
-    let policy =
-        crate::system_trace_config::SystemTraceConfig::load(&crate::system_trace_config::path()?)?;
+    let policy_path = crate::system_trace_config::path()?;
     let socket = paths::socket_path(args.socket.as_deref());
     let data_dir = paths::data_dir(args.data_dir.as_deref());
     paths::ensure_private_dir(&data_dir)?;
@@ -282,7 +287,7 @@ pub async fn run(args: ServeArgs, opts: ServeOptions) -> anyhow::Result<()> {
         data_dir,
         Some(startup),
         retention,
-        policy.span_plugins,
+        crate::system_trace_config::watch(policy_path),
     );
     let idle_timeout = Duration::from_secs(args.idle_timeout_secs);
     let session_idle_timeout = Duration::from_secs(args.session_idle_timeout_secs);

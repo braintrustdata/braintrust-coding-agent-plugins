@@ -73,6 +73,53 @@ impl SystemTraceConfig {
     }
 }
 
+/// Live system policy. An invalid policy prevents delivery until it is repaired.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Policy {
+    Valid(Vec<PathBuf>),
+    Invalid(String),
+}
+
+impl Policy {
+    fn read(path: &Path) -> Self {
+        match SystemTraceConfig::load(path) {
+            Ok(config) => Self::Valid(config.span_plugins),
+            Err(error) => Self::Invalid(format!("{error:#}")),
+        }
+    }
+}
+
+pub(crate) fn watch(path: PathBuf) -> tokio::sync::watch::Receiver<Policy> {
+    let (sender, receiver) = tokio::sync::watch::channel(Policy::read(&path));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if sender.is_closed() {
+                break;
+            }
+            let next = Policy::read(&path);
+            sender.send_if_modified(|current| {
+                if *current == next {
+                    false
+                } else {
+                    *current = next;
+                    true
+                }
+            });
+        }
+    });
+    receiver
+}
+
+#[cfg(test)]
+pub(crate) fn fixed(plugins: Vec<PathBuf>) -> tokio::sync::watch::Receiver<Policy> {
+    let (sender, receiver) = tokio::sync::watch::channel(Policy::Valid(plugins));
+    tokio::spawn(async move {
+        sender.closed().await;
+    });
+    receiver
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
