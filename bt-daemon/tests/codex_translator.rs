@@ -2505,3 +2505,245 @@ fn codex_script_paths_are_skills_only_inside_a_skill_directory() {
     skills.sort();
     assert_eq!(skills, vec!["release", "skill-creator"]);
 }
+
+// ---- idle retirement ------------------------------------------------------
+
+fn retirement_turn_start(turn_id: &str, second: u32) -> Vec<Value> {
+    vec![
+        json!({ "timestamp": format!("2026-01-01T00:00:{second:02}Z"), "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": turn_id } }),
+        json!({ "timestamp": format!("2026-01-01T00:00:{second:02}Z"), "type": "turn_context",
+                "payload": { "turn_id": turn_id, "model": "gpt-5.5" } }),
+        json!({ "timestamp": format!("2026-01-01T00:00:{second:02}Z"), "type": "response_item",
+                "payload": { "type": "message", "role": "user",
+                             "content": [{ "type": "input_text", "text": "think, then answer" }] } }),
+    ]
+}
+
+/// Records that open an LLM span: model output before its `token_count`.
+fn retirement_llm_output(second: u32) -> Vec<Value> {
+    vec![
+        json!({ "timestamp": format!("2026-01-01T00:00:{second:02}Z"), "type": "response_item",
+                "payload": { "type": "reasoning",
+                             "summary": [{ "type": "summary_text", "text": "thinking" }] } }),
+        json!({ "timestamp": format!("2026-01-01T00:00:{second:02}Z"), "type": "response_item",
+                "payload": { "type": "message", "role": "assistant",
+                             "content": [{ "type": "output_text", "text": "done" }] } }),
+    ]
+}
+
+fn retirement_llm_close(second: u32) -> Vec<Value> {
+    vec![
+        json!({ "timestamp": format!("2026-01-01T00:00:{second:02}Z"), "type": "event_msg",
+                "payload": { "type": "token_count",
+                             "info": { "last_token_usage": { "input_tokens": 10, "output_tokens": 2, "total_tokens": 12 } } } }),
+    ]
+}
+
+fn retirement_turn_end(second: u32) -> Vec<Value> {
+    vec![
+        json!({ "timestamp": format!("2026-01-01T00:00:{second:02}Z"), "type": "event_msg",
+                "payload": { "type": "task_complete", "last_agent_message": "done" } }),
+    ]
+}
+
+fn handle_and_drain(
+    translator: &mut Box<dyn bt_daemon::AgentTranslator>,
+    ctx: &SessionCtx,
+    event: &Envelope,
+    ops: &mut Vec<SpanOp>,
+) {
+    ops.extend(translator.handle(event, ctx).unwrap());
+    while let Some(batch) = translator.drain_pending(ctx).unwrap() {
+        ops.extend(batch);
+    }
+}
+
+/// Replays Codex around one daemon retirement, mirroring
+/// `ControlKind::Retire`: `hooked` records are read by a hook, `unhooked`
+/// records land in the rollout after that hook, then retirement saves the
+/// continuation and runs a bounded finalize catch-up. Later captured work
+/// resumes from the saved state, reads `after`, and ends with a `Stop` hook.
+fn replay_codex_retirement(
+    hooked: Vec<Value>,
+    unhooked: Vec<Value>,
+    after: Vec<Value>,
+) -> HashMap<String, SpanRow> {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    let path = transcript.to_str().unwrap();
+    let registry = Registry::default_agents();
+    let ctx = SessionCtx {
+        session_id: "retired".into(),
+        config: None,
+    };
+    let mut ops = Vec::new();
+
+    append(
+        &transcript,
+        json!({ "timestamp": "2026-01-01T00:00:01Z", "type": "session_meta",
+                "payload": { "id": "retired", "cwd": "/x/app" } }),
+    );
+    for record in hooked {
+        append(&transcript, record);
+    }
+    let mut translator = registry.create("codex", "retired");
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &envelope("retired", "UserPromptSubmit", path, json!({})),
+        &mut ops,
+    );
+    for record in unhooked {
+        append(&transcript, record);
+    }
+
+    translator.prepare_retirement();
+    let state = translator.save_state().unwrap();
+    let bounds = HashMap::from([(
+        path.to_owned(),
+        std::fs::metadata(&transcript).unwrap().len(),
+    )]);
+    ops.extend(translator.finalize_at(&ctx, &bounds).unwrap());
+    while let Some(batch) = translator.drain_pending(&ctx).unwrap() {
+        ops.extend(batch);
+    }
+
+    let mut translator = registry.create("codex", "retired");
+    translator.restore_state(&state).unwrap();
+    for record in after {
+        append(&transcript, record);
+    }
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &envelope("retired", "Stop", path, json!({})),
+        &mut ops,
+    );
+    reduce(ops)
+}
+
+fn llm_rows(rows: &HashMap<String, SpanRow>) -> Vec<&SpanRow> {
+    let mut llms: Vec<_> = rows
+        .values()
+        .filter(|row| row.span_type == SpanType::Llm)
+        .collect();
+    llms.sort_by_key(|row| row.start_ms);
+    llms
+}
+
+fn llm_metadata(row: &SpanRow) -> &serde_json::Map<String, Value> {
+    row.metadata.as_ref().and_then(Value::as_object).unwrap()
+}
+
+#[test]
+fn codex_token_count_after_retirement_clears_the_missing_usage_note() {
+    // The LLM was open when the last hook read the rollout; retirement's
+    // finalize marked it missing usage before its token_count arrived.
+    let hooked = [retirement_turn_start("t1", 2), retirement_llm_output(3)].concat();
+    let after = [retirement_llm_close(4), retirement_turn_end(5)].concat();
+    let rows = replay_codex_retirement(hooked, Vec::new(), after);
+
+    let llms = llm_rows(&rows);
+    assert_eq!(llms.len(), 1, "{llms:?}");
+    let llm = llms[0];
+    assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], json!(10.0));
+    assert!(
+        llm_metadata(llm)["usage_unavailable_reason"].is_null(),
+        "{:?}",
+        llm.metadata
+    );
+}
+
+#[test]
+fn codex_llm_opened_by_the_retirement_catch_up_is_reinserted_after_resume() {
+    // The saved state never saw this LLM, so resuming re-reads its records
+    // and the new insert replaces the row finalize marked.
+    let hooked = retirement_turn_start("t1", 2);
+    let unhooked = retirement_llm_output(3);
+    let after = [retirement_llm_close(4), retirement_turn_end(5)].concat();
+    let rows = replay_codex_retirement(hooked, unhooked, after);
+
+    let llms = llm_rows(&rows);
+    assert_eq!(llms.len(), 1, "{llms:?}");
+    let llm = llms[0];
+    assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], json!(10.0));
+    assert!(
+        !llm_metadata(llm).contains_key("usage_unavailable_reason"),
+        "{:?}",
+        llm.metadata
+    );
+}
+
+#[test]
+fn codex_retired_llm_without_token_count_keeps_the_missing_usage_note() {
+    let hooked = [retirement_turn_start("t1", 2), retirement_llm_output(3)].concat();
+    let rows = replay_codex_retirement(hooked, Vec::new(), retirement_turn_end(5));
+
+    let llms = llm_rows(&rows);
+    assert_eq!(llms.len(), 1, "{llms:?}");
+    assert!(llms[0].metrics.is_none());
+    assert_eq!(
+        llm_metadata(llms[0])["usage_unavailable_reason"],
+        "codex_transcript_missing_token_count"
+    );
+}
+
+#[test]
+fn codex_llms_closed_normally_get_no_usage_note() {
+    let completed_turn = |turn: &str, second: u32| {
+        [
+            retirement_turn_start(turn, second),
+            retirement_llm_output(second + 1),
+            retirement_llm_close(second + 2),
+            retirement_turn_end(second + 3),
+        ]
+        .concat()
+    };
+
+    // An LLM opened after resuming is not affected by the retirement.
+    let rows = replay_codex_retirement(
+        completed_turn("t1", 2),
+        Vec::new(),
+        completed_turn("t2", 10),
+    );
+    let llms = llm_rows(&rows);
+    assert_eq!(llms.len(), 2, "{llms:?}");
+    for llm in llms {
+        assert!(llm.metrics.is_some());
+        assert!(
+            !llm_metadata(llm).contains_key("usage_unavailable_reason"),
+            "{:?}",
+            llm.metadata
+        );
+    }
+
+    // Without any retirement, the token_count close adds no usage note.
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    let path = transcript.to_str().unwrap();
+    append(
+        &transcript,
+        json!({ "timestamp": "2026-01-01T00:00:01Z", "type": "session_meta",
+                "payload": { "id": "plain", "cwd": "/x/app" } }),
+    );
+    for record in completed_turn("t1", 2) {
+        append(&transcript, record);
+    }
+    let ctx = SessionCtx {
+        session_id: "plain".into(),
+        config: None,
+    };
+    let mut translator = Registry::default_agents().create("codex", "plain");
+    let mut ops = Vec::new();
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &envelope("plain", "Stop", path, json!({})),
+        &mut ops,
+    );
+    let rows = reduce(ops);
+    let llms = llm_rows(&rows);
+    assert_eq!(llms.len(), 1, "{llms:?}");
+    assert!(!llm_metadata(llms[0]).contains_key("usage_unavailable_reason"));
+}

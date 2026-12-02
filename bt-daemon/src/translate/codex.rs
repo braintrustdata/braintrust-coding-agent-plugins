@@ -125,6 +125,10 @@ struct OpenLlm {
     last_output_ms: i64,
     output: Vec<Value>,
     output_preset: bool,
+    /// Retirement saved this open LLM before its defensive finalize marked
+    /// usage unavailable. A later `token_count` with usage must clear that.
+    #[serde(default)]
+    retired_before_close: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct OpenTool {
@@ -367,6 +371,16 @@ impl AgentTranslator for CodexTranslator {
 
     fn finalize(&mut self, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
         self.start_catch_up(ctx, true, None)
+    }
+
+    fn prepare_retirement(&mut self) {
+        for llm in self
+            .scopes
+            .values_mut()
+            .filter_map(|scope| scope.open_llm.as_mut())
+        {
+            llm.retired_before_close = true;
+        }
     }
     fn checkpoint_at(
         &mut self,
@@ -1014,6 +1028,7 @@ impl CodexTranslator {
             last_output_ms: start,
             output: Vec::new(),
             output_preset: false,
+            retired_before_close: false,
         });
     }
 
@@ -1260,6 +1275,10 @@ impl CodexTranslator {
                     "codex_token_count_unrecognized_usage"
                 }
             }))
+        } else if llm.retired_before_close {
+            // Span metadata merges key by key, so metrics alone would leave
+            // the retirement finalize's note beside real usage.
+            Some(json!({ "usage_unavailable_reason": null }))
         } else {
             None
         };
@@ -1508,6 +1527,7 @@ impl CodexTranslator {
             last_output_ms: ts,
             output: Vec::new(),
             output_preset: true,
+            retired_before_close: false,
         });
     }
 
