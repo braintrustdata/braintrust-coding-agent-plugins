@@ -1,7 +1,7 @@
 {
   "name": "trace-grok",
   "description": "Trace Grok Build TUI and legacy Grok CLI sessions in Braintrust.",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "author": {
     "name": "Braintrust"
   }
