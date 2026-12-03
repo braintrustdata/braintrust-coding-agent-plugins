@@ -1,5 +1,5 @@
 use super::{optional_integer, ToolCalls};
-use crate::agents::usage::ProviderUsage;
+use crate::agents::usage::{ProviderUsage, UsageMetrics};
 use crate::json::Extensions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,12 +41,42 @@ pub(crate) struct TranscriptRecord {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ProviderUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<f64>,
     /// Unknown native extensions are retained without inspecting their contents.
     #[serde(flatten, deserialize_with = "crate::json::deserialize_extensions")]
     pub extra: Extensions,
 }
 
 impl TranscriptRecord {
+    pub fn token_metrics(&self) -> UsageMetrics {
+        let mut metrics = self
+            .usage
+            .as_ref()
+            .map(ProviderUsage::metrics)
+            .unwrap_or_default();
+        if self.normalized_kind() == "PLANNER_RESPONSE"
+            && (self.input_tokens.is_some()
+                || self.cache_read_tokens.is_some()
+                || self.output_tokens.is_some())
+        {
+            if self.input_tokens.is_some() || self.cache_read_tokens.is_some() {
+                metrics.prompt_tokens = Some(
+                    self.input_tokens.unwrap_or_default()
+                        + self.cache_read_tokens.unwrap_or_default(),
+                );
+            }
+            metrics.prompt_cached_tokens = self.cache_read_tokens.or(metrics.prompt_cached_tokens);
+            metrics.completion_tokens = self.output_tokens.or(metrics.completion_tokens);
+            metrics.tokens = None;
+        }
+        metrics.with_total()
+    }
+
     pub fn normalized_kind(&self) -> &str {
         self.kind
             .strip_prefix("CORTEX_STEP_TYPE_")
@@ -75,6 +105,24 @@ impl TranscriptRecord {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn planner_response_counts_cached_input_once() {
+        let record: TranscriptRecord = serde_json::from_value(json!({
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": 12,
+            "cache_read_tokens": 8,
+            "output_tokens": 7,
+            "usage": {"inputTokens": 12, "totalTokens": 19}
+        }))
+        .unwrap();
+
+        let metrics = record.token_metrics();
+        assert_eq!(metrics.prompt_tokens, Some(20.0));
+        assert_eq!(metrics.prompt_cached_tokens, Some(8.0));
+        assert_eq!(metrics.completion_tokens, Some(7.0));
+        assert_eq!(metrics.tokens, Some(27.0));
+    }
+
     #[test]
     fn persisted_records_keep_missing_content_distinct_from_null() {
         for raw in [
