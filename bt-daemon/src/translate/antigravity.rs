@@ -796,8 +796,8 @@ fn planned_tool_start(records: &[TranscriptRecord], name: Option<&str>, step: i6
 
 fn token_metrics(records: &[TranscriptRecord]) -> Option<Value> {
     let mut metrics = UsageMetrics::default();
-    for usage in records.iter().filter_map(|record| record.usage.as_ref()) {
-        metrics.observe(usage.metrics());
+    for record in records {
+        metrics.observe(record.token_metrics());
     }
     (!metrics.is_empty()).then(|| json!(metrics))
 }
