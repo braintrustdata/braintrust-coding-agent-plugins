@@ -33,7 +33,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Args)]
 #[command(trailing_var_arg = true)]
 pub struct EvalArgs {
-    /// Coding agent whose plugin eval suite to run and sync.
+    /// Coding agent whose eval suite to run and sync.
     #[arg(value_enum)]
     pub source: EvalSource,
     /// Sync an existing result instead of running the suite: an
@@ -69,14 +69,16 @@ pub struct EvalArgs {
     /// Fail instead of spawning a daemon if none is running.
     #[arg(long)]
     pub no_spawn: bool,
-    /// Arguments forwarded to `claude plugin eval`, such as the plugin
-    /// directory and `--runs`.
+    /// Arguments forwarded to the agent's eval runner, such as the plugin
+    /// directory and `--runs` for `claude plugin eval`.
     #[arg(allow_hyphen_values = true)]
     pub eval_args: Vec<OsString>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EvalSource {
+    /// Runs `claude plugin eval`, which scores a plugin by running each case
+    /// with and without it.
     #[value(name = "claude", alias = "claude-code")]
     Claude,
 }

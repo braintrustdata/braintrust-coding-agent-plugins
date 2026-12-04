@@ -49,7 +49,7 @@ pub enum TraceCommand {
     Import(ImportArgs),
     /// Launch a coding agent with tracing enabled for this invocation.
     Run(RunArgs),
-    /// Run a coding agent's plugin eval suite and sync it to a Braintrust experiment.
+    /// Run a coding agent's eval suite and sync it to a Braintrust experiment.
     Eval(EvalArgs),
 }
 
