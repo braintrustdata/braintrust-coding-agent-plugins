@@ -268,6 +268,75 @@ async fn input_is_removed_only_in_the_transaction_that_stores_its_output() {
 }
 
 #[tokio::test]
+async fn a_partial_handoff_keeps_the_input_until_its_last_part() {
+    let temp = tempfile::tempdir().unwrap();
+    let events = SessionStorage::open(temp.path(), "debug", "session")
+        .await
+        .unwrap();
+    let input = events
+        .append(&event("debug", "session", "e", json!({})), None)
+        .await
+        .unwrap()
+        .unwrap()
+        .through;
+    let staged = |name: &str| {
+        super::StagedOp::new(SpanOp::Insert(SpanRow {
+            span_id: name.into(),
+            ..Default::default()
+        }))
+        .map_err(|failed| failed.1)
+        .unwrap()
+    };
+    let db = Inspector::session(temp.path(), "debug", "session").unwrap();
+    let mut part = super::Handoff {
+        input,
+        observation: true,
+        ops: vec![staged("first")],
+        drain: Some(std::sync::Arc::from(&b"{\"part\":1}"[..])),
+        ..Default::default()
+    };
+    db.inject(Fault::InsertOps).unwrap();
+    assert!(events.hand_over(&mut part).await.is_err());
+    assert_eq!(part.ops.len(), 1, "a failed handoff keeps its output");
+    db.clear(Fault::InsertOps).unwrap();
+    events.hand_over(&mut part).await.unwrap();
+    assert!(part.ops.is_empty());
+    // The part is visible to routes, but the input and its predecessor's
+    // continuation remain until the input is complete.
+    let status = events.status().await.unwrap();
+    assert_eq!(status.op_tail, 1);
+    assert_eq!(status.translated_through, 0);
+    assert_eq!(db.count(Table::Events), 1);
+    assert!(events.continuation().await.unwrap().is_none());
+    assert_eq!(events.drain().await.unwrap().unwrap(), b"{\"part\":1}");
+    assert!(!events.complete().await.unwrap());
+
+    events
+        .hand_over(&mut super::Handoff {
+            input,
+            observation: true,
+            ops: vec![staged("second")],
+            state: Some(std::sync::Arc::from(&b"{}"[..])),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let status = events.status().await.unwrap();
+    assert_eq!(status.op_tail, 2);
+    assert_eq!(status.translated_through, input);
+    assert_eq!(db.count(Table::Events), 0);
+    assert!(events.drain().await.unwrap().is_none());
+    assert_eq!(events.continuation().await.unwrap().unwrap(), b"{}");
+    let names: Vec<_> = events
+        .stored()
+        .await
+        .into_iter()
+        .map(|op| op.row().span_id.clone())
+        .collect();
+    assert_eq!(names, ["first", "second"]);
+}
+
+#[tokio::test]
 async fn reopening_storage_does_not_count_as_activity() {
     let temp = tempfile::tempdir().unwrap();
     let events = SessionStorage::open(temp.path(), "debug", "session")

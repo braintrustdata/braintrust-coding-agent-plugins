@@ -115,6 +115,24 @@ pub(super) fn migrate(db: &Connection) -> anyhow::Result<()> {
             CREATE INDEX captured_at ON captured(at_ms);",
         )?;
     }
+    if version < 9 {
+        // SQLite rewrites a whole row, overflow pages included, whenever any
+        // of its columns changes. The continuation grows with the native
+        // session (a long Claude conversation reaches megabytes), while the
+        // session row's counters and activity time change on every capture,
+        // handoff and delivery. Keep the checkpoint in its own row, written
+        // only when translation hands output over. `drain` resumes an input
+        // whose output was handed over in parts.
+        db.execute_batch(
+            "CREATE TABLE checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),
+                continuation BLOB, roots BLOB, drain BLOB);
+            INSERT INTO checkpoint(id,continuation,roots)
+                SELECT 1,continuation,roots FROM session WHERE id=1;
+            INSERT OR IGNORE INTO checkpoint(id) VALUES(1);
+            ALTER TABLE session DROP COLUMN continuation;
+            ALTER TABLE session DROP COLUMN roots;",
+        )?;
+    }
     if version < SCHEMA {
         // Opening an up-to-date store writes nothing, so it keeps its age.
         db.execute_batch(&format!("PRAGMA user_version={SCHEMA}"))?;
@@ -277,6 +295,55 @@ mod tests {
         let ops = upgraded.stored().await;
         assert_eq!(ops[0].row().attachments[0].data, b"pdf bytes");
         assert_eq!(Inspector::open(&path).unwrap().attachment_refs(), [1]);
+    }
+
+    #[tokio::test]
+    async fn schema_eight_checkpoint_moves_out_of_the_session_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("upgrade.sqlite");
+        drop(SessionStorage::at(&path).await.unwrap());
+        // Restore the schema-8 layout, where the session row held the checkpoint.
+        let root =
+            serde_json::to_vec(&BTreeMap::from([(
+                "root",
+                [serde_json::from_slice::<serde_json::Value>(
+                    &StoredOp::encode(&op("root")).unwrap(),
+                )
+                .unwrap()],
+            )]))
+            .unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE checkpoint;
+             ALTER TABLE session ADD COLUMN continuation BLOB;
+             ALTER TABLE session ADD COLUMN roots BLOB;
+             UPDATE session SET through=7;
+             PRAGMA user_version=8;",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE session SET continuation=?, roots=?",
+            params![b"{\"saved\":true}".to_vec(), root],
+        )
+        .unwrap();
+        drop(db);
+        let upgraded = SessionStorage::at(&path).await.unwrap();
+        assert_eq!(
+            upgraded.continuation().await.unwrap().unwrap(),
+            b"{\"saved\":true}"
+        );
+        assert!(upgraded.drain().await.unwrap().is_none());
+        assert_eq!(upgraded.root_candidates().await.unwrap()["root"].len(), 1);
+        assert_eq!(upgraded.status().await.unwrap().translated_through, 7);
+        let db = Connection::open(&path).unwrap();
+        let columns: Vec<String> = db
+            .prepare("SELECT name FROM pragma_table_info('session')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!columns.iter().any(|c| c == "continuation" || c == "roots"));
     }
 
     #[tokio::test]

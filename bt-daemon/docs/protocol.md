@@ -477,7 +477,11 @@ profiles, organizations, and destinations while sharing one daemon.
   accepted event (auth-redacted) before acknowledging it. Translation removes
   consumed events in the same transaction that stores their SpanOps and the
   translator's continuation, so a crash either keeps the event or keeps its
-  output, never neither. Each route has a durable head; a SpanOp is removed
+  output, never neither. An event whose output is large, such as a long
+  turn's model calls, is handed over in parts of bounded size, each with the
+  translator state that resumes it; the event is removed with its last part,
+  and a restarted daemon continues from the last part rather than translating
+  the event again. Each route has a durable head; a SpanOp is removed
   once every route has delivered it. Deterministic ids mean a route resuming
   after a crash may resubmit rows that target the same backend rows, never
   duplicate spans, and a route never receives another route's rows. What

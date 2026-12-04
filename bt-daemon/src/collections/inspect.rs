@@ -127,7 +127,7 @@ impl Inspector {
     pub fn continuation(&self) -> Option<Value> {
         let Json(continuation) = self
             .0
-            .one("SELECT continuation FROM session WHERE id=1", [])
+            .one("SELECT continuation FROM checkpoint WHERE id=1", [])
             .ok()?;
         Some(continuation)
     }
@@ -170,7 +170,8 @@ impl Inspector {
     pub fn delivered(&self) -> bool {
         self.0
             .one(
-                "SELECT continuation IS NOT NULL AND through>=event_tail FROM session WHERE id=1",
+                "SELECT continuation IS NOT NULL AND through>=event_tail
+                 FROM session JOIN checkpoint USING(id) WHERE id=1",
                 [],
             )
             .unwrap_or(false)
@@ -202,7 +203,7 @@ impl Inspector {
 
     pub fn corrupt_checkpoint(&self) -> anyhow::Result<()> {
         self.0
-            .execute_batch("UPDATE session SET continuation=x'78' WHERE id=1")?;
+            .execute_batch("UPDATE checkpoint SET continuation=x'78' WHERE id=1")?;
         Ok(())
     }
 
