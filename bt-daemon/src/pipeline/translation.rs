@@ -261,6 +261,9 @@ struct Producer {
     defer_commit: bool,
     /// [`HANDOFF_BUDGET`], which tests lower to hand over every chunk apart.
     handoff_budget: usize,
+    /// Size of the last saved drain. Each part saves the whole translator, so
+    /// a part is at least this large: checkpoint writes never exceed output.
+    drain_bytes: usize,
 }
 
 impl Producer {
@@ -303,6 +306,7 @@ impl Producer {
             buffered_events: 0,
             defer_commit: false,
             handoff_budget: HANDOFF_BUDGET,
+            drain_bytes: 0,
         })
     }
 
@@ -874,7 +878,10 @@ impl Producer {
                     }
                 }
                 Self::stage(&mut pending)?;
-                if publish && pending.built_bytes + self.buffered_bytes >= self.handoff_budget {
+                if publish
+                    && pending.built_bytes + self.buffered_bytes
+                        >= self.handoff_budget.max(self.drain_bytes)
+                {
                     // Save the translator before it produces the next chunk,
                     // so the remainder of this input resumes from storage.
                     self.hand_over_part(&mut pending).await?;
@@ -997,6 +1004,7 @@ impl Producer {
                 })?)
             })
             .await?;
+        self.drain_bytes = drain.len();
         let mut handoff = Handoff {
             input,
             observation,
@@ -2116,12 +2124,18 @@ pub(crate) mod tests {
         events
     }
 
+    /// Stored ops with the row fields wire JSON omits but delivery needs.
     async fn stored_values(storage: &SessionStorage) -> Vec<serde_json::Value> {
         storage
             .stored()
             .await
             .iter()
-            .map(|op| serde_json::to_value(op).unwrap())
+            .map(|op| {
+                serde_json::json!({
+                    "op": op,
+                    "sink": crate::translate::SinkFields::of(op.row()),
+                })
+            })
             .collect()
     }
 
@@ -2139,6 +2153,16 @@ pub(crate) mod tests {
         producer.advance(through).await.unwrap();
         let expected = stored_values(&whole.options.storage).await;
         assert!(expected.len() > 12, "the turn emits one LLM span per call");
+        assert!(
+            whole
+                .options
+                .storage
+                .stored()
+                .await
+                .iter()
+                .any(|op| op.row().turn_span_id.is_some() || op.row().is_turn),
+            "the comparison covers delivery-only fields"
+        );
         drop(producer);
 
         // With a minimal budget every chunk is handed over as it is produced.
@@ -2242,9 +2266,11 @@ pub(crate) mod tests {
             }
             assert!(storage.drain().await.unwrap().is_none());
             // Each fixture has its own directory; compare the state it names.
+            // Paths appear JSON-escaped (Windows separators are backslashes).
+            let dir = serde_json::to_string(&*f.options.data_dir.to_string_lossy()).unwrap();
             let continuation = String::from_utf8(storage.continuation().await.unwrap().unwrap())
                 .unwrap()
-                .replace(&*f.options.data_dir.to_string_lossy(), "<data>");
+                .replace(&dir[1..dir.len() - 1], "<data>");
             (stored_values(&storage).await, continuation, f)
         };
         let (expected, expected_continuation, _whole) = run(false).await;
