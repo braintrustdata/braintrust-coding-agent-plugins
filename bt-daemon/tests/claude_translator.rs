@@ -1415,6 +1415,16 @@ fn claude_unfinished_tools_are_cancelled_at_explicit_boundaries() {
             json!({"tool_name":"Bash","tool_use_id":"turn","tool_input":{"command":"sleep 10"}}),
         ),
         event(
+            "PreToolUse",
+            21,
+            json!({"tool_name":"Bash","tool_use_id":"completed","tool_input":{"command":"pwd"}}),
+        ),
+        event(
+            "PostToolUse",
+            28,
+            json!({"tool_name":"Bash","tool_use_id":"completed","tool_input":{"command":"pwd"},"tool_response":{"stdout":"/tmp"},"duration_ms":2}),
+        ),
+        event(
             "SubagentStart",
             30,
             json!({"agent_id":"agent-1","agent_type":"worker"}),
@@ -1442,11 +1452,19 @@ fn claude_unfinished_tools_are_cancelled_at_explicit_boundaries() {
     }
 
     let rows = reduce(ops);
-    for call_id in ["turn", "subagent", "session"] {
+    for (call_id, cancellation_ms) in [("turn", 40), ("subagent", 10), ("session", 10)] {
         let tool = tool_span(&rows, call_id);
-        assert_eq!(tool.metadata.as_ref().unwrap()["cancelled"], true);
+        let metadata = tool.metadata.as_ref().unwrap();
+        assert_eq!(metadata["cancelled"], true);
+        assert_eq!(metadata["time_to_cancellation_ms"], cancellation_ms);
+        assert!(metadata.get("native_duration_ms").is_none());
         assert_eq!(tool.error, None, "{call_id} should be a cancellation");
     }
+    let completed = tool_span(&rows, "completed");
+    let metadata = completed.metadata.as_ref().unwrap();
+    assert_eq!(completed.end_ms, Some(28));
+    assert_eq!(metadata["native_duration_ms"], 2);
+    assert!(metadata.get("time_to_cancellation_ms").is_none());
 }
 
 #[test]
