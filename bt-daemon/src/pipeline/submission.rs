@@ -1,6 +1,7 @@
 //! The route-local sink adapter is one stage in the routing container.
 use super::{recovery::RetryCondition, Stage};
 use crate::{sink::Sink, wire::SessionConfig};
+use braintrust_sdk_rust::api::backend::HttpError;
 
 pub(crate) enum Operation {
     Emit(Vec<crate::translate::CowSpanOp>),
@@ -56,9 +57,7 @@ impl std::error::Error for Failure {
 
 impl Failure {
     fn classify(cause: anyhow::Error) -> Self {
-        let cause = if let Some(error) =
-            cause.downcast_ref::<braintrust_api_client::backend::HttpError>()
-        {
+        let cause = if let Some(error) = cause.downcast_ref::<HttpError>() {
             anyhow::Error::new(braintrust_sdk_rust::BraintrustError::Api {
                 status: error.status.as_u16(),
                 message: error.to_string(),

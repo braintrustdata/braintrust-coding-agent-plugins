@@ -53,11 +53,10 @@ jobs:
 
           manifest = Path("bt-daemon/Cargo.toml")
           text = manifest.read_text()
-          for name in ("braintrust-sdk-rust", "braintrust-api-client"):
-              pattern = rf'({name}\s*=\s*\{{\s*git\s*=\s*"https://github\.com/braintrustdata/braintrust-sdk-rust"\s*,\s*rev\s*=\s*")[0-9a-f]{{40}}("\s*\}})'
-              text, count = re.subn(pattern, rf'\g<1>{os.environ["SDK_SHA"]}\g<2>', text)
-              if count != 1:
-                  raise SystemExit(f"expected exactly one {name} git dependency")
+          pattern = r'(braintrust-sdk-rust\s*=\s*\{\s*git\s*=\s*"https://github\.com/braintrustdata/braintrust-sdk-rust"\s*,\s*rev\s*=\s*")[0-9a-f]{40}("\s*\})'
+          text, count = re.subn(pattern, rf'\g<1>{os.environ["SDK_SHA"]}\g<2>', text)
+          if count != 1:
+              raise SystemExit("expected exactly one braintrust-sdk-rust git dependency")
           manifest.write_text(text)
           PY
           cargo update --manifest-path bt-daemon/Cargo.toml --workspace
