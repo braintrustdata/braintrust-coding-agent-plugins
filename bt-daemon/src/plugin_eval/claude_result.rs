@@ -91,7 +91,7 @@ pub(crate) struct Case {
 impl Case {
     /// The stable identity of a case within its suite. Directory names are
     /// unique; display names repeat across nested groups. Parsing drops cases
-    /// that have neither.
+    /// that have neither and rejects results where two cases share a key.
     pub fn key(&self) -> &str {
         self.dir
             .as_deref()
@@ -229,6 +229,14 @@ impl EvalResult {
                 let total = result.cases.len();
                 result.cases.retain(Case::is_identified);
                 result.skipped_cases = total - result.cases.len();
+                let mut keys = std::collections::HashSet::new();
+                if let Some(case) = result.cases.iter().find(|case| !keys.insert(case.key())) {
+                    anyhow::bail!(
+                        "{} has more than one case identified as {:?}",
+                        path.display(),
+                        case.key()
+                    );
+                }
                 Ok(result)
             }
             Some(version) => anyhow::bail!(

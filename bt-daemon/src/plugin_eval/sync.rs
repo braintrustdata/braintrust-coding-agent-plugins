@@ -5,7 +5,7 @@ use super::plan::{RunArtifacts, SyncPlan};
 use crate::args::ImportSource;
 use crate::transcript_import::{import_transcripts, ImportTarget};
 use crate::wire::{BackendAuth, TraceDestination};
-use braintrust_api_client::{Client, ProjectRegisterRequest, RegisteredProject};
+use braintrust_sdk_rust::api::{Client, ProjectRegisterRequest, RegisteredProject};
 use braintrust_sdk_rust::{SpanComponents, SpanObjectType, DEFAULT_API_URL, DEFAULT_APP_URL};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};

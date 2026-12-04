@@ -28,12 +28,25 @@ fn rows_named<'a>(rows: &'a [Value], name: &str) -> Vec<&'a Value> {
 }
 
 #[test]
-fn rejects_other_schema_versions() {
+fn rejects_other_schema_versions_and_cases_sharing_an_identity() {
     let error = EvalResult::parse(br#"{"schemaVersion":2,"cases":[]}"#, Path::new("r.json"))
         .unwrap_err()
         .to_string();
     assert!(error.contains("unsupported"), "{error}");
     assert!(EvalResult::parse(br#"{"cases":[]}"#, Path::new("r.json")).is_err());
+
+    // Rows are keyed by case identity, so two cases with one key would
+    // silently merge into the same dataset record and eval rows.
+    for cases in [
+        json!([{"name": "greets"}, {"name": "greets"}]),
+        json!([{"dir": "evals/greets"}, {"name": "evals/greets"}]),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"schemaVersion": 1, "cases": cases})).unwrap();
+        let error = EvalResult::parse(&bytes, Path::new("r.json"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("more than one case"), "{error}");
+    }
 }
 
 #[test]
