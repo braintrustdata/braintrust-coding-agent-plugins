@@ -3,6 +3,7 @@ use super::{
     StopCommandOutput, UpdateCommandOutput,
 };
 use crate::wire::StatusResult;
+use crate::EvalSyncSummary;
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -21,6 +22,7 @@ pub enum TraceCommandOutput {
         /// Summaries for the imported sessions.
         summaries: Vec<ImportSummary>,
     },
+    Eval(Box<EvalSyncSummary>),
 }
 
 impl TraceCommandOutput {
@@ -114,6 +116,10 @@ impl TraceCommandOutput {
         Self::Import { summaries }
     }
 
+    pub fn eval(summary: EvalSyncSummary) -> Self {
+        Self::Eval(Box::new(summary))
+    }
+
     pub fn disable(
         source: impl Into<String>,
         display_name: impl Into<String>,
@@ -169,6 +175,7 @@ impl TraceCommandOutput {
                 .map(ImportSummary::render_human)
                 .collect::<Vec<_>>()
                 .join("\n")),
+            Self::Eval(summary) => Ok(summary.render_human()),
         }
     }
 }

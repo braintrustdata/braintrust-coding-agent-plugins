@@ -28,6 +28,10 @@ impl TranscriptImport for crate::agents::Claude {
     fn tail(&self) -> Box<dyn TailSession> {
         Box::new(Tail::default())
     }
+
+    fn find_in_config(&self, config_dir: &Path, session_id: &str) -> anyhow::Result<PathBuf> {
+        layout(vec![config_dir.join("projects")]).find(session_id)
+    }
 }
 
 #[derive(Default)]
@@ -175,10 +179,10 @@ pub(super) fn layout(roots: Vec<PathBuf>) -> TranscriptLayout {
 }
 
 fn roots(home: &Path) -> Vec<PathBuf> {
-    let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
-    vec![claude_home.join("projects")]
+    vec![config_dir.join("projects")]
 }
 
 fn filename_matches(path: &Path, session_id: &str) -> bool {

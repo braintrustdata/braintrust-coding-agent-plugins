@@ -1,0 +1,244 @@
+{
+  "schemaVersion": 1,
+  "claudeVersion": "2.1.333",
+  "startedAt": "2026-12-01T17:46:28.972Z",
+  "durationSeconds": 11,
+  "costUsd": 0.005454540000000001,
+  "partial": false,
+  "suite": {
+    "root": "/home/user/demo-plugin",
+    "ablation": "with-without",
+    "modelOverride": "haiku",
+    "threshold": 0,
+    "concurrency": 1,
+    "plugins": [
+      {
+        "name": "demo-plugin",
+        "version": "0.0.1",
+        "path": "/home/user/demo-plugin"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "greets",
+      "dir": "evals/greets",
+      "source": "prose",
+      "promptMarkdown": "Please greet me.",
+      "runsPerCase": 3,
+      "timeoutSeconds": 300,
+      "maxTurns": 4,
+      "graders": [
+        {
+          "name": "friendly",
+          "type": "llm",
+          "weight": 2,
+          "graderMarkdown": "PASS if the response is a friendly greeting. FAIL otherwise.",
+          "config": {
+            "criteria": "PASS if the response is a friendly greeting. FAIL otherwise.",
+            "focus": "last_message"
+          }
+        },
+        {
+          "name": "says-ahoy",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": "last_message",
+            "pattern": "Ahoy",
+            "flags": "i",
+            "match": "contains"
+          }
+        },
+        {
+          "name": "skill-fired",
+          "type": "tool_used",
+          "weight": 1,
+          "config": {
+            "tool": "Skill",
+            "input_match": "greet"
+          }
+        }
+      ],
+      "arms": {
+        "with": [
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 3,
+            "costUsd": 0.0015687299999999997,
+            "judgeCostUsd": 5.19e-05,
+            "durationSeconds": 5,
+            "startedAt": "2026-12-01T17:46:29.027Z",
+            "error": null,
+            "tracePath": "/nonexistent/claude-plugin-eval-fixture/e-WfkboS/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "friendly",
+                "passed": true,
+                "weight": 2,
+                "explanation": "judge votes: PASS PASS PASS",
+                "withOnly": false,
+                "scored": true,
+                "judgeVotes": [
+                  true,
+                  true,
+                  true
+                ],
+                "evidence": "Ahoy, friend!"
+              },
+              {
+                "name": "says-ahoy",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched Ahoy",
+                "withOnly": false,
+                "scored": true
+              },
+              {
+                "name": "skill-fired",
+                "passed": true,
+                "weight": 1,
+                "explanation": "Skill called 1x (expected 1..∞)",
+                "withOnly": true,
+                "scored": false
+              }
+            ]
+          }
+        ],
+        "without": [
+          {
+            "score": 0.6666666666666666,
+            "passed": false,
+            "turns": 1,
+            "costUsd": 0.00136567,
+            "judgeCostUsd": 7.32e-05,
+            "durationSeconds": 3,
+            "startedAt": "2026-12-01T17:46:33.608Z",
+            "error": null,
+            "tracePath": "/nonexistent/claude-plugin-eval-fixture/e-akARtv/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "friendly",
+                "passed": true,
+                "weight": 2,
+                "explanation": "judge votes: PASS PASS PASS",
+                "withOnly": false,
+                "scored": true,
+                "judgeVotes": [
+                  true,
+                  true,
+                  true
+                ],
+                "evidence": "Hello! I'm Claude. What would you like to work on today?"
+              },
+              {
+                "name": "says-ahoy",
+                "passed": false,
+                "weight": 1,
+                "explanation": "pattern not found in last_message",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          }
+        ]
+      },
+      "aggregates": {
+        "score": 1,
+        "passRate": 1,
+        "scoreWithout": 0.6666666666666666,
+        "passRateWithout": 0,
+        "delta": 0.33333333333333337
+      }
+    },
+    {
+      "name": "other",
+      "dir": "evals/nested/other",
+      "source": "prose",
+      "promptMarkdown": "What is 2+2? Answer with a single number.",
+      "runsPerCase": 3,
+      "timeoutSeconds": 300,
+      "maxTurns": 2,
+      "graders": [
+        {
+          "name": "four",
+          "type": "regex",
+          "weight": 1,
+          "config": {
+            "target": "last_message",
+            "pattern": "\\b4\\b",
+            "flags": "",
+            "match": "contains"
+          }
+        }
+      ],
+      "arms": {
+        "with": [
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 1,
+            "costUsd": 0.0012647700000000001,
+            "judgeCostUsd": 0,
+            "durationSeconds": 2,
+            "startedAt": "2026-12-01T17:46:37.082Z",
+            "error": null,
+            "tracePath": "/nonexistent/claude-plugin-eval-fixture/e-nXpV5T/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "four",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched \\b4\\b",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          }
+        ],
+        "without": [
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 1,
+            "costUsd": 0.00125537,
+            "judgeCostUsd": 0,
+            "durationSeconds": 1,
+            "startedAt": "2026-12-01T17:46:38.590Z",
+            "error": null,
+            "tracePath": "/nonexistent/claude-plugin-eval-fixture/e-tVYso6/out/trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "four",
+                "passed": true,
+                "weight": 1,
+                "explanation": "matched \\b4\\b",
+                "withOnly": false,
+                "scored": true
+              }
+            ]
+          }
+        ]
+      },
+      "aggregates": {
+        "score": 1,
+        "passRate": 1,
+        "scoreWithout": 1,
+        "passRateWithout": 1,
+        "delta": 0
+      }
+    }
+  ],
+  "aggregates": {
+    "casesTotal": 2,
+    "casesPassed": 2,
+    "overallScore": 1,
+    "overallPassRate": 1,
+    "meanDelta": 0.16666666666666669
+  }
+}

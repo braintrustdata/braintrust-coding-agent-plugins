@@ -1,0 +1,331 @@
+//! Deliver one eval result to Braintrust.
+
+use super::output::{EvalSyncSummary, SyncedDataset, SyncedExperiment};
+use super::plan::{RunArtifacts, SyncPlan};
+use crate::args::ImportSource;
+use crate::transcript_import::{import_transcripts, ImportTarget};
+use crate::wire::{BackendAuth, TraceDestination};
+use braintrust_sdk_rust::api::{Client, ProjectRegisterRequest, RegisteredProject};
+use braintrust_sdk_rust::{SpanComponents, SpanObjectType, DEFAULT_API_URL, DEFAULT_APP_URL};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Rows per `/logs3` request.
+const ROW_BATCH: usize = 100;
+/// Matches `braintrust_sdk_rust`'s logs API version.
+const LOGS_API_VERSION: u8 = 2;
+/// Agent transcripts imported at once. Each import waits for the daemon to
+/// deliver its spans, so they overlap instead of queueing.
+const CONCURRENT_IMPORTS: usize = 8;
+
+/// Where the synced objects go and how to authenticate.
+pub(crate) struct SyncTarget {
+    pub auth: BackendAuth,
+    pub project: ProjectSelection,
+    /// The daemon that imports each run's agent transcript.
+    pub import: ImportTarget,
+    /// The translator for the runs' native transcripts.
+    pub transcript_source: ImportSource,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ProjectSelection {
+    Id(String),
+    Name(String),
+}
+
+impl ProjectSelection {
+    pub fn from_destination(destination: Option<&TraceDestination>) -> anyhow::Result<Self> {
+        match destination {
+            Some(TraceDestination::ProjectLogs {
+                project_id: Some(id),
+                ..
+            }) => Ok(Self::Id(id.clone())),
+            Some(TraceDestination::ProjectLogs {
+                project_name: Some(name),
+                ..
+            }) => Ok(Self::Name(name.clone())),
+            _ => anyhow::bail!(
+                "syncing plugin eval results requires a Braintrust project; pass --project <NAME>"
+            ),
+        }
+    }
+}
+
+pub(crate) async fn sync_result(
+    plan: &SyncPlan<'_>,
+    artifacts: &BTreeMap<String, RunArtifacts>,
+    result_path: &Path,
+    target: SyncTarget,
+) -> anyhow::Result<EvalSyncSummary> {
+    if plan.result.cases.is_empty() {
+        anyhow::bail!("{} contains no eval cases", result_path.display());
+    }
+    let backend = Backend::new(&target.auth)?;
+    let (project_id, project_name) = match &target.project {
+        ProjectSelection::Id(id) => (id.clone(), None),
+        ProjectSelection::Name(name) => {
+            let project = backend.register_project(name).await?;
+            (
+                project.id,
+                Some(project.name.unwrap_or_else(|| name.clone())),
+            )
+        }
+    };
+
+    let dataset = match plan.dataset_name() {
+        Some(name) => {
+            let dataset = backend
+                .register(
+                    "dataset",
+                    &RegisterDataset {
+                        project_id: &project_id,
+                        dataset_name: &name,
+                        metadata: plan.dataset_metadata()?,
+                    },
+                )
+                .await?;
+            backend.insert(&plan.dataset_rows(&dataset.id)?).await?;
+            Some(dataset)
+        }
+        None => None,
+    };
+    let dataset_id = dataset.as_ref().map(|dataset| dataset.id.as_str());
+
+    let mut experiments = Vec::new();
+    let mut rows = 0;
+    let mut traces = Vec::new();
+    for arm in plan.arms() {
+        let experiment = backend
+            .register(
+                "experiment",
+                &RegisterExperiment {
+                    project_id: &project_id,
+                    experiment_name: &plan.experiment_name(arm),
+                    update: true,
+                    base_experiment: plan.base_experiment(arm).as_deref(),
+                    dataset_id,
+                    metadata: plan.experiment_metadata(arm)?,
+                },
+            )
+            .await?;
+        let arm_rows = plan.experiment_rows(arm, &experiment.id, dataset_id, artifacts)?;
+        rows += arm_rows.len();
+        backend.insert(&arm_rows).await?;
+        for (_, _, _, root) in plan.arm_runs(arm) {
+            if let Some(Ok(transcript)) = artifacts.get(&root).map(|found| &found.transcript) {
+                traces.push((experiment.id.clone(), root, transcript.clone()));
+            }
+        }
+        experiments.push(SyncedExperiment {
+            arm,
+            url: backend.experiment_url(project_name.as_deref(), &experiment.name),
+            id: experiment.id,
+            name: experiment.name,
+        });
+    }
+
+    let mut warnings = Vec::new();
+    if plan.result.skipped_cases > 0 {
+        warnings.push(format!(
+            "skipped {} case(s) without a name or directory",
+            plan.result.skipped_cases
+        ));
+    }
+    let mut unavailable = artifacts
+        .values()
+        .filter_map(|found| found.transcript.as_ref().err());
+    if let Some(reason) = unavailable.next() {
+        warnings.push(format!(
+            "{} run(s) have no agent trace: {reason}",
+            unavailable.count() + 1
+        ));
+    }
+
+    let imports = futures::stream::iter(&traces)
+        .map(|(experiment_id, root, transcript)| {
+            import_run_trace(&target, experiment_id, root, transcript)
+        })
+        .buffered(CONCURRENT_IMPORTS)
+        .collect::<Vec<_>>()
+        .await;
+    let mut imported = 0;
+    let mut failed_transcripts = Vec::new();
+    for ((_, _, transcript), result) in traces.iter().zip(imports) {
+        match result {
+            Ok(()) => imported += 1,
+            Err(error) => {
+                warnings.push(format!("{error:#}"));
+                failed_transcripts.push(transcript.clone());
+            }
+        }
+    }
+
+    Ok(EvalSyncSummary {
+        results_path: result_path.to_path_buf(),
+        partial: plan.result.partial,
+        project_id,
+        project_name,
+        dataset: dataset.map(|dataset| SyncedDataset {
+            id: dataset.id,
+            name: dataset.name,
+        }),
+        experiments,
+        rows,
+        traces_imported: imported,
+        warnings,
+        failed_transcripts,
+    })
+}
+
+/// Import a run's native transcript below its experiment row, through the
+/// same daemon translator that traces live sessions.
+async fn import_run_trace(
+    target: &SyncTarget,
+    experiment_id: &str,
+    root_span_id: &str,
+    transcript: &PathBuf,
+) -> anyhow::Result<()> {
+    let mut import = target.import.clone();
+    import.route.destination = Some(TraceDestination::ParentSpan {
+        components: SpanComponents {
+            object_type: SpanObjectType::Experiment,
+            object_id: Some(experiment_id.to_owned()),
+            compute_object_metadata_args: None,
+            row_id: Some(root_span_id.to_owned()),
+            span_id: Some(root_span_id.to_owned()),
+            root_span_id: Some(root_span_id.to_owned()),
+            span_parents: None,
+            propagated_event: None,
+        },
+    });
+    import_transcripts(
+        std::slice::from_ref(transcript),
+        target.transcript_source,
+        import,
+    )
+    .await
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "could not import agent trace {}: {error:#}",
+            transcript.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// A registered dataset or experiment.
+#[derive(Debug, Clone, Deserialize)]
+struct Registered {
+    id: String,
+    name: String,
+}
+
+/// Registration responses carry the object under its kind, next to its project.
+#[derive(Deserialize)]
+struct RegisterResponse {
+    #[serde(alias = "dataset", alias = "experiment")]
+    object: Registered,
+}
+
+#[derive(Serialize)]
+struct RegisterDataset<'a> {
+    project_id: &'a str,
+    dataset_name: &'a str,
+    metadata: Map<String, Value>,
+}
+
+#[derive(Serialize)]
+struct RegisterExperiment<'a> {
+    project_id: &'a str,
+    experiment_name: &'a str,
+    /// Reuse the experiment with this name, so re-syncs update it in place.
+    update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_experiment: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataset_id: Option<&'a str>,
+    metadata: Map<String, Value>,
+}
+
+#[derive(Serialize)]
+struct Logs3Payload<'a> {
+    rows: &'a [Value],
+    api_version: u8,
+}
+
+struct Backend {
+    client: Client,
+    app_url: String,
+    org_name: Option<String>,
+}
+
+impl Backend {
+    fn new(auth: &BackendAuth) -> anyhow::Result<Self> {
+        let api_url = auth.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
+        let app_url = auth.app_url.as_deref().unwrap_or(DEFAULT_APP_URL);
+        let mut builder = Client::builder()
+            .api_key(auth.token.clone())
+            .api_url(api_url)
+            .app_url(app_url);
+        if let Some(org_name) = &auth.org_name {
+            builder = builder.org_name(org_name.clone());
+        }
+        Ok(Self {
+            client: builder.build()?,
+            app_url: app_url.trim_end_matches('/').to_owned(),
+            org_name: auth.org_name.clone(),
+        })
+    }
+
+    async fn register_project(&self, name: &str) -> anyhow::Result<RegisteredProject> {
+        let mut request = ProjectRegisterRequest::new(name.to_owned());
+        request.org_name = self.org_name.clone();
+        Ok(self
+            .client
+            .register_project(&request)
+            .await
+            .map_err(|error| anyhow::anyhow!("could not register project {name:?}: {error}"))?
+            .into_inner()
+            .project)
+    }
+
+    async fn register(&self, kind: &str, request: &impl Serialize) -> anyhow::Result<Registered> {
+        let response = self
+            .client
+            .control_plane_json::<_, RegisterResponse>(kind, "register", request)
+            .await
+            .map_err(|error| anyhow::anyhow!("could not register {kind}: {error}"))?;
+        Ok(response.into_inner().object)
+    }
+
+    async fn insert(&self, rows: &[Value]) -> anyhow::Result<()> {
+        for batch in rows.chunks(ROW_BATCH) {
+            self.client
+                .logs3(&Logs3Payload {
+                    rows: batch,
+                    api_version: LOGS_API_VERSION,
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("could not write eval rows: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn experiment_url(&self, project: Option<&str>, experiment: &str) -> Option<String> {
+        let org = self.org_name.as_deref()?;
+        let mut url = url::Url::parse(&self.app_url).ok()?;
+        url.path_segments_mut().ok()?.extend([
+            "app",
+            org,
+            "p",
+            project?,
+            "experiments",
+            experiment,
+        ]);
+        Some(url.to_string())
+    }
+}

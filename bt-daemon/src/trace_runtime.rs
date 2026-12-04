@@ -934,6 +934,51 @@ pub async fn run_trace_with_matches(
             let summaries = run_import(import_args, target).await?;
             print_output(TraceCommandOutput::import(summaries), host.output_format)
         }
+        TraceCommand::Eval(eval_args) => {
+            eval_args.validate()?;
+            if !eval_args.syncs() {
+                let status = crate::plugin_eval::run_unsynced(eval_args).await?;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    anyhow::bail!("plugin eval exited with {status}")
+                };
+            }
+            // Check the project and credentials before the suite runs, so a
+            // login prompt never waits until after a long eval. Credentials
+            // are resolved again when syncing starts.
+            let mut route = resolve_host_route(
+                &host,
+                RouteRequirements {
+                    destination_required: true,
+                    interactive_auth: true,
+                    persistent_auth: false,
+                },
+            )
+            .await?;
+            route.apply_additional_metadata(eval_args.additional_metadata.as_deref())?;
+            route.apply_tags(&eval_args.tags)?;
+            session_config(&host, &route).await?;
+            let target = crate::plugin_eval::EvalTarget {
+                services: host.services.clone(),
+                import: ImportTarget {
+                    socket: paths::socket_path(eval_args.socket.as_deref()),
+                    host: host_info(&host),
+                    route,
+                    no_spawn: eval_args.no_spawn,
+                },
+            };
+            let outcome = crate::plugin_eval::run_eval(eval_args, target).await?;
+            if let Some(summary) = outcome.summary {
+                print_output(TraceCommandOutput::eval(summary), host.output_format)?;
+            }
+            match outcome.status {
+                Some(status) if !status.success() => {
+                    anyhow::bail!("plugin eval exited with {status}")
+                }
+                _ => Ok(()),
+            }
+        }
         TraceCommand::Run(run_args) => {
             run_args.validate_parent()?;
             let requirements = RouteRequirements {

@@ -32,6 +32,7 @@ mod managed_run;
 mod muse;
 mod pipeline;
 mod plugin_diagnostics;
+mod plugin_eval;
 pub(crate) mod process;
 mod regular_file;
 mod route;
@@ -80,6 +81,9 @@ pub use hook_executable::delegate_hook_executable;
 pub use journal::source_journal_path;
 pub use managed_run::{run_traced, run_traced_with_host};
 pub use plugin_diagnostics::PluginDiagnostic;
+pub use plugin_eval::{
+    EvalArgs, EvalArm, EvalSource, EvalSyncSummary, SyncedDataset, SyncedExperiment,
+};
 pub use server::{
     braintrust_serve_options, debug_serve_options, run_serve, AuthLease, AuthProvider,
     AuthResolveReason, ServeOptions,

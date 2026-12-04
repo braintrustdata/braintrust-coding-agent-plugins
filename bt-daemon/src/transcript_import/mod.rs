@@ -25,6 +25,14 @@ pub(crate) trait TranscriptImport: Agent {
     fn find(&self, home: &Path, session_id: &str) -> anyhow::Result<PathBuf>;
     /// State for following one growing transcript.
     fn tail(&self) -> Box<dyn TailSession>;
+    /// The saved transcript for one session in an agent config directory
+    /// other than the user's, such as an eval run's sandbox.
+    fn find_in_config(&self, _config_dir: &Path, _session_id: &str) -> anyhow::Result<PathBuf> {
+        bail!(
+            "{} transcripts cannot be found in a separate config directory",
+            self.identity().display_name
+        )
+    }
 }
 
 /// Where an agent saves its transcripts and how they are named. Each agent
@@ -73,6 +81,16 @@ pub(crate) trait TailSession: Send {
     fn tolerates_incomplete_final_record(&self) -> bool {
         false
     }
+}
+
+/// An agent's transcript for `session_id` in a config directory other than
+/// the user's.
+pub(crate) fn find_in_config(
+    source: ImportSource,
+    config_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<PathBuf> {
+    importer(source).find_in_config(config_dir, session_id)
 }
 
 fn importer(source: ImportSource) -> &'static dyn TranscriptImport {
