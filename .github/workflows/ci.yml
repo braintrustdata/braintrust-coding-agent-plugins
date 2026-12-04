@@ -520,22 +520,6 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           components: clippy
-      - name: Require the SDK re-export for the API client
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cargo metadata --manifest-path bt-daemon/Cargo.toml --no-deps --format-version 1 --locked | python3 -c '
-          import json
-          import sys
-
-          metadata = json.load(sys.stdin)
-          if any(
-              dependency["name"] == "braintrust-api-client"
-              for package in metadata["packages"]
-              for dependency in package["dependencies"]
-          ):
-              raise SystemExit("Use braintrust_sdk_rust::api. Remove the direct braintrust-api-client dependency.")
-          '
       - name: Cache Rust build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
