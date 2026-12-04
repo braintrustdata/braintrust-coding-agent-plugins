@@ -263,6 +263,77 @@ pub(crate) struct Translated {
     pub state: Option<Vec<u8>>,
 }
 
+/// An op encoded for storage once, when translation produces it. Routes
+/// still receive the op itself; storage receives the shared encoding, so a
+/// handoff that must be retried neither copies nor re-encodes its output.
+pub(crate) struct StagedOp {
+    op: SpanOp,
+    stored: Arc<StagedRecord>,
+}
+
+pub(super) struct StagedRecord {
+    pub value: Vec<u8>,
+    pub blobs: Vec<Attachment>,
+    pub metadata: SpanOp,
+    /// Encoded size including attachment bytes.
+    pub bytes: usize,
+}
+
+impl StagedOp {
+    /// Capture inline media as attachments and encode the op. A failed op is
+    /// returned so its caller keeps every output it was given.
+    pub fn new(mut op: SpanOp) -> Result<Self, Box<(SpanOp, anyhow::Error)>> {
+        let (value, blobs) = match detach_attachments(&mut op) {
+            Ok(encoded) => encoded,
+            Err(error) => return Err(Box::new((op, error))),
+        };
+        let bytes = blobs.iter().fold(value.len(), |bytes, blob| {
+            bytes.saturating_add(blob.data.len())
+        });
+        let metadata = super::metadata_only(&op);
+        Ok(Self {
+            op,
+            stored: Arc::new(StagedRecord {
+                value,
+                blobs,
+                metadata,
+                bytes,
+            }),
+        })
+    }
+
+    /// Encoded size including attachment bytes.
+    pub fn bytes(&self) -> usize {
+        self.stored.bytes
+    }
+
+    pub(super) fn record(&self) -> Arc<StagedRecord> {
+        self.stored.clone()
+    }
+
+    pub(super) fn into_op(self) -> SpanOp {
+        self.op
+    }
+}
+
+/// Translation output handed over to delivery in one transaction.
+///
+/// Without `drain`, the handoff completes `input`: its events are removed and
+/// `state` becomes the continuation. With `drain`, it hands over part of the
+/// output of an input that is still being translated; the input stays
+/// unconsumed, and `drain` is the saved translation that resumes it.
+#[derive(Default)]
+pub(crate) struct Handoff {
+    pub input: u64,
+    /// Whether the ops are native observations; retirement output is not.
+    pub observation: bool,
+    pub ops: Vec<StagedOp>,
+    /// Root candidates still waiting for work after these ops.
+    pub roots: BTreeMap<String, Vec<SpanOp>>,
+    pub state: Option<Arc<[u8]>>,
+    pub drain: Option<Arc<[u8]>>,
+}
+
 /// A head that is held by a failure and may accept corrected settings.
 #[derive(serde::Deserialize)]
 pub(crate) struct HeldRoute {

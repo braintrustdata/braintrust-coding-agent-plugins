@@ -3,8 +3,8 @@
 //! Everything that spans both collections, such as handing an input's
 //! translation over or deciding the session owes nothing, lives here.
 use super::span_ops::{
-    decode_roots, detach_attachments, encode_roots, prune, save_metadata, stalled,
-    store_attachments, Translated,
+    decode_roots, encode_roots, prune, save_metadata, stalled, store_attachments, Handoff,
+    StagedOp, Translated,
 };
 use super::store::{select, One, SessionStorage, NOW_MS};
 use crate::pipeline::live::{Record, SharedOp};
@@ -13,6 +13,7 @@ use rusqlite::params;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -129,14 +130,21 @@ impl SessionStorage {
 
     /// The translator continuation saved with the last handed-over input.
     pub async fn continuation(&self) -> anyhow::Result<Option<Vec<u8>>> {
-        self.run(|db| Ok(db.one("SELECT continuation FROM session WHERE id=1", [])?))
+        self.run(|db| Ok(db.one("SELECT continuation FROM checkpoint WHERE id=1", [])?))
+            .await
+    }
+
+    /// The saved translation of an input whose output is being handed over
+    /// in parts, if one is unfinished.
+    pub async fn drain(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.run(|db| Ok(db.one("SELECT drain FROM checkpoint WHERE id=1", [])?))
             .await
     }
 
     /// Root candidates still waiting for work.
     pub async fn root_candidates(&self) -> anyhow::Result<BTreeMap<String, Vec<SpanOp>>> {
         self.run(|db| {
-            let bytes: Option<Vec<u8>> = db.one("SELECT roots FROM session WHERE id=1", [])?;
+            let bytes: Option<Vec<u8>> = db.one("SELECT roots FROM checkpoint WHERE id=1", [])?;
             bytes.map_or_else(|| Ok(BTreeMap::new()), |bytes| decode_roots(&bytes))
         })
         .await
@@ -158,18 +166,33 @@ impl SessionStorage {
     ///
     /// Inline media become attachments: routes receive them with their bytes,
     /// and storage keeps one copy of each until no op references it.
-    pub async fn commit_translation(&self, mut translated: Translated) -> anyhow::Result<u64> {
-        let encoded = translated
+    pub async fn commit_translation(&self, translated: Translated) -> anyhow::Result<u64> {
+        let ops = translated
             .ops
-            .iter_mut()
-            .map(|op| {
-                let (value, blobs) = detach_attachments(op)?;
-                Ok((value, blobs, super::metadata_only(op)))
-            })
+            .into_iter()
+            .map(|op| StagedOp::new(op).map_err(|failed| failed.1))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let roots = encode_roots(&translated.roots)?;
-        let (input, observation, state) =
-            (translated.input, translated.observation, translated.state);
+        self.hand_over(&mut Handoff {
+            input: translated.input,
+            observation: translated.observation,
+            ops,
+            roots: translated.roots,
+            state: translated.state.map(Arc::from),
+            drain: None,
+        })
+        .await
+    }
+
+    /// Hand staged output to delivery in one transaction; see [`Handoff`].
+    /// Routes receive the original op instances. Output of an input that is
+    /// already complete is dropped. On failure `handoff` is left unchanged, so
+    /// the same output can be retried without being copied or re-encoded.
+    /// Returns the published tail.
+    pub async fn hand_over(&self, handoff: &mut Handoff) -> anyhow::Result<u64> {
+        let staged = handoff.ops.iter().map(StagedOp::record).collect::<Vec<_>>();
+        let roots = encode_roots(&handoff.roots)?;
+        let (input, observation) = (handoff.input, handoff.observation);
+        let (state, drain) = (handoff.state.clone(), handoff.drain.clone());
         let (tail, positions) = self
             .write(move |tx| {
                 let (through, tail): (u64, u64) =
@@ -179,16 +202,13 @@ impl SessionStorage {
                 if input <= through {
                     return Ok((tail, Vec::new()));
                 }
-                let mut positions = Vec::with_capacity(encoded.len());
-                for (value, blobs, metadata) in encoded {
-                    save_metadata(tx, &metadata, observation)?;
-                    let bytes = blobs.iter().fold(value.len(), |bytes, blob| {
-                        bytes.saturating_add(blob.data.len())
-                    });
-                    tx.execute("INSERT INTO ops(value) VALUES (?)", [value])?;
+                let mut positions = Vec::with_capacity(staged.len());
+                for record in &staged {
+                    save_metadata(tx, &record.metadata, observation)?;
+                    tx.execute("INSERT INTO ops(value) VALUES (?)", [&record.value])?;
                     let position = tx.last_insert_rowid() as u64;
-                    store_attachments(tx, position, &blobs)?;
-                    positions.push((position, bytes));
+                    store_attachments(tx, position, &record.blobs)?;
+                    positions.push((position, record.bytes));
                 }
                 let new_tail = positions.last().map_or(tail, |(position, _)| *position);
                 if !positions.is_empty() {
@@ -198,12 +218,26 @@ impl SessionStorage {
                         [tail],
                     )?;
                 }
-                tx.execute(
-                    "UPDATE session SET through=?, op_tail=?, roots=?,
-                     continuation=coalesce(?,continuation) WHERE id=1",
-                    params![input, new_tail, roots, state],
-                )?;
-                tx.execute("DELETE FROM events WHERE id<=?", [input])?;
+                if let Some(drain) = drain.as_deref() {
+                    // The input is still being translated: keep it, and the
+                    // continuation that precedes it, until its last part.
+                    tx.execute("UPDATE session SET op_tail=? WHERE id=1", [new_tail])?;
+                    tx.execute(
+                        "UPDATE checkpoint SET roots=?, drain=? WHERE id=1",
+                        params![roots, drain],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE session SET through=?, op_tail=? WHERE id=1",
+                        params![input, new_tail],
+                    )?;
+                    tx.execute(
+                        "UPDATE checkpoint SET roots=?, continuation=coalesce(?,continuation),
+                         drain=NULL WHERE id=1",
+                        params![roots, state.as_deref()],
+                    )?;
+                    tx.execute("DELETE FROM events WHERE id<=?", [input])?;
+                }
                 prune(tx)?;
                 super::store::touch(tx)?;
                 Ok((new_tail, positions))
@@ -211,11 +245,11 @@ impl SessionStorage {
             .await?;
         let records = positions
             .into_iter()
-            .zip(translated.ops)
+            .zip(std::mem::take(&mut handoff.ops))
             .map(|((position, bytes), op)| Record {
                 position,
                 bytes,
-                op: SharedOp::new(op),
+                op: SharedOp::new(op.into_op()),
             });
         self.channel().publish(tail, records).await;
         Ok(tail)

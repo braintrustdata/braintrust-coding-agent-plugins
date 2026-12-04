@@ -10,7 +10,7 @@ use super::{
     Stage,
 };
 use crate::{
-    collections::{EventReader, EventRecord, SessionStorage, Translated},
+    collections::{EventReader, EventRecord, Handoff, SessionStorage, StagedOp, Translated},
     translate::{AgentTranslator, OriginSnapshot, Registry, SessionCtx, SpanOp, WeakOrigins},
     wire::{SessionConfig, SessionRoute},
 };
@@ -199,18 +199,41 @@ struct Continuation {
     capture: Option<OriginSnapshot>,
 }
 
-/// One input's translation in progress. Chunks are prepared into `built` and
-/// handed off together once the translator has drained, so a storage failure
-/// retries only the handoff and never translates the input again.
+/// Staged output held in memory before it is handed over. An input whose
+/// output exceeds it is handed over in parts while the translator drains, and
+/// consecutive small inputs are batched only up to it.
+const HANDOFF_BUDGET: usize = 8 * 1024 * 1024;
+
+/// One input's translation in progress. Chunks are prepared and staged into
+/// `built`, so a storage failure retries only the handoff and never
+/// translates the input again. Staged output reaching [`HANDOFF_BUDGET`] is
+/// handed over before the translator produces more.
+#[derive(Default)]
 struct Publication {
     input: u64,
     observation: bool,
     capture: Option<OriginSnapshot>,
     /// The next chunk the translator produced, not yet prepared.
     ops: Option<Vec<SpanOp>>,
-    built: Vec<SpanOp>,
+    /// Prepared ops not yet staged for storage.
+    staging: Vec<SpanOp>,
+    built: Vec<StagedOp>,
+    built_bytes: usize,
     complete: bool,
-    continuation: Option<Vec<u8>>,
+    continuation: Option<Arc<[u8]>>,
+}
+
+/// The saved translation of an input whose output is being handed over in
+/// parts: the translator mid-drain, and what completing the input needs.
+#[derive(Serialize, Deserialize)]
+struct Drain {
+    input: u64,
+    observation: bool,
+    capture: Option<OriginSnapshot>,
+    /// The continuation the completed input commits, when it was saved
+    /// before translation (retirement saves the state preceding its output).
+    after: Option<Box<serde_json::value::RawValue>>,
+    state: Continuation,
 }
 
 struct Producer {
@@ -232,9 +255,15 @@ struct Producer {
     state: State,
     publication: Option<Publication>,
     phase: Boundary,
-    buffered: Vec<SpanOp>,
+    buffered: Vec<StagedOp>,
+    buffered_bytes: usize,
     buffered_events: usize,
     defer_commit: bool,
+    /// [`HANDOFF_BUDGET`], which tests lower to hand over every chunk apart.
+    handoff_budget: usize,
+    /// Size of the last saved drain. Each part saves the whole translator, so
+    /// a part is at least this large: checkpoint writes never exceed output.
+    drain_bytes: usize,
 }
 
 impl Producer {
@@ -273,8 +302,11 @@ impl Producer {
             publication: None,
             phase: Boundary::Journal,
             buffered: Vec::new(),
+            buffered_bytes: 0,
             buffered_events: 0,
             defer_commit: false,
+            handoff_budget: HANDOFF_BUDGET,
+            drain_bytes: 0,
         })
     }
 
@@ -535,6 +567,7 @@ impl Producer {
             return Ok(());
         }
         self.buffered.clear();
+        self.buffered_bytes = 0;
         self.buffered_events = 0;
         let continuation = self.options.storage.continuation().await?;
         self.committed = self.options.storage.status().await?.translated_through;
@@ -547,6 +580,32 @@ impl Producer {
             }
         }
         self.translator = Some(self.new_translator().await?);
+        if let Some(bytes) = self.options.storage.drain().await? {
+            // Part of an input's output is handed over: resume its translation
+            // where the handoff left it, after the events it already consumed.
+            let source = self.options.source.clone();
+            let drain = self
+                .translate(move |translator, _| {
+                    let drain: Drain = serde_json::from_slice(&bytes)?;
+                    anyhow::ensure!(drain.state.source == source, "checkpoint source mismatch");
+                    translator.restore_state(&drain.state.native)?;
+                    Ok(drain)
+                })
+                .await?;
+            self.bounds = drain.state.bounds;
+            self.last_control = drain.state.last_control;
+            self.capture = drain.state.capture;
+            self.position = drain.input;
+            self.reader = None;
+            self.publication = Some(Publication {
+                input: drain.input,
+                observation: drain.observation,
+                capture: drain.capture,
+                continuation: drain.after.map(|after| Arc::from(after.get().as_bytes())),
+                ..Default::default()
+            });
+            return Ok(());
+        }
         if let Some(bytes) = continuation {
             let source = self.options.source.clone();
             let saved = self
@@ -615,6 +674,11 @@ impl Producer {
         }
         self.phase = Boundary::Journal;
         self.initialize().await?;
+        if self.publication.is_some() {
+            // A drain restored from storage completes before later input.
+            self.defer_commit = false;
+            self.publish().await?;
+        }
         let through = through.max(self.committed);
         if self.position >= through {
             return Ok(());
@@ -629,17 +693,16 @@ impl Producer {
                     input: self.position,
                     observation: true,
                     capture: self.capture.clone(),
-                    ops: None,
-                    built: Vec::new(),
                     complete: true,
-                    continuation: None,
+                    ..Default::default()
                 });
                 self.publish().await?;
             }
             let input = entry.position.through;
             self.defer_commit = matches!(&entry.event, SourceEvent::Event(_))
                 && input < through
-                && self.buffered_events < 15;
+                && self.buffered_events < 15
+                && self.buffered_bytes < self.handoff_budget;
             let observation = !matches!(&entry.event,SourceEvent::Control(control) if matches!(control.kind,ControlKind::Retire));
             let mut continuation = None;
             let (first, capture) = match entry.event {
@@ -696,7 +759,7 @@ impl Producer {
                         if let Some(translator) = self.translator.as_mut() {
                             translator.prepare_retirement();
                         }
-                        continuation = Some(self.continuation().await?);
+                        continuation = Some(Arc::from(self.continuation().await?));
                     }
                     let ops = if matches!(control.kind, ControlKind::Reset) {
                         self.translator = Some(self.new_translator().await?);
@@ -719,9 +782,8 @@ impl Producer {
                 observation,
                 capture,
                 ops: Some(first),
-                built: Vec::new(),
-                complete: false,
                 continuation,
+                ..Default::default()
             });
             self.publish().await?;
             self.phase = Boundary::Journal;
@@ -733,10 +795,8 @@ impl Producer {
                 input: self.position,
                 observation: true,
                 capture: self.capture.clone(),
-                ops: None,
-                built: Vec::new(),
                 complete: true,
-                continuation: None,
+                ..Default::default()
             });
             self.publish().await?;
         }
@@ -796,9 +856,10 @@ impl Producer {
         .await
     }
 
-    /// Each chunk stays owned until it is prepared; the input's complete
-    /// output is handed to delivery in one transaction with its removal. A
-    /// commit retry cannot call translation or advance to the following event.
+    /// Each chunk stays owned until it is prepared and staged. Output is
+    /// handed to delivery with the input's removal, in parts while it exceeds
+    /// [`HANDOFF_BUDGET`]. A commit retry cannot call translation or advance
+    /// to the following event.
     async fn publish(&mut self) -> anyhow::Result<()> {
         let mut pending = self
             .publication
@@ -813,8 +874,17 @@ impl Producer {
                         return Err(error);
                     }
                     if publish {
-                        pending.built.extend(self.roots.process_owned(ops));
+                        pending.staging.extend(self.roots.process_owned(ops));
                     }
+                }
+                Self::stage(&mut pending)?;
+                if publish
+                    && pending.built_bytes + self.buffered_bytes
+                        >= self.handoff_budget.max(self.drain_bytes)
+                {
+                    // Save the translator before it produces the next chunk,
+                    // so the remainder of this input resumes from storage.
+                    self.hand_over_part(&mut pending).await?;
                 }
                 self.phase = Boundary::Translation;
                 pending.ops = self
@@ -823,33 +893,35 @@ impl Producer {
                 pending.complete = pending.ops.is_none();
             }
             if publish {
-                if self.defer_commit {
+                if self.defer_commit
+                    && pending.built_bytes + self.buffered_bytes < self.handoff_budget
+                {
+                    self.buffered_bytes += std::mem::take(&mut pending.built_bytes);
                     self.buffered.append(&mut pending.built);
                     self.buffered_events += 1;
                     self.position = pending.input;
                     return Ok(());
                 }
-                if self.buffered_events > 0 {
-                    self.buffered.append(&mut pending.built);
-                    pending.built = std::mem::take(&mut self.buffered);
-                    self.buffered_events = 0;
-                }
+                self.take_buffered(&mut pending);
                 self.phase = Boundary::Journal;
                 let state = match &pending.continuation {
                     Some(state) => state.clone(),
-                    None => self.continuation().await?,
+                    None => Arc::from(self.continuation().await?),
                 };
                 pending.continuation = Some(state.clone());
-                self.options
-                    .storage
-                    .commit_translation(Translated {
-                        input: pending.input,
-                        observation: pending.observation,
-                        ops: pending.built.clone(),
-                        roots: self.roots.pending().clone(),
-                        state: Some(state),
-                    })
-                    .await?;
+                let mut handoff = Handoff {
+                    input: pending.input,
+                    observation: pending.observation,
+                    ops: std::mem::take(&mut pending.built),
+                    roots: self.roots.pending().clone(),
+                    state: Some(state),
+                    drain: None,
+                };
+                if let Err(error) = self.options.storage.hand_over(&mut handoff).await {
+                    pending.built = handoff.ops;
+                    return Err(error);
+                }
+                pending.built_bytes = 0;
                 self.committed = pending.input;
                 self.progress
                     .committed
@@ -863,6 +935,90 @@ impl Producer {
             self.publication = Some(pending);
         }
         result
+    }
+
+    /// Encode prepared ops for storage. An op that cannot be encoded stays
+    /// unstaged, with every op after it, for the retry.
+    fn stage(pending: &mut Publication) -> anyhow::Result<()> {
+        let mut ops = std::mem::take(&mut pending.staging).into_iter();
+        while let Some(op) = ops.next() {
+            match StagedOp::new(op) {
+                Ok(staged) => {
+                    pending.built_bytes += staged.bytes();
+                    pending.built.push(staged);
+                }
+                Err(failed) => {
+                    let (op, error) = *failed;
+                    pending.staging = std::iter::once(op).chain(ops).collect();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched output of earlier inputs is handed over ahead of this input's.
+    fn take_buffered(&mut self, pending: &mut Publication) {
+        if self.buffered.is_empty() && self.buffered_events == 0 {
+            return;
+        }
+        self.buffered.append(&mut pending.built);
+        pending.built = std::mem::take(&mut self.buffered);
+        pending.built_bytes += std::mem::take(&mut self.buffered_bytes);
+        self.buffered_events = 0;
+    }
+
+    /// Hand over the output staged so far for an input that is still being
+    /// translated, with the translation that resumes it. Batched inputs before
+    /// it are consumed by the same saved translation.
+    async fn hand_over_part(&mut self, pending: &mut Publication) -> anyhow::Result<()> {
+        self.take_buffered(pending);
+        self.phase = Boundary::Journal;
+        let source = self.options.source.clone();
+        let last_control = self.last_control.clone();
+        let bounds = self.bounds.clone();
+        let capture = self.capture.clone();
+        let (input, observation) = (pending.input, pending.observation);
+        let origin = pending.capture.clone();
+        let after = pending.continuation.clone();
+        let drain = self
+            .translate(move |translator, _| {
+                let after = after
+                    .map(|after| {
+                        serde_json::value::RawValue::from_string(String::from_utf8(after.to_vec())?)
+                            .map_err(anyhow::Error::from)
+                    })
+                    .transpose()?;
+                Ok(serde_json::to_vec(&Drain {
+                    input,
+                    observation,
+                    capture: origin,
+                    after,
+                    state: Continuation {
+                        source,
+                        native: translator.save_state()?,
+                        last_control,
+                        bounds,
+                        capture,
+                    },
+                })?)
+            })
+            .await?;
+        self.drain_bytes = drain.len();
+        let mut handoff = Handoff {
+            input,
+            observation,
+            ops: std::mem::take(&mut pending.built),
+            roots: self.roots.pending().clone(),
+            state: None,
+            drain: Some(Arc::from(drain)),
+        };
+        if let Err(error) = self.options.storage.hand_over(&mut handoff).await {
+            pending.built = handoff.ops;
+            return Err(error);
+        }
+        pending.built_bytes = 0;
+        Ok(())
     }
 
     /// Stamp provenance and let correlation observe one translated chunk.
@@ -1867,9 +2023,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 }),
             ]),
-            built: Vec::new(),
-            complete: false,
-            continuation: None,
+            ..Default::default()
         });
         // A failed handoff publishes nothing and keeps the built output.
         db.inject(Fault::InsertOps).unwrap();
@@ -1892,5 +2046,236 @@ pub(crate) mod tests {
             1,
             "a local retry must not stage the root twice"
         );
+    }
+
+    /// A Claude session whose `Stop` catches up every LLM call of the turn,
+    /// one `drain_pending` chunk per call.
+    fn claude_tool_turn(root: &std::path::Path, tools: usize) -> Vec<crate::wire::Envelope> {
+        use serde_json::json;
+        let transcript = root.join("claude-tools.jsonl");
+        let mut contents = Vec::new();
+        let stamp = "2026-01-01T00:00:00Z";
+        let mut hook =
+            |ts: i64, name: &str, extra: serde_json::Value, records: &[serde_json::Value]| {
+                for record in records {
+                    contents.extend_from_slice(record.to_string().as_bytes());
+                    contents.push(b'\n');
+                }
+                std::fs::write(&transcript, &contents).unwrap();
+                let mut payload = json!({
+                    "cwd": "/workspace/demo",
+                    "transcript_path": transcript,
+                    "_bt_claude_transcript_mirrors": {
+                        transcript.to_string_lossy().to_string():
+                            {"mirror": transcript, "through": contents.len()}
+                    }
+                });
+                for (key, value) in extra.as_object().unwrap() {
+                    payload[key] = value.clone();
+                }
+                crate::wire::Envelope {
+                    source: "claude-code".into(),
+                    session_id: "checkpoint".into(),
+                    event: name.into(),
+                    ts_ms: 1_767_225_600_000 + ts,
+                    payload,
+                    source_version: None,
+                    plugin_version: None,
+                    managed_run_id: None,
+                    capture: None,
+                    route: None,
+                    config: None,
+                }
+            };
+        let mut events = vec![
+            hook(0, "SessionStart", json!({}), &[]),
+            hook(
+                1,
+                "UserPromptSubmit",
+                json!({"prompt": "go"}),
+                &[json!({"type":"user","uuid":"u","timestamp":stamp,
+                    "message":{"role":"user","content":"go"}})],
+            ),
+        ];
+        let mut records = Vec::new();
+        for tool in 0..tools {
+            let id = format!("tool-{tool}");
+            let input = json!({"command": format!("cat {tool}")});
+            records.push(
+                json!({"type":"assistant","uuid":format!("a-{id}"),"timestamp":stamp,
+                "message":{"id":format!("m-{id}"),"model":"claude-test","role":"assistant",
+                    "content":[{"type":"tool_use","id":id,"name":"Bash","input":input}],
+                    "usage":{"input_tokens":1,"output_tokens":1}}}),
+            );
+            records.push(
+                json!({"type":"user","uuid":format!("r-{id}"),"timestamp":stamp,
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,
+                    "content":format!("{id} {}", "r".repeat(2048))}]}}),
+            );
+        }
+        records.push(
+            json!({"type":"assistant","uuid":"a-final","timestamp":stamp,
+            "message":{"id":"m-final","model":"claude-test","role":"assistant",
+                "content":[{"type":"text","text":"done"}],
+                "usage":{"input_tokens":1,"output_tokens":1}}}),
+        );
+        events.push(hook(2, "Stop", json!({}), &records));
+        events.push(hook(3, "SessionEnd", json!({}), &[]));
+        events
+    }
+
+    /// Stored ops with the row fields wire JSON omits but delivery needs.
+    async fn stored_values(storage: &SessionStorage) -> Vec<serde_json::Value> {
+        storage
+            .stored()
+            .await
+            .iter()
+            .map(|op| {
+                serde_json::json!({
+                    "op": op,
+                    "sink": crate::translate::SinkFields::of(op.row()),
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn large_output_is_handed_over_in_parts_and_resumes_mid_drain() {
+        // The uninterrupted run hands each input over whole.
+        let whole = SourceFixture::new("claude-code").await;
+        whole.source.shutdown().await;
+        let events = claude_tool_turn(&whole.options.data_dir, 12);
+        let mut through = 0;
+        for event in &events {
+            through = whole.write(event, false).await;
+        }
+        let mut producer = Producer::open(whole.options.clone()).await.unwrap();
+        producer.advance(through).await.unwrap();
+        let expected = stored_values(&whole.options.storage).await;
+        assert!(expected.len() > 12, "the turn emits one LLM span per call");
+        assert!(
+            whole
+                .options
+                .storage
+                .stored()
+                .await
+                .iter()
+                .any(|op| op.row().turn_span_id.is_some() || op.row().is_turn),
+            "the comparison covers delivery-only fields"
+        );
+        drop(producer);
+
+        // With a minimal budget every chunk is handed over as it is produced.
+        let parts = SourceFixture::new("claude-code").await;
+        parts.source.shutdown().await;
+        let events = claude_tool_turn(&parts.options.data_dir, 12);
+        let mut boundaries = Vec::new();
+        for event in &events {
+            boundaries.push(parts.write(event, false).await);
+        }
+        let before_stop = boundaries[1];
+        let mut producer = Producer::open(parts.options.clone()).await.unwrap();
+        producer.handoff_budget = 1;
+        producer.advance(before_stop).await.unwrap();
+        let storage = parts.options.storage.clone();
+        let handed = storage.status().await.unwrap().op_tail;
+        // Fail a handoff partway through the Stop's catch-up, then drop the
+        // producer as a crashed daemon would.
+        let db_path = crate::collections::inspect::session_path(
+            &parts.options.data_dir,
+            &parts.options.source,
+            &parts.options.session_id,
+        );
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(&format!(
+            "CREATE TRIGGER halt BEFORE INSERT ON ops WHEN (SELECT count(*) FROM ops)>={}
+             BEGIN SELECT RAISE(FAIL,'halt'); END;",
+            handed + 4
+        ))
+        .unwrap();
+        assert!(producer.advance(boundaries[2]).await.is_err());
+        drop(producer);
+        let status = storage.status().await.unwrap();
+        assert_eq!(status.translated_through, before_stop, "Stop is incomplete");
+        assert!(status.op_tail > handed, "earlier parts were handed over");
+        assert!(storage.drain().await.unwrap().is_some());
+        raw.execute_batch("DROP TRIGGER halt").unwrap();
+
+        // A new producer resumes the Stop from its saved drain.
+        let mut producer = Producer::open(parts.options.clone()).await.unwrap();
+        producer.handoff_budget = 1;
+        producer.advance(*boundaries.last().unwrap()).await.unwrap();
+        assert!(storage.drain().await.unwrap().is_none());
+        assert_eq!(
+            storage.status().await.unwrap().translated_through,
+            *boundaries.last().unwrap()
+        );
+        assert_eq!(stored_values(&storage).await, expected);
+    }
+
+    #[tokio::test]
+    async fn resumed_retirement_commits_the_continuation_saved_before_it() {
+        // An unfinished turn: retirement catches up its LLM calls in chunks.
+        let run = |halt: bool| async move {
+            let f = SourceFixture::new("claude-code").await;
+            f.source.shutdown().await;
+            let mut events = claude_tool_turn(&f.options.data_dir, 8);
+            events.retain(|event| event.event != "SessionEnd");
+            let stop = events
+                .iter()
+                .position(|event| event.event == "Stop")
+                .unwrap();
+            // Keep the transcript records but deliver no Stop hook.
+            events[stop].event = "PostToolUse".into();
+            let mut through = 0;
+            for event in &events {
+                through = f.write(event, false).await;
+            }
+            let mut producer = Producer::open(f.options.clone()).await.unwrap();
+            producer.handoff_budget = if halt { 1 } else { HANDOFF_BUDGET };
+            producer.advance(through).await.unwrap();
+            let storage = f.options.storage.clone();
+            if halt {
+                let handed = storage.status().await.unwrap().op_tail;
+                let raw = rusqlite::Connection::open(crate::collections::inspect::session_path(
+                    &f.options.data_dir,
+                    &f.options.source,
+                    &f.options.session_id,
+                ))
+                .unwrap();
+                raw.execute_batch(&format!(
+                    "CREATE TRIGGER halt BEFORE INSERT ON ops WHEN (SELECT count(*) FROM ops)>={}
+                     BEGIN SELECT RAISE(FAIL,'halt'); END;",
+                    handed + 10
+                ))
+                .unwrap();
+                assert!(producer.control(ControlKind::Retire).await.is_err());
+                drop(producer);
+                assert!(storage.status().await.unwrap().op_tail > handed);
+                assert!(
+                    storage.drain().await.unwrap().is_some(),
+                    "retirement is mid-drain"
+                );
+                raw.execute_batch("DROP TRIGGER halt").unwrap();
+                producer = Producer::open(f.options.clone()).await.unwrap();
+                producer.handoff_budget = 1;
+                let tail = storage.status().await.unwrap().event_tail;
+                producer.advance(tail).await.unwrap();
+            } else {
+                producer.control(ControlKind::Retire).await.unwrap();
+            }
+            assert!(storage.drain().await.unwrap().is_none());
+            // Each fixture has its own directory; compare the state it names.
+            // Paths appear JSON-escaped (Windows separators are backslashes).
+            let dir = serde_json::to_string(&*f.options.data_dir.to_string_lossy()).unwrap();
+            let continuation = String::from_utf8(storage.continuation().await.unwrap().unwrap())
+                .unwrap()
+                .replace(&dir[1..dir.len() - 1], "<data>");
+            (stored_values(&storage).await, continuation, f)
+        };
+        let (expected, expected_continuation, _whole) = run(false).await;
+        let (resumed, continuation, _parts) = run(true).await;
+        assert_eq!(resumed, expected);
+        assert_eq!(continuation, expected_continuation);
     }
 }
