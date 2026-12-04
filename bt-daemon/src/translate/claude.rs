@@ -972,6 +972,56 @@ impl ClaudeTranslator {
         );
     }
 
+    /// Emit the open turn's model calls that the transcript has completed. A
+    /// request is complete once a later request has started: Claude can write
+    /// tool results and updated usage between a response's blocks, but never
+    /// resumes a response after the next one begins. The last request stays
+    /// buffered, so each hook emits only what finished since the previous one
+    /// rather than the turn's calls all at once when it ends.
+    fn emit_closed_main(&mut self, ops: &mut Vec<SpanOp>) {
+        if self.pending_emission.is_some() {
+            return;
+        }
+        let Some(parent) = self.turn.as_ref().map(|turn| turn.id.clone()) else {
+            return;
+        };
+        let Some(cursor) = self
+            .main_transcript
+            .as_ref()
+            .and_then(|path| self.transcripts.get_mut(path))
+        else {
+            return;
+        };
+        // A CLI fork's copied history is input context, recognized only once
+        // its prompt arrives; it must not be emitted as the fork's own calls.
+        if self.last_turn_id.is_none()
+            && matches!(
+                cli_fork_history(&cursor.buffered),
+                CliForkHistory::AwaitingPrompt
+            )
+        {
+            return;
+        }
+        let mut segments = transcript_segments(std::mem::take(&mut cursor.buffered));
+        if let Some(open) = segments.pop_back() {
+            cursor.buffered = open;
+        }
+        if segments.is_empty() {
+            return;
+        }
+        self.pending_emission = self.emit_next_pending(
+            PendingEmission {
+                segments,
+                history: PendingHistory::Main,
+                scope: "main".into(),
+                parent,
+                cwd: self.current_cwd.clone(),
+                clear_after: false,
+            },
+            ops,
+        );
+    }
+
     fn queue_transcript(
         &mut self,
         records: Vec<Value>,
@@ -1036,8 +1086,16 @@ impl ClaudeTranslator {
 
     fn release_terminal_state(&mut self) {
         self.observe_stopped_subagents = false;
-        self.main_history = MessageHistory::default();
+        // Later activity, a transcript poll or a resumed session, continues
+        // from the main transcript's read position and the conversation it
+        // built. Without them it would re-read the whole transcript and emit
+        // every model call of the ended session again.
+        let main = self
+            .main_transcript
+            .as_ref()
+            .and_then(|path| self.transcripts.remove_entry(path));
         self.transcripts.clear();
+        self.transcripts.extend(main);
         self.subagents.clear();
         self.agent_origins = RecentMap::default();
         self.user_turn_ends = RecentMap::default();
@@ -1725,6 +1783,7 @@ impl AgentTranslator for ClaudeTranslator {
             "SessionEnd" => self.end_session(event, &mut ops),
             _ => {}
         }
+        self.emit_closed_main(&mut ops);
         self.git
             .enrich_rows(self.current_cwd.as_deref(), &mut ops[event_op_start..]);
         self.activity_bounds.extend_ancestors(&mut ops);

@@ -3543,3 +3543,188 @@ fn claude_completion_without_retirement_carries_no_incomplete_marker() {
     assert!(!metadata.contains_key("incomplete"), "{metadata:?}");
     assert!(!metadata.contains_key("termination_reason"), "{metadata:?}");
 }
+
+/// A live Claude session whose transcript is appended as each hook fires.
+struct LiveTranscript {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    session: &'static str,
+    translator: Box<dyn bt_daemon::AgentTranslator>,
+    ts: i64,
+}
+
+impl LiveTranscript {
+    fn new(session: &'static str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "").unwrap();
+        Self {
+            _dir: dir,
+            path,
+            session,
+            translator: Registry::default_agents().create("claude-code", session),
+            ts: 1_790_873_300_000,
+        }
+    }
+
+    fn append(&self, records: &[Value]) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .unwrap();
+        for record in records {
+            writeln!(file, "{record}").unwrap();
+        }
+    }
+
+    /// Fire `event` after appending `records`; returns every op it produced.
+    fn hook(&mut self, event: &str, mut payload: Value, records: &[Value]) -> Vec<SpanOp> {
+        self.append(records);
+        self.ts += 1_000;
+        payload["transcript_path"] = json!(self.path);
+        let ctx = SessionCtx {
+            session_id: self.session.into(),
+            config: None,
+        };
+        let event = claude_event(self.session, event, self.ts, payload);
+        let mut ops = self.translator.handle(&event, &ctx).unwrap();
+        while let Some(batch) = self.translator.drain_pending(&ctx).unwrap() {
+            ops.extend(batch);
+        }
+        ops
+    }
+}
+
+fn user_record(uuid: &str, content: Value) -> Value {
+    json!({"type": "user", "uuid": uuid, "timestamp": "2026-10-01T16:48:21Z",
+        "message": {"role": "user", "content": content}})
+}
+
+fn assistant_record(request: &str, content: Value) -> Value {
+    json!({"type": "assistant", "uuid": format!("{request}-block"),
+        "timestamp": "2026-10-01T16:48:22Z",
+        "message": {"id": request, "model": "claude-test", "role": "assistant",
+            "content": content, "usage": {"input_tokens": 1, "output_tokens": 1}}})
+}
+
+fn model_calls(ops: &[SpanOp]) -> Vec<SpanRow> {
+    ops.iter()
+        .filter_map(|op| match op {
+            SpanOp::Insert(row) if row.span_type == SpanType::Llm => Some(row.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn claude_activity_after_session_end_reads_only_new_transcript_records() {
+    let mut live = LiveTranscript::new("ended-session");
+    live.hook("SessionStart", json!({}), &[]);
+    live.hook(
+        "UserPromptSubmit",
+        json!({"prompt": "first question"}),
+        &[user_record("u1", json!("first question"))],
+    );
+    let first = live.hook(
+        "Stop",
+        json!({}),
+        &[assistant_record(
+            "r1",
+            json!([{"type": "text", "text": "first answer"}]),
+        )],
+    );
+    assert_eq!(model_calls(&first).len(), 1);
+    live.hook("SessionEnd", json!({}), &[]);
+
+    // The daemon polls the transcript after the session's last hook.
+    let polled = live.hook("TranscriptUpdate", json!({}), &[]);
+    assert!(
+        model_calls(&polled).is_empty(),
+        "a poll must not re-emit the ended session's model calls"
+    );
+
+    // A resumed session continues the same transcript.
+    live.hook("SessionStart", json!({"source": "resume"}), &[]);
+    live.hook(
+        "UserPromptSubmit",
+        json!({"prompt": "follow up"}),
+        &[user_record("u2", json!("follow up"))],
+    );
+    let resumed = live.hook(
+        "Stop",
+        json!({}),
+        &[assistant_record(
+            "r2",
+            json!([{"type": "text", "text": "second answer"}]),
+        )],
+    );
+    let calls = model_calls(&resumed);
+    assert_eq!(calls.len(), 1, "only the resumed turn's call: {calls:?}");
+    let input = serde_json::to_string(&calls[0].input).unwrap();
+    assert!(
+        input.contains("first question") && input.contains("first answer"),
+        "the resumed call keeps the conversation it continues: {input}"
+    );
+}
+
+#[test]
+fn claude_emits_each_model_call_once_the_next_request_starts() {
+    let mut live = LiveTranscript::new("incremental-calls");
+    live.hook("SessionStart", json!({}), &[]);
+    live.hook(
+        "UserPromptSubmit",
+        json!({"prompt": "list files"}),
+        &[user_record("u1", json!("list files"))],
+    );
+    let tool_use = |id: &str| json!([{"type": "tool_use", "id": id, "name": "Bash", "input": {}}]);
+    let tool_result = |uuid: &str, id: &str| {
+        user_record(
+            uuid,
+            json!([{"type": "tool_result", "tool_use_id": id, "content": format!("{id} output")}]),
+        )
+    };
+    let tool = |id: &str| json!({"tool_name": "Bash", "tool_use_id": id, "tool_input": {}});
+
+    // r1 may still be writing blocks after its tool runs, so it stays open.
+    let pre1 = live.hook(
+        "PreToolUse",
+        tool("t1"),
+        &[assistant_record("r1", tool_use("t1"))],
+    );
+    let post1 = live.hook("PostToolUse", tool("t1"), &[tool_result("u-t1", "t1")]);
+    assert!(model_calls(&pre1).is_empty() && model_calls(&post1).is_empty());
+
+    // The next request closes r1.
+    let pre2 = live.hook(
+        "PreToolUse",
+        tool("t2"),
+        &[assistant_record("r2", tool_use("t2"))],
+    );
+    let calls = model_calls(&pre2);
+    assert_eq!(calls.len(), 1);
+    let r1 = calls[0].clone();
+    let post2 = live.hook("PostToolUse", tool("t2"), &[tool_result("u-t2", "t2")]);
+    assert!(model_calls(&post2).is_empty());
+
+    // Stop emits only what is still open: r2 and the final response.
+    let stop = live.hook(
+        "Stop",
+        json!({}),
+        &[assistant_record(
+            "r3",
+            json!([{"type": "text", "text": "done"}]),
+        )],
+    );
+    let calls = model_calls(&stop);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let input = serde_json::to_string(&calls[0].input).unwrap();
+    assert!(
+        input.contains("t1 output"),
+        "r2's input includes r1's result: {input}"
+    );
+    // Every call belongs to the turn, whenever it was emitted.
+    assert!(calls
+        .iter()
+        .all(|call| call.parent_span_ids == r1.parent_span_ids));
+}
