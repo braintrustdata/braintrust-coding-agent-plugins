@@ -116,6 +116,8 @@ struct AgentOrigin {
 struct PendingTool {
     span_id: String,
     parent_id: String,
+    #[serde(default)]
+    start_ms: Option<i64>,
     input: Value,
     metadata: Value,
 }
@@ -760,6 +762,7 @@ impl ClaudeTranslator {
             PendingTool {
                 span_id,
                 parent_id,
+                start_ms: Some(event.ts_ms),
                 input,
                 metadata,
             },
@@ -1415,6 +1418,13 @@ impl ClaudeTranslator {
                 let mut metadata = tool.metadata.as_object().cloned().unwrap_or_default();
                 metadata.insert("cancelled".into(), json!(true));
                 metadata.insert("cancellation_reason".into(), json!(cancellation_reason));
+                if let Some(elapsed_ms) = tool
+                    .start_ms
+                    .and_then(|start_ms| end_ms.checked_sub(start_ms))
+                    .filter(|elapsed_ms| *elapsed_ms >= 0)
+                {
+                    metadata.insert("time_to_cancellation_ms".into(), json!(elapsed_ms));
+                }
                 ops.push(SpanOp::Merge(SpanRow {
                     span_id: tool.span_id,
                     root_span_id: self.root_span_id.clone(),
