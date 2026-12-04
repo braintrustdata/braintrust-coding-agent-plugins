@@ -331,7 +331,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "braintrust-api-client",
  "braintrust-sdk-rust",
  "bt-daemon",
  "bytes",

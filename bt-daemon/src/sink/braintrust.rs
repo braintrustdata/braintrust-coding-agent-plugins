@@ -7,7 +7,7 @@
 use super::{Sink, SinkFactory};
 use crate::translate::{SpanOp, SpanRow, SpanType};
 use crate::wire::{SessionConfig, TraceDestination};
-use braintrust_api_client::backend::{
+use braintrust_sdk_rust::api::backend::{
     extensions::{AttachmentRequest, AttachmentUploadStatus},
     BackendClient, HttpError,
 };
