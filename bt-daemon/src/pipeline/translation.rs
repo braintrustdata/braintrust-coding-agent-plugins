@@ -2215,7 +2215,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn resumed_retirement_commits_the_continuation_saved_before_it() {
-        // An unfinished turn: retirement catches up its LLM calls in chunks.
+        // Leave the turn open so retirement has terminal updates to publish.
         let run = |halt: bool| async move {
             let f = SourceFixture::new("claude-code").await;
             f.source.shutdown().await;
@@ -2225,57 +2225,50 @@ pub(crate) mod tests {
                 .iter()
                 .position(|event| event.event == "Stop")
                 .unwrap();
-            // Keep the transcript records but deliver no Stop hook.
+            // Let Claude see the transcript without closing the turn.
             events[stop].event = "PostToolUse".into();
             let mut through = 0;
             for event in &events {
                 through = f.write(event, false).await;
             }
             let mut producer = Producer::open(f.options.clone()).await.unwrap();
-            producer.handoff_budget = if halt { 1 } else { HANDOFF_BUDGET };
             producer.advance(through).await.unwrap();
             let storage = f.options.storage.clone();
             if halt {
+                // Publish retirement's output before committing its continuation.
+                // Fail that commit independently of how many ops retirement emits.
+                producer.handoff_budget = 1;
                 let handed = storage.status().await.unwrap().op_tail;
-                let raw = rusqlite::Connection::open(crate::collections::inspect::session_path(
-                    &f.options.data_dir,
-                    &f.options.source,
-                    &f.options.session_id,
-                ))
-                .unwrap();
-                raw.execute_batch(&format!(
-                    "CREATE TRIGGER halt BEFORE INSERT ON ops WHEN (SELECT count(*) FROM ops)>={}
-                     BEGIN SELECT RAISE(FAIL,'halt'); END;",
-                    handed + 10
-                ))
-                .unwrap();
+                let db = f.db();
+                db.inject(Fault::Handoff).unwrap();
                 assert!(producer.control(ControlKind::Retire).await.is_err());
                 drop(producer);
-                assert!(storage.status().await.unwrap().op_tail > handed);
-                assert!(
-                    storage.drain().await.unwrap().is_some(),
-                    "retirement is mid-drain"
-                );
-                raw.execute_batch("DROP TRIGGER halt").unwrap();
+                let status = storage.status().await.unwrap();
+                assert!(status.op_tail > handed);
+                assert_eq!(status.translated_through, through);
+                let drain = storage
+                    .drain()
+                    .await
+                    .unwrap()
+                    .expect("retirement has a saved drain awaiting commit");
+                let drain: Drain = serde_json::from_slice(&drain).unwrap();
+                let expected = drain.after.expect("retirement saved its continuation");
+                db.clear(Fault::Handoff).unwrap();
                 producer = Producer::open(f.options.clone()).await.unwrap();
-                producer.handoff_budget = 1;
-                let tail = storage.status().await.unwrap().event_tail;
-                producer.advance(tail).await.unwrap();
+                producer.advance(status.event_tail).await.unwrap();
+                assert_eq!(
+                    storage.continuation().await.unwrap().unwrap(),
+                    expected.get().as_bytes(),
+                    "recovery commits the continuation saved before retirement's output"
+                );
             } else {
                 producer.control(ControlKind::Retire).await.unwrap();
             }
             assert!(storage.drain().await.unwrap().is_none());
-            // Each fixture has its own directory; compare the state it names.
-            // Paths appear JSON-escaped (Windows separators are backslashes).
-            let dir = serde_json::to_string(&*f.options.data_dir.to_string_lossy()).unwrap();
-            let continuation = String::from_utf8(storage.continuation().await.unwrap().unwrap())
-                .unwrap()
-                .replace(&dir[1..dir.len() - 1], "<data>");
-            (stored_values(&storage).await, continuation, f)
+            stored_values(&storage).await
         };
-        let (expected, expected_continuation, _whole) = run(false).await;
-        let (resumed, continuation, _parts) = run(true).await;
+        let expected = run(false).await;
+        let resumed = run(true).await;
         assert_eq!(resumed, expected);
-        assert_eq!(continuation, expected_continuation);
     }
 }
