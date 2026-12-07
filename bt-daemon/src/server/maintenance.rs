@@ -483,6 +483,46 @@ mod tests {
         daemon.auth_errors.lock().remove(&key);
         assert_eq!(send(&daemon, &hook).await.warning, None);
 
+        let linked_route = SessionRoute {
+            destination: Some(crate::wire::TraceDestination::ProjectLogs {
+                project_id: Some("parent-project".into()),
+                project_name: None,
+            }),
+            ..Default::default()
+        };
+        let correlation_key = key.correlation_key();
+        daemon
+            .automatic_links
+            .lock()
+            .insert(correlation_key.clone(), linked_route.clone());
+        let linked_key = DeliveryKey::new(&hook.source, &hook.session_id, &linked_route).unwrap();
+        daemon.record_auth_error(&linked_key, &hook.source, "linked auth error".into());
+        assert_eq!(
+            send(&daemon, &hook).await.warning,
+            Some(crate::wire::HookWarning::Credentials)
+        );
+        daemon.auth_errors.lock().remove(&linked_key);
+
+        use crate::pipeline::recovery::{Boundary, Failure};
+        daemon.pending_sessions.lock().insert(
+            correlation_key.clone(),
+            super::super::correlation_store::PendingSession {
+                linked_route: Some(linked_route),
+                recovery: Some(Failure::delay(
+                    Boundary::Journal,
+                    1,
+                    "correlation save failed".into(),
+                    0,
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            send(&daemon, &hook).await.warning,
+            Some(crate::wire::HookWarning::Delivery)
+        );
+        daemon.pending_sessions.lock().remove(&correlation_key);
+
         ready.send(()).unwrap();
         drain_all(&daemon).await;
     }

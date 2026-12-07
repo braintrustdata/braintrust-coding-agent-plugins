@@ -380,6 +380,32 @@ impl Daemon {
             return None;
         }
         let key = DeliveryKey::new(source, &env.session_id, env.route.as_ref()?).ok()?;
+        let correlation_key = key.correlation_key();
+        let (linked, pending_failure) = self
+            .pending_sessions
+            .lock()
+            .get(&correlation_key)
+            .map(|state| {
+                (
+                    state.linked_route.clone(),
+                    state.recovery.as_ref().map(|failure| failure.boundary),
+                )
+            })
+            .unwrap_or_default();
+        if let Some(boundary) = pending_failure {
+            use crate::pipeline::recovery::Boundary;
+
+            return Some(if boundary == Boundary::Credentials {
+                HookWarning::Credentials
+            } else {
+                HookWarning::Delivery
+            });
+        }
+        let linked = linked.or_else(|| self.automatic_links.lock().get(&correlation_key).cloned());
+        let key = match linked {
+            Some(route) => DeliveryKey::new(source, &env.session_id, &route).ok()?,
+            None => key,
+        };
         let key = self.route_aliases.lock().get(&key).cloned().unwrap_or(key);
         if self.auth_errors.lock().contains_key(&key) {
             return Some(HookWarning::Credentials);
