@@ -239,8 +239,15 @@ pub(super) async fn handle_request(
         method::EVENT_LOG => {
             let mut env = parse!(Envelope);
             attach_process_capture(daemon, &mut env, client.as_ref());
+            let warning = daemon.hook_warning(&env);
             match daemon.capture_event(env).await {
-                Ok(accepted) => Response::serialized(id, EventLogResult { accepted }),
+                Ok(accepted) => Response::serialized(
+                    id,
+                    EventLogResult {
+                        accepted,
+                        warning: if accepted { warning } else { None },
+                    },
+                ),
                 Err(error) => Response::err(id, RpcError::new(error_code::INTERNAL, error)),
             }
         }
@@ -358,6 +365,39 @@ pub(super) fn client_may_shutdown(client: Option<&ClientInfo>, daemon_version: &
 }
 
 impl Daemon {
+    fn hook_warning(&self, env: &Envelope) -> Option<crate::wire::HookWarning> {
+        use crate::wire::HookWarning;
+
+        let source = self.translators.canonical_source(&env.source)?;
+        // Both agents display systemMessage for these lifecycle hooks. Tool
+        // hooks stay quiet, and there is no wait for delivery on the hook path.
+        if !matches!(source, "claude-code" | "codex")
+            || !matches!(
+                env.event.as_str(),
+                "SessionStart" | "UserPromptSubmit" | "Stop"
+            )
+        {
+            return None;
+        }
+        let key = DeliveryKey::new(source, &env.session_id, env.route.as_ref()?).ok()?;
+        let key = self.route_aliases.lock().get(&key).cloned().unwrap_or(key);
+        if self.auth_errors.lock().contains_key(&key) {
+            return Some(HookWarning::Credentials);
+        }
+        let sessions = self.sessions.lock();
+        let session = sessions.get(&key)?;
+        let recovery = session.recovery.lock();
+        if let Some(recovery) = recovery.as_ref() {
+            return Some(if recovery.stage == "credentials" {
+                HookWarning::Credentials
+            } else {
+                HookWarning::Delivery
+            });
+        }
+        let source_failed = session.source_recovery.lock().is_some();
+        source_failed.then_some(HookWarning::Delivery)
+    }
+
     pub(super) fn status(&self, p: StatusParams) -> StatusResult {
         let map = self.sessions.lock();
         let mut sessions: Vec<_> = map

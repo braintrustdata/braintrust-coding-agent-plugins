@@ -256,7 +256,10 @@ pub async fn forward_envelope(
     host: &HostInfo,
     no_spawn: bool,
 ) -> anyhow::Result<()> {
-    DaemonClient::new(socket, host, no_spawn).log(env).await
+    DaemonClient::new(socket, host, no_spawn)
+        .log(env)
+        .await
+        .map(|_| ())
 }
 
 /// One reusable connection to a current daemon. It starts the daemon or hands
@@ -339,7 +342,10 @@ impl DaemonClient {
     }
 
     /// Capture one event. Returns once the daemon has durably accepted it.
-    pub(crate) async fn log(&mut self, env: &Envelope) -> anyhow::Result<()> {
+    pub(crate) async fn log(
+        &mut self,
+        env: &Envelope,
+    ) -> anyhow::Result<Option<wire::HookWarning>> {
         let init = initialize_params(env, &self.host.version);
         let mut retrying = false;
         loop {
@@ -378,7 +384,7 @@ impl DaemonClient {
                     self.upgrade_after_capture = false;
                     self.conn = None;
                 }
-                return Ok(());
+                return Ok(result.warning);
             }
             // A quiescing daemon is handing over; capture with its replacement.
             self.conn = None;

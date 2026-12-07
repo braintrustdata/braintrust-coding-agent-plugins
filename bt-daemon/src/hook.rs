@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::args::HookArgs;
-use crate::client::{forward_envelope, HostInfo};
+use crate::client::{DaemonClient, HostInfo};
 use crate::wire::{self, Envelope, SessionRoute};
 use crate::{paths, settings};
 
@@ -296,13 +296,26 @@ async fn capture_hook(
         .as_ref()
         .map(|context| context.socket.clone())
         .unwrap_or_else(|| paths::socket_path(args.socket.as_deref()));
-    forward_envelope(
-        &env,
-        &socket,
-        &host,
-        args.no_spawn || managed_context.is_some(),
-    )
-    .await?;
+    let warning = DaemonClient::new(&socket, &host, args.no_spawn || managed_context.is_some())
+        .log(&env)
+        .await?;
+    if let Some(warning) = warning {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HookOutput {
+            system_message: &'static str,
+        }
+
+        let system_message = match warning {
+            wire::HookWarning::Credentials => {
+                "Braintrust tracing is waiting for credentials. Check `bt trace doctor`; if your saved login expired, run `bt login`."
+            }
+            wire::HookWarning::Delivery => {
+                "Braintrust tracing has undelivered data. Run `bt trace status` for details."
+            }
+        };
+        println!("{}", serde_json::to_string(&HookOutput { system_message })?);
+    }
 
     Ok(())
 }

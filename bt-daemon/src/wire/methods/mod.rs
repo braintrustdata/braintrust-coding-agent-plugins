@@ -24,7 +24,7 @@ pub use auth_diagnose_params::AuthDiagnoseParams;
 pub use auth_diagnose_result::AuthDiagnoseResult;
 pub use capabilities::Capabilities;
 pub use client_info::ClientInfo;
-pub use event_log_result::EventLogResult;
+pub use event_log_result::{EventLogResult, HookWarning};
 pub use flush_params::FlushParams;
 pub use flush_result::FlushResult;
 pub use import_finish_params::ImportFinishParams;

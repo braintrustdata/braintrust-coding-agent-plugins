@@ -30,9 +30,9 @@ pub use envelope::Envelope;
 pub use flush_mode::FlushMode;
 pub use methods::{
     method, AuthDiagnoseParams, AuthDiagnoseResult, Capabilities, ClientInfo, EventLogResult,
-    FlushParams, FlushResult, ImportFinishParams, ImportFinishResult, ImportResetParams,
-    InitializeParams, InitializeResult, ManagedRunFlushParams, RecoveryInfo, SessionStatus,
-    ShutdownResult, StatusParams, StatusResult,
+    FlushParams, FlushResult, HookWarning, ImportFinishParams, ImportFinishResult,
+    ImportResetParams, InitializeParams, InitializeResult, ManagedRunFlushParams, RecoveryInfo,
+    SessionStatus, ShutdownResult, StatusParams, StatusResult,
 };
 pub use process_identity::ProcessIdentity;
 pub use redacted_envelope::RedactedEnvelope;
