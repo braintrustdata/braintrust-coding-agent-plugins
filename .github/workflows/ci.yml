@@ -64,6 +64,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run package -- --out "$RUNNER_TEMP/braintrust-cursor.vsix"
+          node ../../src/plugins/cursor/test/test_extension.cjs out/extension.js
 
   # Pi and OpenCode run inside the user's agent process, so their unit tests
   # run on every host OS. Packaging and validation stay in `plugins`.
