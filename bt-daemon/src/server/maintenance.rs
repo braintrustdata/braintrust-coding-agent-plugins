@@ -448,6 +448,89 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn hook_acknowledges_capture_and_reports_only_its_own_auth_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (daemon, ready) = paused_ingress(tmp.path());
+        let mut hook = event("session", SessionRoute::default());
+        hook.source = "claude-code".into();
+        hook.event = "Stop".into();
+        let key =
+            DeliveryKey::new(&hook.source, &hook.session_id, hook.route.as_ref().unwrap()).unwrap();
+        daemon.record_auth_error(&key, &hook.source, "private auth error".into());
+
+        async fn send(daemon: &Arc<Daemon>, env: &Envelope) -> crate::wire::EventLogResult {
+            let request = crate::wire::Request::new(
+                crate::wire::RequestId::Int(1),
+                crate::wire::method::EVENT_LOG,
+                serde_json::to_value(env).unwrap(),
+            );
+            let response = super::super::rpc::handle_request(daemon, request, &mut None).await;
+            serde_json::from_value(response.result.unwrap()).unwrap()
+        }
+
+        let result = send(&daemon, &hook).await;
+        assert!(result.accepted);
+        assert_eq!(result.warning, Some(crate::wire::HookWarning::Credentials));
+
+        let mut other = hook.clone();
+        other.session_id = "other".into();
+        assert_eq!(send(&daemon, &other).await.warning, None);
+        other = hook.clone();
+        for event in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
+            other.event = event.into();
+            let result = send(&daemon, &other).await;
+            assert!(result.accepted);
+            assert_eq!(result.warning, None, "{event}");
+        }
+
+        daemon.auth_errors.lock().remove(&key);
+        assert_eq!(send(&daemon, &hook).await.warning, None);
+
+        let linked_route = SessionRoute {
+            destination: Some(crate::wire::TraceDestination::ProjectLogs {
+                project_id: Some("parent-project".into()),
+                project_name: None,
+            }),
+            ..Default::default()
+        };
+        let correlation_key = key.correlation_key();
+        daemon
+            .automatic_links
+            .lock()
+            .insert(correlation_key.clone(), linked_route.clone());
+        let linked_key = DeliveryKey::new(&hook.source, &hook.session_id, &linked_route).unwrap();
+        daemon.record_auth_error(&linked_key, &hook.source, "linked auth error".into());
+        assert_eq!(
+            send(&daemon, &hook).await.warning,
+            Some(crate::wire::HookWarning::Credentials)
+        );
+        daemon.auth_errors.lock().remove(&linked_key);
+
+        use crate::pipeline::recovery::{Boundary, Failure};
+        daemon.pending_sessions.lock().insert(
+            correlation_key.clone(),
+            super::super::correlation_store::PendingSession {
+                linked_route: Some(linked_route),
+                recovery: Some(Failure::delay(
+                    Boundary::Journal,
+                    1,
+                    "correlation save failed".into(),
+                    0,
+                )),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            send(&daemon, &hook).await.warning,
+            Some(crate::wire::HookWarning::Delivery)
+        );
+        daemon.pending_sessions.lock().remove(&correlation_key);
+
+        ready.send(()).unwrap();
+        drain_all(&daemon).await;
+    }
+
     /// Exercise startup with a persisted Claude backlog and live control RPCs.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
