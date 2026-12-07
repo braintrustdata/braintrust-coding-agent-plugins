@@ -61,7 +61,7 @@
     "@opencode-ai/sdk": "^1.18.34",
     "@types/node": "^26.6.4",
     "typescript": "^6.0.3",
-    "vite-plus": "^1.4.0"
+    "vite-plus": "^1.9.0"
   },
   "peerDependencies": {
     "@opencode-ai/plugin": ">=1.2.25",
