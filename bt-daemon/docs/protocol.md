@@ -122,7 +122,7 @@ explanation in `last_error`. On restart, captured events not yet delivered are
 queued again automatically. Explicit status and flush requests act as
 daemon-worker barriers, but hook capture never does.
 
-For Claude Code and Codex lifecycle hooks, a successful response can also
+For Claude Code and Codex turn-end (`Stop`) hooks, a successful response can also
 include `warning: "credentials"` or `warning: "delivery"` if the daemon already
 knows of a failure on that hook's session and route. The warning is advisory.
 The daemon still acknowledges durable capture and does not wait for delivery.

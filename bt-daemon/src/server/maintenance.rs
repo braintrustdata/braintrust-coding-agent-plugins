@@ -454,7 +454,7 @@ mod tests {
         let (daemon, ready) = paused_ingress(tmp.path());
         let mut hook = event("session", SessionRoute::default());
         hook.source = "claude-code".into();
-        hook.event = "UserPromptSubmit".into();
+        hook.event = "Stop".into();
         let key =
             DeliveryKey::new(&hook.source, &hook.session_id, hook.route.as_ref().unwrap()).unwrap();
         daemon.record_auth_error(&key, &hook.source, "private auth error".into());
@@ -477,8 +477,12 @@ mod tests {
         other.session_id = "other".into();
         assert_eq!(send(&daemon, &other).await.warning, None);
         other = hook.clone();
-        other.event = "PreToolUse".into();
-        assert_eq!(send(&daemon, &other).await.warning, None);
+        for event in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
+            other.event = event.into();
+            let result = send(&daemon, &other).await;
+            assert!(result.accepted);
+            assert_eq!(result.warning, None, "{event}");
+        }
 
         daemon.auth_errors.lock().remove(&key);
         assert_eq!(send(&daemon, &hook).await.warning, None);

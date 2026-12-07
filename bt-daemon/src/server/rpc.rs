@@ -369,14 +369,8 @@ impl Daemon {
         use crate::wire::HookWarning;
 
         let source = self.translators.canonical_source(&env.source)?;
-        // Both agents display systemMessage for these lifecycle hooks. Tool
-        // hooks stay quiet, and there is no wait for delivery on the hook path.
-        if !matches!(source, "claude-code" | "codex")
-            || !matches!(
-                env.event.as_str(),
-                "SessionStart" | "UserPromptSubmit" | "Stop"
-            )
-        {
+        // Report known failures after the turn, without waiting for delivery.
+        if !matches!(source, "claude-code" | "codex") || env.event != "Stop" {
             return None;
         }
         let key = DeliveryKey::new(source, &env.session_id, env.route.as_ref()?).ok()?;
