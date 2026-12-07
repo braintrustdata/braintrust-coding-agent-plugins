@@ -4,6 +4,8 @@ allowBuilds:
   koffi: true
   protobufjs: true
 overrides:
+  cross-spawn: 7.1.0
+  minimatch: 11.0.10
   esbuild: 0.28.2
 minimumReleaseAgeExclude:
   - "@earendil-works/pi-agent-core@1.5.2"
