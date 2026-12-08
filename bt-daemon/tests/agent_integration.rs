@@ -566,9 +566,15 @@ async fn pi_session_emits_traces() {
                 .any(|row| row_contains(row, &["braintrust.plugin.pi", &plugin_version])),
             "Pi trace origin metadata was not emitted"
         );
+        // Unnamed sessions are called `Pi: <native session id>`.
         assert!(
-            rows.iter().any(|row| row["span_attributes"]["name"] == "Pi"
-                && row["metadata"]["pi_version"].is_string()),
+            rows.iter().any(|row| {
+                let expected = row["metadata"]["native_session_id"]
+                    .as_str()
+                    .map_or_else(|| "Pi".to_string(), |id| format!("Pi: {id}"));
+                row["span_attributes"]["name"] == expected.as_str()
+                    && row["metadata"]["pi_version"].is_string()
+            }),
             "Pi root span did not report the running Pi version"
         );
     }
