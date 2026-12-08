@@ -87,16 +87,25 @@ fn correlates_overlapping_tools_and_captures_the_final_reply_after_restore() {
 
     // Devin reports successful tool transport even when the shell command fails.
     let mut post = pre("exec:1#b", "cat missing.txt");
-    post["tool_response"] =
-        json!({"success": true, "output": "cat: missing.txt\nExit code: 1", "error": null});
+    post["tool_response"] = json!({"success": true, "output": "Output from command in shell sample:\ncat: missing.txt\n\nExit code: 1", "error": null});
     let finish = send(&mut *restored, "PostToolUse", 40, post.clone());
     assert!(matches!(finish.as_slice(), [SpanOp::Merge(_)]));
     assert_eq!(finish[0].row().span_id, second[0].row().span_id);
     assert_eq!(
         finish[0].row().output,
-        Some(json!("cat: missing.txt\nExit code: 1"))
+        Some(json!(
+            "Output from command in shell sample:\ncat: missing.txt\n\nExit code: 1"
+        ))
     );
-    assert!(finish[0].row().error.is_none());
+    assert_eq!(
+        finish[0].row().error.as_deref(),
+        Some("Shell command exited with code 1")
+    );
+    assert_eq!(finish[0].row().metadata.as_ref().unwrap()["exit_code"], 1);
+    assert_eq!(
+        finish[0].row().metadata.as_ref().unwrap()["tool_outcome"],
+        "error"
+    );
     assert!(send(&mut *restored, "PostToolUse", 41, post).is_empty());
 
     let stop = send(
@@ -249,4 +258,79 @@ fn accepts_null_tool_success() {
     assert_eq!(tool.output, Some(json!("file contents")));
     assert_eq!(tool.end_ms, Some(20));
     assert!(tool.error.is_none());
+}
+
+#[test]
+fn enriches_captured_turn_with_model_steps_after_restore() {
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("devin", "devin-fixture");
+    let request = send(
+        &mut *translator,
+        "UserPromptSubmit",
+        10,
+        json!({"prompt_id":"p","prompt":"Read a file","source":"user"}),
+    );
+    let turn = request.last().unwrap().row();
+    assert_eq!(turn.metadata.as_ref().unwrap()["prompt_source"], "user");
+    let tool = send(
+        &mut *translator,
+        "PreToolUse",
+        20,
+        json!({"prompt_id":"p","tool_name":"read","tool_use_id":"read:1"}),
+    );
+    let state = translator.save_state().unwrap();
+    let mut translator = registry.create("devin", "devin-fixture");
+    translator.restore_state(&state).unwrap();
+    let snapshot = json!({
+        "reason": "other",
+        "braintrust_atif": {
+            "schema_version": "ATIF-v1.7", "session_id": "devin-fixture",
+            "agent": {"version":"3000.16.16"},
+            "steps": [
+                {"source":"user","step_id":1,"message":"Read a file"},
+                {"source":"agent","step_id":2,"model_name":"model-a",
+                 "timestamp":"2026-12-08T16:54:12.552Z","message":"I'll read it.",
+                 "metrics":{"prompt_tokens":10,"completion_tokens":2,"cached_tokens":5},
+                 "tool_calls":[{"tool_call_id":"read:1","function_name":"read","arguments":{"path":"a.txt"}}],
+                 "observation":{"results":[{"source_call_id":"read:1","content":"file contents"}]}},
+                {"source":"agent","step_id":3,"model_name":"model-a","message":"Finished.",
+                 "metrics":{"completion_tokens":1}}
+            ]
+        }
+    });
+    let ops = send(&mut *translator, "SessionEnd", 30, snapshot.clone());
+    let models: Vec<_> = ops
+        .iter()
+        .map(SpanOp::row)
+        .filter(|row| row.span_type == SpanType::Llm)
+        .collect();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].parent_span_ids, [turn.span_id.as_str()]);
+    assert_eq!(
+        models[0].metrics,
+        Some(json!({
+            "prompt_tokens":10,"completion_tokens":2,"prompt_cached_tokens":5,"tokens":12
+        }))
+    );
+    assert_eq!(models[1].metrics, Some(json!({"completion_tokens":1})));
+    assert_eq!(models[0].start_ms, models[0].end_ms);
+    assert_eq!(
+        models[1].input.as_ref().unwrap()[2]["content"],
+        "file contents"
+    );
+    assert!(ops.iter().any(|op| {
+        let row = op.row();
+        row.span_id == tool[0].row().span_id
+            && row
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata["llm_span_id"] == models[0].span_id)
+    }));
+    assert_eq!(
+        ops.last().unwrap().row().metadata.as_ref().unwrap()["termination_reason"],
+        "other"
+    );
+    assert!(send(&mut *translator, "SessionEnd", 31, snapshot)
+        .iter()
+        .all(|op| op.row().span_type != SpanType::Llm));
 }

@@ -13,9 +13,12 @@ pub(super) struct HookEvent {
 #[derive(Deserialize)]
 #[serde(tag = "hook_event_name")]
 pub(super) enum HookKind {
-    SessionStart,
+    SessionStart {
+        source: Option<String>,
+    },
     UserPromptSubmit {
         prompt: String,
+        source: Option<String>,
     },
     PreToolUse(ToolCall),
     PostToolUse {
@@ -30,7 +33,10 @@ pub(super) enum HookKind {
     PostCompaction {
         summary: Option<String>,
     },
-    SessionEnd,
+    SessionEnd {
+        reason: Option<String>,
+        braintrust_atif: Option<super::atif::Atif>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -48,4 +54,5 @@ pub(super) struct ToolResponse {
     pub success: Option<bool>,
     pub output: Option<String>,
     pub error: Option<String>,
+    pub exit_code: Option<i64>,
 }

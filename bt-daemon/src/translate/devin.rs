@@ -1,3 +1,5 @@
+pub(crate) mod atif;
+mod atif_spans;
 mod hook_event;
 
 use self::hook_event::{HookEvent, HookKind, ToolCall, ToolResponse};
@@ -20,6 +22,8 @@ impl TranslatorFactory for Devin {
             turns: RecentMap::default(),
             started_spans: RecentSet::default(),
             finished_tools: RecentSet::default(),
+            observed_prompts: RecentMap::default(),
+            tool_turns: RecentMap::default(),
             open: BTreeMap::new(),
             incomplete: RecentSet::default(),
             last_ts_ms: None,
@@ -37,6 +41,10 @@ struct DevinTranslator {
     turns: RecentMap<String, bool>,
     started_spans: RecentSet<String>,
     finished_tools: RecentSet<String>,
+    #[serde(default)]
+    observed_prompts: RecentMap<String, Option<String>>,
+    #[serde(default)]
+    tool_turns: RecentMap<String, String>,
     #[serde(default, with = "super::state::rows")]
     open: BTreeMap<String, SpanRow>,
     #[serde(default)]
@@ -55,11 +63,11 @@ impl DevinTranslator {
         }
     }
 
-    fn extend_root(&mut self, end_ms: i64) -> SpanOp {
+    fn extend_root(&mut self, end_ms: i64) -> SpanRow {
         self.root_end_ms = Some(end_ms);
         let mut row = self.row(self.root.clone(), "Devin session".into());
         row.end_ms = Some(end_ms);
-        SpanOp::Merge(row)
+        row
     }
 
     fn turn(&self, span_id: String) -> SpanRow {
@@ -91,6 +99,10 @@ impl DevinTranslator {
         let mut row = self.child(span_id.clone(), tool.tool_name, turn);
         row.span_type = SpanType::Tool;
         row.input = tool.tool_input;
+        row.metadata = Some(json!({"tool_call_id": id}));
+        if let Some(turn) = turn {
+            self.tool_turns.insert(id, turn.to_owned());
+        }
 
         match response {
             None if self.started_spans.insert(span_id.clone()) => {
@@ -104,12 +116,36 @@ impl DevinTranslator {
             }
             Some(response) if self.finished_tools.insert(span_id.clone()) => {
                 row.end_ms = Some(ts);
-                row.output = response.output.map(Value::String);
-                // A successful exec hook result may still contain a nonzero shell
-                // exit code. Only report an error when Devin marks the tool failed.
-                if response.success == Some(false) {
-                    row.error = response.error.or_else(|| Some("Devin tool failed".into()));
+                let rendered_exit = (row.name == "exec")
+                    .then(|| response.output.as_deref().and_then(shell_exit_code))
+                    .flatten();
+                let exit_code = response.exit_code.or(rendered_exit);
+                if let Some(code) = exit_code {
+                    add_metadata(&mut row, "exit_code", json!(code));
+                    add_metadata(
+                        &mut row,
+                        "exit_code_source",
+                        json!(if response.exit_code.is_some() {
+                            "native"
+                        } else {
+                            "devin_shell_result"
+                        }),
+                    );
                 }
+                if response.success == Some(false) || exit_code.is_some_and(|code| code != 0) {
+                    row.error = response.error.or_else(|| {
+                        Some(exit_code.filter(|code| *code != 0).map_or_else(
+                            || "Devin tool failed".into(),
+                            |code| format!("Shell command exited with code {code}"),
+                        ))
+                    });
+                    add_metadata(&mut row, "tool_outcome", json!("error"));
+                } else if exit_code == Some(0)
+                    || (row.name != "exec" && response.success == Some(true))
+                {
+                    add_metadata(&mut row, "tool_outcome", json!("success"));
+                }
+                row.output = response.output.map(Value::String);
                 self.record_completion(&mut row);
                 Some(if self.started_spans.contains(&span_id) {
                     SpanOp::Merge(row)
@@ -138,7 +174,7 @@ impl DevinTranslator {
     fn record_completion(&mut self, row: &mut SpanRow) {
         self.open.remove(&row.span_id);
         if self.incomplete.remove(&row.span_id) {
-            row.metadata = Some(json!({"incomplete": false}));
+            add_metadata(row, "incomplete", json!(false));
         }
     }
 
@@ -174,6 +210,7 @@ impl DevinTranslator {
         row.end_ms = Some(ts);
         row.input = tool.tool_input;
         row.tags = Some(vec!["permission-request".into()]);
+        row.metadata = Some(json!({"tool_call_id": id}));
         Some(SpanOp::Insert(row))
     }
 }
@@ -202,10 +239,10 @@ impl AgentTranslator for DevinTranslator {
             ops.push(SpanOp::Insert(row));
             self.root_emitted = true;
         } else if self.root_end_ms.is_some_and(|end| ts > end)
-            && !matches!(kind, HookKind::SessionEnd)
+            && !matches!(kind, HookKind::SessionEnd { .. })
         {
             // Keep one root across resumes and extend its observed time range.
-            ops.push(self.extend_root(ts));
+            ops.push(SpanOp::Merge(self.extend_root(ts)));
         }
 
         let turn = prompt_id
@@ -215,13 +252,23 @@ impl AgentTranslator for DevinTranslator {
         if let Some(span_id) = &turn {
             let submitted = self.turns.get(span_id).copied();
             let prompt = match &kind {
-                HookKind::UserPromptSubmit { prompt } => Some(prompt),
+                HookKind::UserPromptSubmit { prompt, source } => Some((prompt, source)),
                 _ => None,
             };
             if submitted.is_none() || (submitted == Some(false) && prompt.is_some()) {
                 self.turns.insert(span_id.clone(), prompt.is_some());
                 let mut row = self.turn(span_id.clone());
-                if let Some(prompt) = prompt {
+                if let Some((prompt, source)) = prompt {
+                    let key = self.prompt_key(prompt);
+                    let turn = match self.observed_prompts.get(&key) {
+                        None => Some(span_id.clone()),
+                        Some(Some(id)) if id == span_id => Some(span_id.clone()),
+                        _ => None,
+                    };
+                    self.observed_prompts.insert(key, turn);
+                    if let Some(source) = source {
+                        add_metadata(&mut row, "prompt_source", json!(source));
+                    }
                     row.start_ms = Some(ts);
                     row.input = Some(json!([{"role": "user", "content": prompt}]));
                 }
@@ -261,12 +308,32 @@ impl AgentTranslator for DevinTranslator {
                 row.tags = Some(vec!["compaction".into()]);
                 Some(SpanOp::Insert(row))
             }
-            HookKind::SessionEnd => {
+            HookKind::SessionEnd {
+                reason,
+                braintrust_atif,
+            } => {
                 let end = self.last_ts_ms.unwrap_or(ts);
+                let mut row = self.extend_root(end);
+                if let Some(export) =
+                    braintrust_atif.filter(|export| export.session_id == ctx.session_id)
+                {
+                    if let Some(version) = &export.agent.version {
+                        add_metadata(&mut row, "devin_version", json!(version));
+                    }
+                    self.enrich_from_atif(&export, &mut ops);
+                }
                 ops.extend(self.close_unfinished(end));
-                Some(self.extend_root(end))
+                if let Some(reason) = reason {
+                    add_metadata(&mut row, "termination_reason", json!(reason));
+                }
+                Some(SpanOp::Merge(row))
             }
-            HookKind::SessionStart | HookKind::UserPromptSubmit { .. } | HookKind::Unknown => None,
+            HookKind::SessionStart { source } => source.map(|source| {
+                let mut row = self.row(self.root.clone(), String::new());
+                add_metadata(&mut row, "session_start_source", json!(source));
+                SpanOp::Merge(row)
+            }),
+            HookKind::UserPromptSubmit { .. } | HookKind::Unknown => None,
         };
         ops.extend(op);
         GitMetadataCache::shared().enrich_rows(cwd.as_deref(), &mut ops);
@@ -278,6 +345,22 @@ impl AgentTranslator for DevinTranslator {
             .last_ts_ms
             .map_or_else(Vec::new, |ts| self.close_unfinished(ts)))
     }
+}
+
+fn add_metadata(row: &mut SpanRow, key: &str, value: Value) {
+    let metadata = row.metadata.get_or_insert_with(|| json!({}));
+    metadata[key] = value;
+}
+
+fn shell_exit_code(output: &str) -> Option<i64> {
+    // Match the terminal trailer of Devin's shell response, never an exit-code
+    // string printed by the process in the body of its output.
+    let (header, body) = output.split_once('\n')?;
+    if !header.starts_with("Output from command in shell ") || !header.ends_with(':') {
+        return None;
+    }
+    let (_, trailer) = body.trim_end().rsplit_once("\n\n")?;
+    trailer.strip_prefix("Exit code: ")?.parse().ok()
 }
 
 #[cfg(test)]

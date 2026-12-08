@@ -16,7 +16,7 @@ mod codex;
 pub(crate) mod cursor;
 mod debug;
 mod decode;
-mod devin;
+pub(crate) mod devin;
 mod git;
 mod grok;
 mod muse;
