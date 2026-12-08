@@ -155,7 +155,7 @@ struct BraintrustSink {
     attachment_uploads: Option<AttachmentUploads>,
     /// Live span handles keyed by deterministic span id, so a later op (e.g.
     /// setting `end`) merges onto the same row the SDK already knows.
-    open: HashMap<String, SpanHandle<BraintrustClient>>,
+    open: HashMap<String, SpanHandle>,
     /// Roots marked by translators as provisional, keyed by their local span
     /// id. Each is exported only once direct descendant work arrives.
     pending_roots: HashMap<String, Vec<SpanOp>>,
@@ -732,39 +732,33 @@ fn ms_to_secs(ms: i64) -> f64 {
 }
 
 fn build_log(row: &SpanRow, source: &str, is_merge: bool) -> anyhow::Result<SpanLog> {
-    let mut builder = SpanLog::builder();
-    if let Some(origin) = &row.origin {
-        // Translation supplies the immutable birth snapshot on every span op.
-        // Explicit null prevents SDK version defaults on spans with unknown
-        // plugin versions, including stateless merges after close or recovery.
-        builder = builder.context(json!({
-            "span_origin": {
+    // Preserve the birth snapshot, including null versions; omit context when absent.
+    let context = row.origin.as_ref().map(|origin| {
+        serde_json::Map::from_iter([(
+            "span_origin".into(),
+            json!({
                 "name": format!("braintrust.plugin.{source}"),
                 "version": origin.plugin_version,
                 "bt": { "version": origin.bt_version },
                 (source): { "version": origin.source_version },
                 "instrumentation": { "name": "braintrust-plugin" },
-            },
-        }));
-    } else if is_merge {
-        // An update without a saved snapshot must leave existing provenance
-        // untouched, not replace legacy plugin attribution with SDK defaults.
-        builder = builder.skip_span_origin();
-    }
-
-    // The span's display name is carried on the log event, not the builder.
-    // An empty name means "unchanged" (many merge ops use `..Default::default()`
-    // and don't rename the span) — omitting `.name()` avoids overwriting the
-    // already-set name with an empty string on merge.
-    if !row.name.is_empty() {
-        builder = builder.name(row.name.clone());
-    }
-    if let Some(input) = &row.input {
-        builder = builder.input(input.clone());
-    }
-    if let Some(output) = &row.output {
-        builder = builder.output(output.clone());
-    }
+            }),
+        )])
+    });
+    // A merge without a snapshot must not replace existing provenance with SDK defaults.
+    // Empty names leave the existing span name unchanged.
+    let mut builder = SpanLog::builder()
+        .maybe_context(context.map(Some))
+        .maybe_skip_span_origin((row.origin.is_none() && is_merge).then_some(()))
+        .maybe_name((!row.name.is_empty()).then(|| row.name.clone()))
+        .maybe_input(row.input.clone())
+        .maybe_output(row.output.clone())
+        .maybe_error(
+            row.error
+                .as_ref()
+                .map(|err| Value::String(err.clone()))
+                .or_else(|| row.clear_error.then_some(Value::Null)),
+        );
     let mut metadata = row
         .metadata
         .as_ref()
@@ -791,19 +785,12 @@ fn build_log(row: &SpanRow, source: &str, is_merge: bool) -> anyhow::Result<Span
     if !metrics.is_empty() {
         builder = builder.metrics(metrics);
     }
-    if let Some(err) = &row.error {
-        builder = builder.error(Value::String(err.clone()));
-    } else if row.clear_error {
-        builder = builder.error(Value::Null);
-    }
     if let Some(tags) = &row.tags {
         if !tags.is_empty() {
             builder = builder.tags(tags.clone());
         }
     }
-    builder
-        .build()
-        .map_err(|e| anyhow::anyhow!("span log build failed: {e}"))
+    Ok(builder.build())
 }
 
 #[derive(Default)]
