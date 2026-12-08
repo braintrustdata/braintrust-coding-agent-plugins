@@ -13,7 +13,6 @@ the Braintrust VS Code extension for Grok Build desktop.
 - A [Braintrust account](https://braintrust.dev)
 - [Grok Build desktop](https://docs.grok.com/build/agents-window) or Cursor (desktop or legacy CLI)
 - The [Braintrust CLI](https://docs.braintrust.dev/reference/cli/quickstart)
-- A Braintrust API key to use the MCP server
 
 ## Install from the marketplace
 
@@ -22,9 +21,24 @@ Use `/add-plugin` and search for **Braintrust**, or install from the
 Braintrust MCP server and tracing hooks. For tracing, install and authenticate
 the `bt` CLI, then run `bt trace install grok-build-desktop --project my-coding-agent`.
 
-The Braintrust MCP server uses `https://api.braintrust.dev/mcp`. Configure its
-`BRAINTRUST_API_KEY` variable in Cursor's plugin settings. MCP access and tracing
-use separate authentication: `bt login` authenticates the tracing CLI.
+The Braintrust MCP server uses `https://api.braintrust.dev/mcp`. The first time
+you use it, the app prompts you to authorize Braintrust with OAuth. MCP access and
+tracing use separate authentication: `bt login` authenticates the tracing CLI.
+
+### Breaking change: the plugin no longer uses an API key
+
+The plugin no longer has a `BRAINTRUST_API_KEY` setting, and its MCP server no
+longer sends an `Authorization` header. An API key saved in the plugin settings
+is ignored after you update. Reload the window and authorize Braintrust when
+prompted.
+
+The plugin previously sent `Authorization: Bearer ${BRAINTRUST_API_KEY}` even
+when the key was unset. Cursor then treated the server as already authenticated
+and did not fall back to OAuth, so the connection failed.
+
+To keep using an API key, turn off the plugin's Braintrust MCP server and
+configure the server manually as described in
+[Connect to MCP in Cursor](#connect-to-mcp-in-cursor).
 
 The VS Code extension for Grok Build desktop reads `BRAINTRUST_API_KEY` from the app's
 environment. Use either the extension or the plugin for MCP to avoid registering
@@ -33,14 +47,15 @@ Braintrust twice.
 ## Connect to MCP in Cursor
 
 If you previously installed the Braintrust extension in Cursor's Extensions panel,
-use the **Braintrust Marketplace plugin** and set `BRAINTRUST_API_KEY` in its plugin
-settings. Cursor can drop the API key from connections registered by the extension.
+use the **Braintrust Marketplace plugin** and authorize Braintrust with OAuth.
+Cursor can drop the API key from connections registered by the extension.
 You can disable the extension in Cursor after switching.
 
-For a custom endpoint or a manually configured connection, add a Braintrust server in
-Cursor's MCP settings. For API-key authentication, use this entry in `mcp.json` and
-make sure `BRAINTRUST_API_KEY` is available in Cursor's environment. Replace the URL
-if you use a different Braintrust deployment.
+For API-key authentication or a custom endpoint, add a Braintrust server in
+Cursor's MCP settings instead of using the plugin's server. For API-key
+authentication, use this entry in `mcp.json` and make sure `BRAINTRUST_API_KEY`
+is available in Cursor's environment. Replace the URL if you use a different
+Braintrust deployment, and omit `headers` to authorize with OAuth.
 
 ```json
 {
@@ -91,7 +106,7 @@ Reload the desktop window after setup. Tracing uses the user hooks even when
 local plugin imports are unavailable. Configure MCP separately using one of the setup options above.
 
 Use `--profile` or `--org` to select a different Braintrust account or
-organization. To use MCP, configure `BRAINTRUST_API_KEY` in Cursor's plugin settings.
+organization.
 
 ## Data handling
 
