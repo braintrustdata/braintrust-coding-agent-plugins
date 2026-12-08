@@ -8,6 +8,14 @@ assistant replies, tool inputs and results, and permission requests.
 The experimental setup below targets macOS and Linux. You need a signed-in
 Devin CLI and a `bt` build that includes this daemon's Devin translator. Authenticate `bt` with your usual Braintrust account.
 
+### Enable Devin CLI plugins
+
+For plugin installation, including `--local`, ask a Devin admin to turn on
+**Devin CLI plugins** under **Settings → Enterprise → Devin Desktop**. If your
+enterprise uses organization overrides, the effective setting comes from your
+primary billing organization. Allow up to 15 minutes after a settings change
+before retrying the install. [Devin admin controls](https://docs.devin.ai/desktop/controls.md#features) · [Organization overrides](https://docs.devin.ai/enterprise/local/controls.md#which-organizations-controls-apply-to-a-user)
+
 From this repository, build and link the local plugin:
 
 ```bash
@@ -30,10 +38,10 @@ To opt a Git repository into tracing, set these fields in its root
 }
 ```
 
-If your Devin organization disables plugins, you can register the same hooks in
-the repository. For a new hook configuration, copy the built plugin's
-`hooks.json` to `.devin/hooks.v1.json`. If that file already exists, add the
-Braintrust command to your existing event groups.
+If your Devin organization disables plugins but permits repository hooks,
+you can configure the hooks directly. For a new hook configuration, copy the
+built plugin's `hooks.json` to `.devin/hooks.v1.json`. If that file already exists,
+add the Braintrust command to your existing event groups.
 
 Start a new local `devin` session in that repository. Set
 `"trace_to_braintrust": false` to disable capture for the repository, or run
