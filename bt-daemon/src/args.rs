@@ -274,6 +274,7 @@ impl RunSource {
             Self::Claude => agents::Claude.identity(),
             Self::OpenCode => agents::OpenCode.identity(),
             Self::Pi => agents::Pi.identity(),
+            Self::Devin => agents::Devin.identity(),
         }
     }
 }
@@ -358,6 +359,7 @@ pub enum RunSource {
     #[value(name = "opencode", alias = "open-code")]
     OpenCode,
     Pi,
+    Devin,
 }
 
 #[cfg(test)]

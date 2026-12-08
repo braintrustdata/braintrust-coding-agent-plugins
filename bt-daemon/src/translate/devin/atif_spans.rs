@@ -5,7 +5,7 @@ use super::{
 };
 use crate::ids;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 const MAX_INPUT_BYTES: usize = 128 * 1024;
 
@@ -15,6 +15,23 @@ impl DevinTranslator {
     }
 
     pub(super) fn enrich_from_atif(&mut self, export: &Atif, ops: &mut Vec<SpanOp>) {
+        self.enrich_atif(
+            export,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            ops,
+        );
+    }
+
+    pub(super) fn enrich_atif(
+        &mut self,
+        export: &Atif,
+        turns: &BTreeMap<u64, String>,
+        models: &BTreeMap<u64, String>,
+        native_model_turns: &BTreeSet<String>,
+        ops: &mut Vec<SpanOp>,
+    ) {
         let mut counts = HashMap::new();
         for user in export
             .steps
@@ -39,15 +56,126 @@ impl DevinTranslator {
                 continue;
             };
             let unique_prompt = counts.get(prompt) == Some(&1);
-            if let Some(turn) = self.export_turn(prompt, unique_prompt, &replies) {
+            let timed_turn = || {
+                let at = user.timestamp?.timestamp_millis();
+                let key = self.prompt_key(prompt);
+                let mut candidates = self.observed_turns.iter().filter(|(_, seen)| {
+                    seen.prompt_key == key
+                        && super::telemetry_spans::near_hook(at, seen.timestamp_ms)
+                });
+                let (turn, seen) = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                let same_window = export
+                    .steps
+                    .iter()
+                    .filter(|step| {
+                        step.source == Source::User
+                            && step.message.as_deref() == Some(prompt)
+                            && step.timestamp.is_some_and(|ts| {
+                                super::telemetry_spans::near_hook(
+                                    ts.timestamp_millis(),
+                                    seen.timestamp_ms,
+                                )
+                            })
+                    })
+                    .count();
+                (same_window == 1).then(|| turn.clone())
+            };
+            if let Some(turn) = turns
+                .get(&user.step_id)
+                .cloned()
+                .or_else(|| self.export_turn(prompt, unique_prompt, &replies))
+                .or_else(timed_turn)
+            {
                 if let Some(at) = user.timestamp {
                     let mut row = self.turn(turn.clone());
                     row.start_ms = Some(at.timestamp_millis());
-                    row.metadata = Some(json!({"timing_source": "atif_user_step_timestamp"}));
+                    if self.open.contains_key(&turn) || self.incomplete.contains(&turn) {
+                        if let Some(reply) = replies.last() {
+                            row.output = reply
+                                .message
+                                .as_ref()
+                                .map(|message| json!([{"role":"assistant","content":message}]));
+                            row.end_ms = reply.timestamp.map(|ts| ts.timestamp_millis());
+                            if row.end_ms.is_some() {
+                                self.record_completion(&mut row);
+                            }
+                        }
+                    }
+                    add_metadata(&mut row, "timing_source", json!("atif_user_step_timestamp"));
                     ops.push(SpanOp::Merge(row));
                 }
-                self.emit_atif_replies(&turn, prompt, replies, ops);
+                self.emit_atif_replies(
+                    &turn,
+                    prompt,
+                    replies,
+                    models,
+                    native_model_turns.contains(&turn),
+                    ops,
+                );
             }
+        }
+    }
+
+    pub(super) fn recover_unobserved_turns(
+        &mut self,
+        export: &Atif,
+        started_ms: i64,
+        turns: &mut BTreeMap<u64, String>,
+        ops: &mut Vec<SpanOp>,
+    ) {
+        let mut steps = export.steps.iter().peekable();
+        while let Some(user) = steps.next() {
+            if user.source != Source::User {
+                continue;
+            }
+            let mut replies = Vec::new();
+            while steps.peek().is_some_and(|step| step.source != Source::User) {
+                replies.extend(steps.next().filter(|step| step.source == Source::Agent));
+            }
+            let (Some(at), Some(prompt)) = (
+                user.timestamp.map(|ts| ts.timestamp_millis()),
+                user.message.as_deref(),
+            ) else {
+                continue;
+            };
+            if at < started_ms || turns.contains_key(&user.step_id) {
+                continue;
+            }
+            let key = self.prompt_key(prompt);
+            if self.export_turn(prompt, false, &replies).is_some()
+                || self.observed_prompts.get(&key).is_some()
+                || self
+                    .observed_turns
+                    .iter()
+                    .any(|(_, seen)| super::telemetry_spans::near_hook(at, seen.timestamp_ms))
+            {
+                continue;
+            }
+            let id = ids::span_id(&self.namespace, &format!("atif-turn:{}:{at}", user.step_id));
+            turns.insert(user.step_id, id.clone());
+            if self.turns.get(&id).is_some() {
+                continue;
+            }
+            self.turns.insert(id.clone(), true);
+            let mut row = self.turn(id);
+            self.turn_count += 1;
+            row.name = format!("Turn {}", self.turn_count);
+            row.is_turn = true;
+            row.start_ms = Some(at);
+            row.input = Some(json!([{"role":"user","content":prompt}]));
+            if let Some(reply) = replies.last() {
+                row.output = reply
+                    .message
+                    .as_ref()
+                    .map(|message| json!([{"role":"assistant","content":message}]));
+                row.end_ms = reply.timestamp.map(|ts| ts.timestamp_millis());
+            }
+            add_metadata(&mut row, "turn_number", json!(self.turn_count));
+            add_metadata(&mut row, "recovered_from_atif", json!(true));
+            ops.push(SpanOp::Insert(row));
         }
     }
 
@@ -72,6 +200,8 @@ impl DevinTranslator {
         turn: &str,
         prompt: &str,
         replies: Vec<&Step>,
+        models: &BTreeMap<u64, String>,
+        has_native_models: bool,
         ops: &mut Vec<SpanOp>,
     ) {
         let mut history = VecDeque::new();
@@ -92,37 +222,17 @@ impl DevinTranslator {
         let mut input_truncated = push(json!({"role":"user","content":prompt}), &mut history);
         for (index, step) in replies.into_iter().enumerate() {
             let metrics = step.metrics.as_ref().and_then(|usage| usage.span_metrics());
-            if step.model_name.is_none() && metrics.is_none() {
-                continue;
-            }
-            let span_id = ids::span_id(&self.namespace, &format!("atif-model:{turn}:{index}"));
-            let new_step = self.started_spans.insert(span_id.clone());
-            let name = step
-                .model_name
-                .clone()
-                .unwrap_or_else(|| "Devin model".into());
-            let mut row = self.child(span_id.clone(), name, Some(turn));
-            row.span_type = SpanType::Llm;
-            row.metrics = metrics;
-            // ATIF reports a point on the timeline but no model call duration.
-            row.start_ms = step.timestamp.map(|at| at.timestamp_millis());
-            row.end_ms = row.start_ms;
-            row.input = Some(Value::Array(
-                history.iter().map(|(_, message)| message.clone()).collect(),
-            ));
-            row.metadata = Some(json!({
-                "source": "devin_atif",
-                "atif_step_id": step.step_id,
-                "input_reconstructed": true,
-                "input_scope": "atif_turn",
-                "input_truncated": input_truncated,
-            }));
-            if let Some(model) = &step.model_name {
-                add_metadata(&mut row, "model", json!(model));
-            }
-            if row.start_ms.is_some() {
-                add_metadata(&mut row, "timing_source", json!("atif_step_timestamp"));
-            }
+            let native_id = models.get(&step.step_id);
+            let llm_span_id = if let Some(id) = native_id {
+                Some(id.clone())
+            } else if !has_native_models && (step.model_name.is_some() || metrics.is_some()) {
+                Some(ids::span_id(
+                    &self.namespace,
+                    &format!("atif-model:{turn}:{index}"),
+                ))
+            } else {
+                None
+            };
             let mut message = json!({"role": "assistant", "content": step.message});
             if !step.tool_calls.is_empty() {
                 let calls: Vec<Value> = step
@@ -132,9 +242,42 @@ impl DevinTranslator {
                     .collect();
                 message["tool_calls"] = json!(calls);
             }
-            row.output = Some(json!([message]));
-            if new_step {
-                ops.push(SpanOp::Insert(row));
+            if let Some(span_id) = &llm_span_id {
+                let new_step = self.started_spans.insert(span_id.clone());
+                let name = step
+                    .model_name
+                    .clone()
+                    .unwrap_or_else(|| "Devin model".into());
+                let mut row = self.child(span_id.clone(), name, Some(turn));
+                row.span_type = SpanType::Llm;
+                row.metrics = metrics;
+                if native_id.is_none() {
+                    // ATIF supplies one timestamp, without a duration.
+                    row.start_ms = step.timestamp.map(|at| at.timestamp_millis());
+                    row.end_ms = row.start_ms;
+                    if row.start_ms.is_some() {
+                        add_metadata(&mut row, "timing_source", json!("atif_step_timestamp"));
+                    }
+                }
+                row.input = Some(Value::Array(
+                    history.iter().map(|(_, message)| message.clone()).collect(),
+                ));
+                for (key, value) in [
+                    ("source", json!("devin_atif")),
+                    ("atif_step_id", json!(step.step_id)),
+                    ("input_reconstructed", json!(true)),
+                    ("input_scope", json!("atif_turn")),
+                    ("input_truncated", json!(input_truncated)),
+                ] {
+                    add_metadata(&mut row, key, value);
+                }
+                if let Some(model) = &step.model_name {
+                    add_metadata(&mut row, "model", json!(model));
+                }
+                row.output = Some(json!([message]));
+                if new_step {
+                    ops.push(SpanOp::Insert(row));
+                }
             }
             input_truncated = push(message, &mut history);
             if let Some(observation) = &step.observation {
@@ -148,22 +291,54 @@ impl DevinTranslator {
                 }
             }
 
-            if !new_step {
-                continue;
-            }
             for call in &step.tool_calls {
                 if self
                     .tool_turns
                     .get(&call.tool_call_id)
-                    .is_some_and(|owner| owner == turn)
+                    .is_some_and(|owner| owner != turn)
                 {
-                    let tool_id =
-                        ids::span_id(&self.namespace, &format!("tool:{}", call.tool_call_id));
-                    let mut tool = self.child(tool_id, String::new(), Some(turn));
-                    tool.span_type = SpanType::Tool;
-                    tool.metadata = Some(json!({"llm_span_id": span_id}));
-                    ops.push(SpanOp::Merge(tool));
+                    continue;
                 }
+                if call.tool_call_id.is_empty() {
+                    continue;
+                }
+                self.tool_turns
+                    .insert(call.tool_call_id.clone(), turn.to_owned());
+                let tool_id = ids::span_id(&self.namespace, &format!("tool:{}", call.tool_call_id));
+                let mut tool = self.child(tool_id, call.function_name.clone(), Some(turn));
+                if self.started_spans.contains(&tool.span_id)
+                    || self.finished_tools.contains(&tool.span_id)
+                {
+                    tool.parent_span_ids.clear();
+                }
+                tool.span_type = SpanType::Tool;
+                add_metadata(&mut tool, "tool_call_id", json!(call.tool_call_id));
+                if let Some(id) = &llm_span_id {
+                    add_metadata(&mut tool, "llm_span_id", json!(id));
+                }
+                if !self.finished_tools.contains(&tool.span_id) {
+                    tool.input = Some(call.arguments.clone());
+                    if let Some(output) = step.observation.as_ref().and_then(|observation| {
+                        observation.results.iter().find_map(|result| {
+                            (result.source_call_id.as_deref() == Some(&call.tool_call_id))
+                                .then_some(result.content.as_ref())
+                                .flatten()
+                        })
+                    }) {
+                        tool.output = Some(json!(output));
+                        self.record_completion(&mut tool);
+                    }
+                    add_metadata(&mut tool, "recovered_from_atif", json!(true));
+                }
+                ops.push(
+                    if self.finished_tools.contains(&tool.span_id)
+                        || !self.started_spans.insert(tool.span_id.clone())
+                    {
+                        SpanOp::Merge(tool)
+                    } else {
+                        SpanOp::Insert(tool)
+                    },
+                );
             }
         }
     }

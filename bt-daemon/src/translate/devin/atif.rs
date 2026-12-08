@@ -10,9 +10,9 @@ use tokio::io::AsyncReadExt;
 const MAX_EXPORT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct Atif {
+pub(crate) struct Atif {
     schema_version: String,
-    pub(super) session_id: String,
+    pub(crate) session_id: String,
     pub(super) agent: Agent,
     pub(super) steps: Vec<Step>,
 }
@@ -63,9 +63,9 @@ pub(super) enum Source {
 #[derive(Deserialize, Serialize)]
 pub(super) struct ToolCall {
     pub(super) tool_call_id: String,
-    function_name: String,
+    pub(super) function_name: String,
     // Each tool defines its own argument schema.
-    arguments: Value,
+    pub(super) arguments: Value,
 }
 
 impl ToolCall {
@@ -122,6 +122,15 @@ impl Usage {
 }
 
 pub(crate) async fn snapshot(path: &Path, session_id: &str) -> anyhow::Result<Option<Value>> {
+    let Some(export) = read(path).await? else {
+        return Ok(None);
+    };
+    Ok((export.session_id == session_id)
+        .then(|| serde_json::to_value(export))
+        .transpose()?)
+}
+
+pub(crate) async fn read(path: &Path) -> anyhow::Result<Option<Atif>> {
     let file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -140,13 +149,13 @@ pub(crate) async fn snapshot(path: &Path, session_id: &str) -> anyhow::Result<Op
         "ATIF export exceeds capture limit"
     );
     let mut export: Atif = serde_json::from_slice(&bytes).context("invalid Devin ATIF export")?;
-    if export.session_id != session_id || export.schema_version != "ATIF-v1.7" {
+    if export.schema_version != "ATIF-v1.7" {
         return Ok(None);
     }
     // System prompts, tool schemas, reasoning, and vendor-specific extras are
     // outside this projection and must never enter the hook journal.
     export.steps.retain(|step| step.source != Source::Other);
-    Ok(Some(serde_json::to_value(export)?))
+    Ok(Some(export))
 }
 
 #[cfg(test)]

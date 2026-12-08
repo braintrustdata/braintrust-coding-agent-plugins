@@ -47,7 +47,29 @@ Start a new local `devin` session in that repository. Set
 `"trace_to_braintrust": false` to disable capture for the repository, or run
 `devin plugins remove braintrust-trace-devin --local` to unlink the plugin.
 
-## Model data
+## Capture a local run with model timing and approvals
+
+With a `bt` build that includes Devin managed runs, sign in to Devin CLI
+(tested with `3000.16.16`), choose your Braintrust project, and run:
+
+```bash
+BRAINTRUST_PROJECT="My project" bt trace run devin -- --print "Summarize this repository"
+```
+
+Managed runs use temporary configuration and command hooks. This path requires
+Devin to permit those hooks in the workspace. It does not require a plugin
+installation. On exit, Braintrust adds the model request IDs, durations and
+reported usage, tool decisions, and child-agent relationships the CLI reports.
+It also uses Devin's completed ATIF export to recover missing tool data and
+turns where the records can be matched reliably.
+
+Managed runs route Devin's local OpenTelemetry logs to a private loopback
+listener for the invocation. They use the local, in-process CLI and manage the
+export path. For model calls without a verified match to the ATIF export,
+Braintrust shows the usage supplied by telemetry. Devin ACUs appear as metadata
+and are kept separate from dollar cost and token counts.
+
+## Model data from direct Devin launches
 
 For local sessions, opt in to Devin's ATIF export by giving both Devin and the
 Braintrust hook the same private, invocation-specific path.
@@ -77,10 +99,13 @@ prompt source, shutdown reason, and native tool call IDs when present. For
 shell calls, it reads the exit code from Devin's formatted result when a typed
 exit code is absent.
 
-Full-fidelity tracing still needs paired native model request boundaries and
-request data, structured tool and permission outcomes, and parent IDs and
-lifecycle events for subagents. In a Devin CLI `3000.16.16` probe, a child file
-read shared its parent turn ID, and the ATIF export included the spawn call
-only. The local export supplies version and model usage when available.
+When Devin provides a complete shell-output file, Braintrust captures it as a
+text attachment and keeps the tool's preview inline. Capture is bounded to
+4 MiB per output on macOS and Linux.
+
+Devin reports model responses and partial timing and usage through its local
+telemetry. Capturing the exact provider request and reliably joining every
+multi-turn hook, ATIF and telemetry record would require additional fields from
+Devin. [Devin CLI telemetry](https://docs.devin.ai/cli/reference/otel)
 
 [Devin lifecycle hooks](https://docs.devin.ai/cli/extensibility/hooks/lifecycle-hooks.md)

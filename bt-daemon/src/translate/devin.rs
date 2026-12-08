@@ -1,6 +1,9 @@
 pub(crate) mod atif;
 mod atif_spans;
 mod hook_event;
+pub(crate) mod overflow;
+pub(crate) mod telemetry;
+mod telemetry_spans;
 
 use self::hook_event::{HookEvent, HookKind, ToolCall, ToolResponse};
 use super::decode::decode;
@@ -25,6 +28,8 @@ impl TranslatorFactory for Devin {
             finished_tools: RecentSet::default(),
             observed_prompts: RecentMap::default(),
             tool_turns: RecentMap::default(),
+            observed_turns: RecentMap::default(),
+            managed_captures: RecentSet::default(),
             open: BTreeMap::new(),
             incomplete: RecentSet::default(),
             last_ts_ms: None,
@@ -48,6 +53,10 @@ struct DevinTranslator {
     observed_prompts: RecentMap<String, Option<String>>,
     #[serde(default)]
     tool_turns: RecentMap<String, String>,
+    #[serde(default)]
+    observed_turns: RecentMap<String, telemetry_spans::HookTurn>,
+    #[serde(default)]
+    managed_captures: RecentSet<String>,
     #[serde(default, with = "super::state::rows")]
     open: BTreeMap<String, SpanRow>,
     #[serde(default)]
@@ -93,6 +102,7 @@ impl DevinTranslator {
         &mut self,
         tool: ToolCall,
         response: Option<ToolResponse>,
+        overflow: Option<overflow::Overflow>,
         turn: Option<&str>,
         ts: i64,
     ) -> Option<SpanOp> {
@@ -148,6 +158,13 @@ impl DevinTranslator {
                     add_metadata(&mut row, "tool_outcome", json!("success"));
                 }
                 row.output = response.output.map(Value::String);
+                if let Some(file) = overflow.and_then(overflow::Overflow::attachment) {
+                    row.output = Some(json!({"preview": row.output, "full_output": {
+                        "type":"_bt_attachment", "digest":file.digest,
+                        "filename":file.filename, "content_type":file.content_type
+                    }}));
+                    row.attachments.push(file);
+                }
                 self.record_completion(&mut row);
                 Some(if self.started_spans.contains(&span_id) {
                     SpanOp::Merge(row)
@@ -199,6 +216,9 @@ impl DevinTranslator {
         ts: i64,
     ) -> Option<SpanOp> {
         let id = tool.tool_use_id.filter(|id| !id.is_empty())?;
+        if let Some(turn) = turn {
+            self.tool_turns.insert(id.clone(), turn.to_owned());
+        }
         let span_id = ids::span_id(&self.namespace, &format!("permission:{id}"));
         if !self.started_spans.insert(span_id.clone()) {
             return None;
@@ -219,6 +239,10 @@ impl DevinTranslator {
 
 impl AgentTranslator for DevinTranslator {
     fn handle(&mut self, event: &Envelope, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
+        if event.event == telemetry::EVENT {
+            let capture = decode("devin", &event.event, &event.payload)?;
+            return Ok(self.managed_capture(capture, ctx));
+        }
         let HookEvent {
             prompt_id,
             cwd,
@@ -262,6 +286,14 @@ impl AgentTranslator for DevinTranslator {
                 let mut row = self.turn(span_id.clone());
                 if let Some((prompt, source)) = prompt {
                     let key = self.prompt_key(prompt);
+                    self.observed_turns.insert(
+                        span_id.clone(),
+                        telemetry_spans::HookTurn {
+                            invocation: event.managed_run_id.clone(),
+                            timestamp_ms: ts,
+                            prompt_key: key.clone(),
+                        },
+                    );
                     let turn = match self.observed_prompts.get(&key) {
                         None => Some(span_id.clone()),
                         Some(Some(id)) if id == span_id => Some(span_id.clone()),
@@ -288,11 +320,18 @@ impl AgentTranslator for DevinTranslator {
         }
 
         let op = match kind {
-            HookKind::PreToolUse(tool) => self.record_tool(tool, None, turn.as_deref(), ts),
+            HookKind::PreToolUse(tool) => self.record_tool(tool, None, None, turn.as_deref(), ts),
             HookKind::PostToolUse {
                 tool,
                 tool_response,
-            } => self.record_tool(tool, Some(tool_response), turn.as_deref(), ts),
+                braintrust_overflow,
+            } => self.record_tool(
+                tool,
+                Some(tool_response),
+                braintrust_overflow,
+                turn.as_deref(),
+                ts,
+            ),
             HookKind::PermissionRequest(tool) => self.permission_request(tool, turn.as_deref(), ts),
             HookKind::Stop {
                 last_assistant_message,

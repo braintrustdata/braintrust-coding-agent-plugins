@@ -18,6 +18,7 @@ impl Agent for Devin {
 
 impl Register for Devin {
     fn register(self: Arc<Self>, registrar: &mut Registrar) {
+        registrar.run.insert(self.clone());
         registrar.translate.insert(self);
     }
 }

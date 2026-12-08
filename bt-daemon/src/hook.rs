@@ -287,11 +287,18 @@ async fn capture_hook(
         crate::muse::images::enrich(&mut payload);
     }
 
+    if args.source == "devin" && event == "PostToolUse" {
+        crate::translate::devin::overflow::capture(&mut payload);
+    }
+
     if args.source == "devin" && event == "SessionEnd" {
         if let Some(object) = payload.as_object_mut() {
             // Only accept snapshots read from the explicitly configured export.
             object.remove("braintrust_atif");
-            if let Some(path) = crate::env::var_os("BRAINTRUST_DEVIN_ATIF_PATH") {
+            if let Some(path) = (!args.managed_run_hook)
+                .then(|| crate::env::var_os("BRAINTRUST_DEVIN_ATIF_PATH"))
+                .flatten()
+            {
                 match crate::translate::devin::atif::snapshot(
                     std::path::Path::new(&path),
                     &session_id,

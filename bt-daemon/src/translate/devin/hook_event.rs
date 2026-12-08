@@ -25,6 +25,7 @@ pub(super) enum HookKind {
         #[serde(flatten)]
         tool: ToolCall,
         tool_response: ToolResponse,
+        braintrust_overflow: Option<super::overflow::Overflow>,
     },
     PermissionRequest(ToolCall),
     Stop {

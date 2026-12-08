@@ -347,3 +347,135 @@ fn enriches_captured_turn_with_model_steps_after_restore() {
         .iter()
         .all(|op| op.row().span_type != SpanType::Llm));
 }
+
+#[test]
+fn managed_capture_combines_native_timing_with_atif_usage_and_reparents_hook_tools() {
+    let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+    let turn = send(
+        &mut *translator,
+        "UserPromptSubmit",
+        1_050,
+        json!({"prompt_id":"hook-prompt","prompt":"Read the file"}),
+    )[1]
+    .row()
+    .span_id
+    .clone();
+    let tool = send(
+        &mut *translator,
+        "PreToolUse",
+        1_400,
+        json!({"prompt_id":"hook-prompt","tool_name":"read","tool_use_id":"child-read"}),
+    )[0]
+    .row()
+    .span_id
+    .clone();
+    let snapshot = json!({"invocation":"invocation","records":[
+        {"event.name":"user_prompt","event.sequence":1,"session.id":"account:devin-fixture","user.id":"account","prompt.id":"native-prompt","timestamp_ms":1000},
+        {"event.name":"api_request","event.sequence":2,"session.id":"devin-fixture","prompt.id":"native-prompt","request_id":"request-main","model":"swe","timestamp_ms":1300,"duration_ms":299,"usage.acu":0.25},
+        {"event.name":"api_request","event.sequence":3,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","request_id":"request-child","model":"child-model","timestamp_ms":1400,"duration_ms":50,"output_tokens":2},
+        {"event.name":"tool_decision","event.sequence":4,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","tool_name":"read","tool_use_id":"child-read","decision":"accept","source":"config","timestamp_ms":1405},
+        {"event.name":"tool_result","event.sequence":5,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","tool_name":"read","tool_use_id":"child-read","success":true,"timestamp_ms":1450,"duration_ms":40,"tool_output":"contents"}
+    ],"atif":{"schema_version":"ATIF-v1.7","session_id":"devin-fixture","agent":{},"steps":[
+        {"step_id":1,"source":"user","timestamp":"1970-01-01T00:00:01.000Z","message":"Read the file"},
+        {"step_id":2,"source":"agent","timestamp":"1970-01-01T00:00:01.001Z","model_name":"swe","metrics":{"prompt_tokens":7,"completion_tokens":3},"tool_calls":[
+            {"tool_call_id":"spawn","function_name":"run_subagent","arguments":{}}
+        ],"observation":{"results":[{"source_call_id":"spawn","content":"report"}]}}
+    ]}});
+    let ops = send(&mut *translator, super::telemetry::EVENT, 1_600, snapshot);
+    let rows: Vec<_> = ops.iter().map(SpanOp::row).collect();
+    let models: Vec<_> = rows
+        .iter()
+        .filter(|row| row.span_type == SpanType::Llm)
+        .collect();
+    let root_model = models
+        .iter()
+        .find(|row| {
+            row.metadata
+                .as_ref()
+                .is_some_and(|m| m["request_id"] == "request-main")
+        })
+        .unwrap();
+    assert_eq!(root_model.start_ms, Some(1001));
+    assert_eq!(root_model.end_ms, Some(1300));
+    assert_eq!(root_model.metadata.as_ref().unwrap()["devin_acu"], 0.25);
+    assert!(models.iter().any(|row| row.span_id == root_model.span_id
+        && row
+            .metrics
+            .as_ref()
+            .is_some_and(|m| m["prompt_tokens"] == 7)));
+    let child = rows
+        .iter()
+        .find(|row| row.name == "Devin subagent")
+        .unwrap();
+    assert_eq!(child.parent_span_ids, [turn.as_str()]);
+    assert!(rows.iter().any(|row| row.span_id == tool
+        && row.parent_span_ids == [child.span_id.as_str()]
+        && row.output == Some(json!("contents"))));
+    assert!(rows.iter().any(|row| row
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m["decision"] == "accept" && m["decision_source"] == "config")));
+    assert!(rows
+        .iter()
+        .any(|row| row.name == "run_subagent" && row.output == Some(json!("report"))));
+}
+
+#[test]
+fn shell_overflow_keeps_the_preview_and_uses_a_sink_attachment() {
+    let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+    let ops = send(
+        &mut *translator,
+        "PostToolUse",
+        10,
+        json!({"tool_name":"exec","tool_use_id":"exec-id",
+            "tool_response":{"success":true,"output":"preview"},
+            "braintrust_overflow":{"data":"ZnVsbCBvdXRwdXQ="}
+        }),
+    );
+    let tool = ops.last().unwrap().row();
+    let output = tool.output.as_ref().unwrap();
+    assert_eq!(output["preview"], "preview");
+    assert_eq!(output["full_output"]["type"], "_bt_attachment");
+    assert_eq!(output["full_output"]["digest"], tool.attachments[0].digest);
+    assert_eq!(tool.attachments[0].data, b"full output");
+}
+
+#[test]
+fn managed_recovery_uses_the_completed_export_when_both_live_feeds_miss_a_turn() {
+    let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+    let snapshot = json!({"invocation":"recovery","started_ms":2000,"records":[],
+        "atif":{"schema_version":"ATIF-v1.7","session_id":"devin-fixture","agent":{},"steps":[
+            {"step_id":1,"source":"user","timestamp":"1970-01-01T00:00:01Z","message":"old prompt"},
+            {"step_id":2,"source":"agent","timestamp":"1970-01-01T00:00:01.100Z","model_name":"swe","message":"old reply"},
+            {"step_id":3,"source":"user","timestamp":"1970-01-01T00:00:02.010Z","message":"new prompt"},
+            {"step_id":4,"source":"agent","timestamp":"1970-01-01T00:00:02.020Z","model_name":"swe","tool_calls":[
+                {"tool_call_id":"read:1#native","function_name":"read","arguments":{"path":"a.txt"}}
+            ],"observation":{"results":[{"source_call_id":"read:1#native","content":"file data"}]}},
+            {"step_id":5,"source":"agent","timestamp":"1970-01-01T00:00:02.110Z","model_name":"swe","message":"new reply"}
+        ]}
+    });
+    let ops = send(
+        &mut *translator,
+        super::telemetry::EVENT,
+        2_200,
+        snapshot.clone(),
+    );
+    let recovered = ops.iter().map(SpanOp::row).find(|row| row.is_turn).unwrap();
+    assert_eq!(
+        recovered.input.as_ref().unwrap()[0]["content"],
+        "new prompt"
+    );
+    assert_eq!(
+        recovered.output.as_ref().unwrap()[0]["content"],
+        "new reply"
+    );
+    assert!(ops
+        .iter()
+        .any(|op| op.row().span_type == SpanType::Tool
+            && op.row().output == Some(json!("file data"))));
+    assert!(!ops.iter().any(|op| op.row().start_ms == Some(1_100)));
+    let saved = translator.save_state().unwrap();
+    let mut restored = Registry::default_agents().create("devin", "devin-fixture");
+    restored.restore_state(&saved).unwrap();
+    assert!(send(&mut *restored, super::telemetry::EVENT, 2_300, snapshot).is_empty());
+}

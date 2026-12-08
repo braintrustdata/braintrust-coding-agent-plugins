@@ -4,6 +4,8 @@
 mod claude;
 mod codex;
 mod cursor;
+mod devin;
+mod devin_otlp;
 pub(crate) mod muse;
 mod opencode;
 mod pi;
@@ -157,7 +159,17 @@ async fn run_traced_inner(
         .as_ref()
         .map(|runtime| runtime.socket.clone())
         .unwrap_or_else(|| paths::socket_path(None));
-    let mut injection = if args.source == RunSource::OpenCode {
+    let devin_capture = if args.source == RunSource::Devin {
+        let host = host
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("managed Devin runs require run_traced_with_host"))?;
+        Some((devin::LocalCapture::start().await?, host))
+    } else {
+        None
+    };
+    let mut injection = if let Some((capture, _)) = &devin_capture {
+        capture.inject(&hook_command)?
+    } else if args.source == RunSource::OpenCode {
         let v2 = opencode::is_v2(&executable).await?;
         opencode::inject_for_version(v2, &args.agent_args)?
     } else {
@@ -213,6 +225,7 @@ async fn run_traced_inner(
     let budget_route = (args.source == RunSource::Claude
         && claude::observes_budget_result(&args.agent_args))
     .then(|| route.clone());
+    let devin_route = devin_capture.as_ref().map(|_| route.clone());
     let invocation_settings = serde_json::to_string(&settings::InvocationSettings::enabled(route))?;
     let mut command: tokio::process::Command = subprocess::interactive_command(&executable).into();
     command
@@ -305,6 +318,24 @@ async fn run_traced_inner(
         .as_ref()
         .map(|runtime| runtime.temp_dir.path().to_path_buf())
         .unwrap_or_else(|| paths::data_dir(None));
+    if let Some(((capture, host), route)) = devin_capture.zip(devin_route) {
+        let result = async {
+            if isolated_runtime.is_some() {
+                // The injected hooks may never have started the isolated daemon.
+                drop(crate::client::ensure_daemon_in(&socket, host, false, Some(&data_dir)).await?);
+            }
+            let mut client = crate::client::DaemonClient::new(&socket, host, false);
+            for envelope in capture.envelopes(&managed_run_id, &route).await? {
+                client.log(&envelope).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        if let Err(error) =
+            crate::hook::with_hook_capture_timeout(Some(MANAGED_RUN_FLUSH_TIMEOUT_MS), result).await
+        {
+            tracing::warn!(%error, "could not journal Devin's local telemetry and recovery export");
+        }
+    }
     match flush_managed_run_in(
         &managed_run_id,
         &socket,
@@ -417,6 +448,7 @@ mod tests {
             RunSource::Claude,
             RunSource::OpenCode,
             RunSource::Pi,
+            RunSource::Devin,
         ] {
             let agent = registrar().run.get(source.identity().id).unwrap();
             assert_eq!(agent.identity().id, source.identity().id);
