@@ -10,14 +10,16 @@
 use super::claude_result::{
     Arm, Case, EvalResult, GraderDefinition, Run, SuiteAggregates, SuitePlugin,
 };
+use super::rows::{
+    epoch_seconds, namespaced_metadata, score_row, DatasetRow, ExperimentRow, Origin, ScoreSpan,
+    SpanAttributes, SpanIds,
+};
+use super::sync::{DatasetSpec, ExperimentSpec, SyncSource};
 use crate::ids::SEP;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-
-/// Root span name of every experiment row, matching Braintrust evals.
-const ROOT_SPAN_NAME: &str = "eval";
 /// Score holding a run's weighted grader score, as Claude Code computes it.
 pub(crate) const RUN_SCORE: &str = "run_score";
 /// Metadata key that namespaces everything this integration records.
@@ -169,12 +171,14 @@ impl<'a> SyncPlan<'a> {
     }
 
     pub fn dataset_metadata(&self) -> anyhow::Result<Map<String, Value>> {
-        to_object(&Namespaced {
-            claude_plugin_eval: DatasetMetadata {
+        namespaced_metadata(
+            None,
+            METADATA_KEY,
+            &DatasetMetadata {
                 plugin: self.plugin_name(),
                 schema_version: 1,
             },
-        })
+        )
     }
 
     pub fn experiment_metadata(&self, arm: Arm) -> anyhow::Result<Map<String, Value>> {
@@ -196,9 +200,11 @@ impl<'a> SyncPlan<'a> {
             duration_seconds: result.duration_seconds,
             aggregates: result.aggregates.as_ref(),
         };
-        let mut map = self.options.additional_metadata.clone().unwrap_or_default();
-        map.insert(METADATA_KEY.into(), serde_json::to_value(metadata)?);
-        Ok(map)
+        namespaced_metadata(
+            self.options.additional_metadata.as_ref(),
+            METADATA_KEY,
+            &metadata,
+        )
     }
 
     fn case_record_id(&self, case: &Case) -> String {
@@ -219,6 +225,7 @@ impl<'a> SyncPlan<'a> {
                     id: self.case_record_id(case),
                     dataset_id,
                     input: CaseInput::of(case),
+                    expected: None,
                     metadata: Namespaced {
                         claude_plugin_eval: CaseMetadata {
                             case: case.name(),
@@ -297,6 +304,7 @@ impl<'a> SyncPlan<'a> {
                 experiment_id,
                 input: Some(CaseInput::of(case)),
                 output: found.and_then(|found| found.final_message.as_deref()),
+                expected: None,
                 error: run.error.as_deref().or(aborted.as_deref()),
                 scores: BTreeMap::new(),
                 metadata: Some(Namespaced {
@@ -317,16 +325,9 @@ impl<'a> SyncPlan<'a> {
                 }),
                 metrics,
                 tags: &self.options.tags,
-                span_attributes: SpanAttributes {
-                    name: ROOT_SPAN_NAME,
-                    kind: "eval",
-                    purpose: None,
-                },
-                origin: dataset_id.map(|dataset_id| Origin {
-                    object_type: "dataset",
-                    object_id: dataset_id,
-                    id: self.case_record_id(case),
-                }),
+                span_attributes: SpanAttributes::eval_root(),
+                origin: dataset_id
+                    .map(|dataset_id| Origin::dataset(dataset_id, self.case_record_id(case))),
                 created: &created,
             })?);
 
@@ -374,71 +375,13 @@ impl<'a> SyncPlan<'a> {
     }
 }
 
-/// A `score` span below a run's root, written like Braintrust eval scorers.
-struct ScoreSpan<'a> {
-    root_id: &'a str,
-    /// Distinguishes the span among its root's score spans.
-    key: &'a str,
-    name: &'a str,
-    input: Option<&'a GraderDefinition>,
-    output: Value,
-    value: f64,
-    /// Score spans are instantaneous at the end of the run.
-    time: Option<f64>,
-    experiment_id: &'a str,
-    created: &'a str,
-}
-
-fn score_row(span: ScoreSpan<'_>) -> anyhow::Result<Value> {
-    let id = crate::ids::span_id(span.root_id, span.key);
-    let row = ExperimentRow::<_, _, ()> {
-        is_merge: false,
-        ids: SpanIds {
-            id: &id,
-            span_id: &id,
-            root_span_id: span.root_id,
-            span_parents: vec![span.root_id],
-        },
-        experiment_id: span.experiment_id,
-        input: span.input,
-        output: Some(span.output),
-        error: None,
-        scores: BTreeMap::from([(span.name, span.value)]),
-        metadata: None,
-        metrics: span
-            .time
-            .map(|time| BTreeMap::from([("start", time), ("end", time)]))
-            .unwrap_or_default(),
-        tags: &[],
-        span_attributes: SpanAttributes {
-            name: span.name,
-            kind: "score",
-            purpose: Some("scorer"),
-        },
-        origin: None,
-        created: span.created,
-    };
-    Ok(serde_json::to_value(row)?)
-}
-
 /// Epoch seconds for a run's start and end.
 fn run_times(run: &Run) -> (Option<f64>, Option<f64>) {
-    let start = run
-        .started_at
-        .as_deref()
-        .and_then(|started_at| chrono::DateTime::parse_from_rfc3339(started_at).ok())
-        .map(|time| time.timestamp_millis() as f64 / 1000.0);
+    let start = run.started_at.as_deref().and_then(epoch_seconds);
     let end = start
         .zip(run.duration_seconds)
         .map(|(start, duration)| start + duration.max(0.0));
     (start, end)
-}
-
-fn to_object(value: &impl Serialize) -> anyhow::Result<Map<String, Value>> {
-    match serde_json::to_value(value)? {
-        Value::Object(map) => Ok(map),
-        _ => anyhow::bail!("metadata must serialize to an object"),
-    }
 }
 
 /// Metadata under this integration's key.
@@ -544,76 +487,98 @@ struct RunMetadata<'a> {
     agent_trace_unavailable: Option<&'a str>,
 }
 
-#[derive(Serialize)]
-struct SpanAttributes<'a> {
-    name: &'a str,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    purpose: Option<&'static str>,
+/// A plugin eval result with what was found on disk for each of its runs.
+pub(crate) struct PluginSync<'a> {
+    pub plan: SyncPlan<'a>,
+    pub artifacts: BTreeMap<String, RunArtifacts>,
 }
 
-#[derive(Serialize)]
-struct Origin<'a> {
-    object_type: &'static str,
-    object_id: &'a str,
-    id: String,
-}
+impl SyncSource for PluginSync<'_> {
+    type Arm = Arm;
 
-#[derive(Serialize)]
-struct DatasetRow<'a> {
-    id: String,
-    dataset_id: &'a str,
-    input: CaseInput<'a>,
-    metadata: Namespaced<CaseMetadata<'a>>,
-    created: &'a str,
-}
-
-/// A row's identity. Its row id is its span id, so re-syncs replace it.
-#[derive(Serialize)]
-struct SpanIds<'a> {
-    id: &'a str,
-    span_id: &'a str,
-    root_span_id: &'a str,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    span_parents: Vec<&'a str>,
-}
-
-impl<'a> SpanIds<'a> {
-    fn root(id: &'a str) -> Self {
-        Self {
-            id,
-            span_id: id,
-            root_span_id: id,
-            span_parents: Vec::new(),
-        }
+    fn kind(&self) -> &'static str {
+        "claude plugin eval"
     }
-}
 
-#[derive(Serialize)]
-struct ExperimentRow<'a, I: Serialize, O: Serialize, M: Serialize> {
-    /// Merge into an existing row, keeping fields this sync omits.
-    #[serde(rename = "_is_merge", skip_serializing_if = "std::ops::Not::not")]
-    is_merge: bool,
-    #[serde(flatten)]
-    ids: SpanIds<'a>,
-    experiment_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<I>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<O>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'a str>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    scores: BTreeMap<&'a str, f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    metadata: Option<M>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    metrics: BTreeMap<&'static str, f64>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    tags: &'a [String],
-    span_attributes: SpanAttributes<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    origin: Option<Origin<'a>>,
-    created: &'a str,
+    fn is_empty(&self) -> bool {
+        self.plan.result.cases.is_empty()
+    }
+
+    fn partial(&self) -> bool {
+        self.plan.result.partial
+    }
+
+    fn dataset(&self) -> anyhow::Result<Option<DatasetSpec>> {
+        self.plan
+            .dataset_name()
+            .map(|name| {
+                Ok(DatasetSpec {
+                    name,
+                    metadata: self.plan.dataset_metadata()?,
+                })
+            })
+            .transpose()
+    }
+
+    fn dataset_rows(&self, dataset_id: &str) -> anyhow::Result<Vec<Value>> {
+        self.plan.dataset_rows(dataset_id)
+    }
+
+    fn experiments(&self) -> anyhow::Result<Vec<ExperimentSpec<Arm>>> {
+        self.plan
+            .arms()
+            .into_iter()
+            .map(|arm| {
+                Ok(ExperimentSpec {
+                    arm,
+                    role: arm.result_key().into(),
+                    label: arm.label().into(),
+                    name: self.plan.experiment_name(arm),
+                    base_experiment: self.plan.base_experiment(arm),
+                    metadata: self.plan.experiment_metadata(arm)?,
+                })
+            })
+            .collect()
+    }
+
+    fn experiment_rows(
+        &self,
+        arm: &Arm,
+        experiment_id: &str,
+        dataset_id: Option<&str>,
+    ) -> anyhow::Result<Vec<Value>> {
+        self.plan
+            .experiment_rows(*arm, experiment_id, dataset_id, &self.artifacts)
+    }
+
+    fn traces(&self, arm: &Arm) -> Vec<(String, PathBuf)> {
+        self.plan
+            .arm_runs(*arm)
+            .filter_map(|(_, _, _, root)| {
+                let transcript = self.artifacts.get(&root)?.transcript.as_ref().ok()?;
+                Some((root, transcript.clone()))
+            })
+            .collect()
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.plan.result.skipped_cases > 0 {
+            warnings.push(format!(
+                "skipped {} case(s) without a name or directory",
+                self.plan.result.skipped_cases
+            ));
+        }
+        let mut unavailable = self
+            .artifacts
+            .values()
+            .filter_map(|found| found.transcript.as_ref().err());
+        if let Some(reason) = unavailable.next() {
+            warnings.push(format!(
+                "{} run(s) have no agent trace: {reason}",
+                unavailable.count() + 1
+            ));
+        }
+        warnings
+    }
 }

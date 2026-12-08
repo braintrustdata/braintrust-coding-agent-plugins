@@ -1,7 +1,6 @@
 //! Deliver one eval result to Braintrust.
 
 use super::output::{EvalSyncSummary, SyncedDataset, SyncedExperiment};
-use super::plan::{RunArtifacts, SyncPlan};
 use crate::args::ImportSource;
 use crate::transcript_import::{import_transcripts, ImportTarget};
 use crate::wire::{BackendAuth, TraceDestination};
@@ -10,7 +9,6 @@ use braintrust_sdk_rust::{SpanComponents, SpanObjectType, DEFAULT_API_URL, DEFAU
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Rows per `/logs3` request.
@@ -49,20 +47,72 @@ impl ProjectSelection {
                 ..
             }) => Ok(Self::Name(name.clone())),
             _ => anyhow::bail!(
-                "syncing plugin eval results requires a Braintrust project; pass --project <NAME>"
+                "syncing eval results requires a Braintrust project; pass --project <NAME>"
             ),
         }
     }
 }
 
-pub(crate) async fn sync_result(
-    plan: &SyncPlan<'_>,
-    artifacts: &BTreeMap<String, RunArtifacts>,
+/// The dataset a sync writes its cases to.
+pub(crate) struct DatasetSpec {
+    pub name: String,
+    pub metadata: Map<String, Value>,
+}
+
+/// One experiment a sync registers, in registration order.
+pub(crate) struct ExperimentSpec<A> {
+    /// The source's handle for the experiment's rows.
+    pub arm: A,
+    /// The experiment's role, reported in JSON output, such as `with`,
+    /// `without_skill`, or `iteration-2`.
+    pub role: String,
+    /// The role for human-readable output.
+    pub label: String,
+    pub name: String,
+    pub base_experiment: Option<String>,
+    pub metadata: Map<String, Value>,
+}
+
+/// A parsed eval result: the Braintrust objects it becomes, and the agent
+/// transcripts to import below its rows. Dataset and experiment ids are known
+/// only after registration, so rows are built once they are.
+pub(crate) trait SyncSource {
+    type Arm;
+
+    /// What the result is, for messages, such as `claude plugin eval`.
+    fn kind(&self) -> &'static str;
+    fn is_empty(&self) -> bool;
+    /// Whether the eval runner reported an unfinished run.
+    fn partial(&self) -> bool {
+        false
+    }
+    fn dataset(&self) -> anyhow::Result<Option<DatasetSpec>>;
+    fn dataset_rows(&self, dataset_id: &str) -> anyhow::Result<Vec<Value>>;
+    fn experiments(&self) -> anyhow::Result<Vec<ExperimentSpec<Self::Arm>>>;
+    fn experiment_rows(
+        &self,
+        arm: &Self::Arm,
+        experiment_id: &str,
+        dataset_id: Option<&str>,
+    ) -> anyhow::Result<Vec<Value>>;
+    /// Each run of an experiment with an agent transcript to import below its
+    /// root row: the root span id and the transcript.
+    fn traces(&self, arm: &Self::Arm) -> Vec<(String, PathBuf)>;
+    /// Problems found while reading the result, such as runs without traces.
+    fn warnings(&self) -> Vec<String>;
+}
+
+pub(crate) async fn sync_result<S: SyncSource>(
+    source: &S,
     result_path: &Path,
     target: SyncTarget,
 ) -> anyhow::Result<EvalSyncSummary> {
-    if plan.result.cases.is_empty() {
-        anyhow::bail!("{} contains no eval cases", result_path.display());
+    if source.is_empty() {
+        anyhow::bail!(
+            "{} contains no {} runs",
+            result_path.display(),
+            source.kind()
+        );
     }
     let backend = Backend::new(&target.auth)?;
     let (project_id, project_name) = match &target.project {
@@ -76,19 +126,19 @@ pub(crate) async fn sync_result(
         }
     };
 
-    let dataset = match plan.dataset_name() {
-        Some(name) => {
+    let dataset = match source.dataset()? {
+        Some(spec) => {
             let dataset = backend
                 .register(
                     "dataset",
                     &RegisterDataset {
                         project_id: &project_id,
-                        dataset_name: &name,
-                        metadata: plan.dataset_metadata()?,
+                        dataset_name: &spec.name,
+                        metadata: spec.metadata,
                     },
                 )
                 .await?;
-            backend.insert(&plan.dataset_rows(&dataset.id)?).await?;
+            backend.insert(&source.dataset_rows(&dataset.id)?).await?;
             Some(dataset)
         }
         None => None,
@@ -98,53 +148,36 @@ pub(crate) async fn sync_result(
     let mut experiments = Vec::new();
     let mut rows = 0;
     let mut traces = Vec::new();
-    for arm in plan.arms() {
+    for spec in source.experiments()? {
         let experiment = backend
             .register(
                 "experiment",
                 &RegisterExperiment {
                     project_id: &project_id,
-                    experiment_name: &plan.experiment_name(arm),
+                    experiment_name: &spec.name,
                     update: true,
-                    base_experiment: plan.base_experiment(arm).as_deref(),
+                    base_experiment: spec.base_experiment.as_deref(),
                     dataset_id,
-                    metadata: plan.experiment_metadata(arm)?,
+                    metadata: spec.metadata,
                 },
             )
             .await?;
-        let arm_rows = plan.experiment_rows(arm, &experiment.id, dataset_id, artifacts)?;
+        let arm_rows = source.experiment_rows(&spec.arm, &experiment.id, dataset_id)?;
         rows += arm_rows.len();
         backend.insert(&arm_rows).await?;
-        for (_, _, _, root) in plan.arm_runs(arm) {
-            if let Some(Ok(transcript)) = artifacts.get(&root).map(|found| &found.transcript) {
-                traces.push((experiment.id.clone(), root, transcript.clone()));
-            }
+        for (root, transcript) in source.traces(&spec.arm) {
+            traces.push((experiment.id.clone(), root, transcript));
         }
         experiments.push(SyncedExperiment {
-            arm,
+            arm: spec.role,
+            label: spec.label,
             url: backend.experiment_url(project_name.as_deref(), &experiment.name),
             id: experiment.id,
             name: experiment.name,
         });
     }
 
-    let mut warnings = Vec::new();
-    if plan.result.skipped_cases > 0 {
-        warnings.push(format!(
-            "skipped {} case(s) without a name or directory",
-            plan.result.skipped_cases
-        ));
-    }
-    let mut unavailable = artifacts
-        .values()
-        .filter_map(|found| found.transcript.as_ref().err());
-    if let Some(reason) = unavailable.next() {
-        warnings.push(format!(
-            "{} run(s) have no agent trace: {reason}",
-            unavailable.count() + 1
-        ));
-    }
-
+    let mut warnings = source.warnings();
     let imports = futures::stream::iter(&traces)
         .map(|(experiment_id, root, transcript)| {
             import_run_trace(&target, experiment_id, root, transcript)
@@ -165,8 +198,9 @@ pub(crate) async fn sync_result(
     }
 
     Ok(EvalSyncSummary {
+        kind: source.kind(),
         results_path: result_path.to_path_buf(),
-        partial: plan.result.partial,
+        partial: source.partial(),
         project_id,
         project_name,
         dataset: dataset.map(|dataset| SyncedDataset {

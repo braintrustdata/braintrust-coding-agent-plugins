@@ -226,4 +226,11 @@ impl TranscriptEnvelope {
     fn user_text(&self) -> Option<&str> {
         self.content()?.single_text()
     }
+
+    /// A user prompt's text, such as the task a subagent was launched with.
+    pub(crate) fn prompt_text(&self) -> Option<String> {
+        self.is_user_prompt()
+            .then(|| self.user_text().map(str::to_owned))
+            .flatten()
+    }
 }

@@ -6,7 +6,7 @@
 
 use super::claude_result::{Arm, EvalResult};
 use super::output::EvalSyncSummary;
-use super::plan::{PlanOptions, RunArtifacts, SyncPlan, TraceUnavailable, RUN_SCORE};
+use super::plan::{PlanOptions, PluginSync, RunArtifacts, SyncPlan, TraceUnavailable, RUN_SCORE};
 use super::{sandbox, sync};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -98,6 +98,7 @@ fn sandboxes_are_kept_when_their_traces_were_not_imported() {
     result.cases[1].arms.with[0].trace_path = Some(failed.join("out/trace.jsonl"));
     let document = (result, PathBuf::from("aggregate-result.json"), Vec::new());
     let summary = || EvalSyncSummary {
+        kind: "claude plugin eval",
         results_path: PathBuf::new(),
         partial: false,
         project_id: String::new(),
@@ -484,10 +485,10 @@ mod backend {
             transcript_source: crate::args::ImportSource::Claude,
         };
         let plan = SyncPlan::new(&result, &options, FIXTURE.as_bytes());
+        let run_key = plan.run_key.clone();
         let artifacts = plan.artifacts(sandbox::run_artifacts);
         let summary = sync::sync_result(
-            &plan,
-            &artifacts,
+            &PluginSync { plan, artifacts },
             Path::new("aggregate-result.json"),
             target,
         )
@@ -500,9 +501,9 @@ mod backend {
             summary
                 .experiments
                 .iter()
-                .map(|experiment| experiment.arm)
+                .map(|experiment| experiment.arm.as_str())
                 .collect::<Vec<_>>(),
-            vec![Arm::Baseline, Arm::WithPlugin]
+            vec!["without", "with"]
         );
         assert_eq!(summary.rows, 15);
         assert_eq!(summary.traces_imported, 0);
@@ -539,7 +540,7 @@ mod backend {
             json!({"name": "demo-plugin", "version": "0.0.1"})
         );
         assert_eq!(eval["cases_passed"], 2);
-        assert_eq!(eval["run_id"], plan.run_key.as_str());
+        assert_eq!(eval["run_id"], run_key.as_str());
 
         let rows = bodies("/logs3")
             .into_iter()
