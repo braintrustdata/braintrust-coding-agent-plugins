@@ -29,6 +29,8 @@ pub(super) struct EventMetadata {
 pub(super) enum NativeEvent {
     #[serde(rename = "session.created")]
     Created(Created),
+    #[serde(rename = "session.renamed")]
+    Renamed(Renamed),
     #[serde(rename = "session.inbox.enqueued")]
     Enqueued(Enqueued),
     #[serde(rename = "session.inbox.delivered")]
@@ -89,6 +91,13 @@ pub(super) struct Created {
     #[serde(rename = "parentID")]
     pub parent_id: Option<String>,
     pub title: Option<String>,
+}
+/// An automatic or user-applied session title.
+#[derive(Deserialize)]
+pub(super) struct Renamed {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub title: String,
 }
 #[derive(Deserialize)]
 pub(super) struct Inbox {

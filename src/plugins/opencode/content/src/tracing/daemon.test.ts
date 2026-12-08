@@ -160,4 +160,50 @@ describe("OpenCode daemon adapter", () => {
       ["chat.message", "parent"],
     ]);
   });
+  it("forwards only title changes from session updates, routed to the root session", async () => {
+    const input = { directory: "/tmp/project", worktree: "/tmp/project" } as PluginInput;
+    const config = {
+      projectName: "agents",
+      route: { destination: { type: "project_logs", project_name: "agents" } },
+    } as Parameters<typeof createDaemonTracingHooks>[1];
+    const hooks = createDaemonTracingHooks(input, config, () => {});
+    const handleEvent = hooks.event as (input: { event: Event }) => Promise<void>;
+    const updated = (info: Record<string, unknown>) =>
+      handleEvent({
+        event: {
+          type: "session.updated",
+          properties: { sessionID: info.id, info },
+        } as unknown as Event,
+      });
+    const diffs = [{ file: "a.ts", before: "x".repeat(10_000), after: "y" }];
+    await updated({ id: "root", title: "Fix login", summary: { diffs } });
+    await updated({ id: "root", title: "Fix login", time: { updated: 2 } });
+    await updated({ id: "root", title: "Fix login flow" });
+    await updated({ id: "child", parentID: "root", title: "Find tests (@explore subagent)" });
+    await updated({ id: "untitled" });
+
+    expect(mockState.logs.map((log) => [log.event, log.session_id])).toEqual([
+      ["session_start", "root"],
+      ["session.updated", "root"],
+      ["session.updated", "root"],
+      ["session.updated", "root"],
+    ]);
+    expect(mockState.logs[1]?.payload).toEqual({
+      properties: { sessionID: "root", info: { id: "root", title: "Fix login" } },
+      directory: "/tmp/project",
+      worktree: "/tmp/project",
+    });
+    expect(mockState.logs[3]?.payload).toMatchObject({
+      properties: {
+        sessionID: "child",
+        info: { id: "child", parentID: "root", title: "Find tests (@explore subagent)" },
+      },
+    });
+
+    await handleEvent({
+      event: { type: "session.deleted", properties: { info: { id: "root" } } } as Event,
+    });
+    await updated({ id: "root", title: "Fix login flow" });
+    expect(mockState.logs.at(-1)).toMatchObject({ event: "session.updated", session_id: "root" });
+  });
 });

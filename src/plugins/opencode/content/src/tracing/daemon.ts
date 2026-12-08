@@ -59,6 +59,25 @@ function nativeSessionId(event: string, payload: Record<string, unknown>): strin
   );
 }
 
+/**
+ * The part of a native `session.updated` event the translator reads, or
+ * undefined when the session's title has not changed. OpenCode republishes the
+ * whole session (including file diff summaries) for every patch, so only a
+ * new title is worth journaling.
+ */
+function sessionTitleUpdate(
+  properties: unknown,
+  titles: Map<string, string>,
+): Record<string, unknown> | undefined {
+  const info = record(record(properties).info);
+  const id = nonemptyString(info.id);
+  const title = typeof info.title === "string" ? info.title : undefined;
+  if (!id || title === undefined || titles.get(id) === title) return undefined;
+  titles.set(id, title);
+  const parentID = nonemptyString(info.parentID);
+  return { sessionID: id, info: { id, title, ...(parentID ? { parentID } : {}) } };
+}
+
 function permissionId(payload: Record<string, unknown>): string | undefined {
   const properties = record(payload.properties);
   return (
@@ -82,6 +101,8 @@ export function createDaemonTracingHooks(
   const roots = new Map<string, string>();
   const permissionRoots = new Map<string, string>();
   const started = new Set<string>();
+  // The last title forwarded for each native session.
+  const titles = new Map<string, string>();
   const queues = new Map<string, Promise<void>>();
   const daemon = new DaemonClient({
     source: "opencode",
@@ -92,7 +113,7 @@ export function createDaemonTracingHooks(
   const forward = async (event: string, payload: unknown, sessionId?: string) => {
     const nativePayload = record(payload);
     const nativeId = nativeSessionId(event, nativePayload);
-    if (event === "session.created" && nativeId) {
+    if ((event === "session.created" || event === "session.updated") && nativeId) {
       const info = record(record(nativePayload.properties).info);
       const parentId = nonemptyString(info.parentID);
       roots.set(nativeId, parentId ? (roots.get(parentId) ?? parentId) : nativeId);
@@ -157,6 +178,15 @@ export function createDaemonTracingHooks(
         );
         await daemon.close();
         return;
+      }
+      if (event.type === "session.updated") {
+        const properties = sessionTitleUpdate(event.properties, titles);
+        if (properties) await forward(event.type, { properties });
+        return;
+      }
+      if (event.type === "session.deleted") {
+        const id = nonemptyString(record(record(event.properties).info).id);
+        if (id) titles.delete(id);
       }
       if (!FORWARDED_NATIVE_EVENTS.has(event.type)) return;
       await forward(event.type, { properties: event.properties });

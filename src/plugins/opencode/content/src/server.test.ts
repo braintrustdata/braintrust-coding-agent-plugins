@@ -197,6 +197,42 @@ describe("OpenCode 2 capture", () => {
       payload: { data: { sessionID: "child" } },
     });
   });
+  it("forwards session renames through the root session", async () => {
+    state.logs.length = 0;
+    state.closed = false;
+    const events = [
+      { type: "session.created", data: { sessionID: "root" } },
+      { type: "session.created", data: { sessionID: "child", parentID: "root" } },
+      { type: "session.renamed", data: { sessionID: "root", title: "Fix login" } },
+      { type: "session.renamed", data: { sessionID: "child", title: "Find tests" } },
+    ];
+    const cleanup = await plugin.setup({
+      app: { version: "2.2.5" },
+      location: { directory: "/test" },
+      session: {
+        async hook() {},
+        async get() {
+          return {};
+        },
+      },
+      tool: {
+        async transform(callback) {
+          callback({ add() {} });
+        },
+      },
+      event: {
+        async *subscribe() {
+          yield* events;
+        },
+      },
+    });
+    await vi.waitFor(() => expect(state.logs).toHaveLength(events.length));
+    await cleanup?.();
+    await vi.waitFor(() => expect(state.closed).toBe(true));
+    expect(
+      state.logs.slice(2).map((entry) => [entry.event, entry.session_id, entry.payload]),
+    ).toEqual(events.slice(2).map((event) => [event.type, "root", event]));
+  });
   it("starts and forwards without waiting for daemon acknowledgements", async () => {
     state.logs.length = 0;
     state.closed = false;
