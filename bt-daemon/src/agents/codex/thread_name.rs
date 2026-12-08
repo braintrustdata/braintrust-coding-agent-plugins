@@ -16,6 +16,10 @@ pub(crate) struct ThreadName {
     /// The Codex thread the name belongs to.
     pub thread_id: String,
     pub name: String,
+    /// When Codex recorded the name. Repeating an earlier name gets a new
+    /// timestamp, so its envelope is not mistaken for the earlier capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /// The capture field within an envelope payload.
@@ -28,9 +32,10 @@ struct Captured {
 impl ThreadName {
     /// Look up `thread_id`'s current name in the index at `index`.
     pub(crate) fn capture(index: &Path, thread_id: &str) -> Option<Self> {
-        super::session_index::latest_thread_name(index, thread_id).map(|name| Self {
+        super::session_index::latest_thread_name(index, thread_id).map(|entry| Self {
             thread_id: thread_id.to_owned(),
-            name,
+            name: entry.name,
+            updated_at: entry.updated_at,
         })
     }
 
@@ -86,6 +91,7 @@ mod tests {
             Some(ThreadName {
                 thread_id: "thread-a".into(),
                 name: "Generated title".into(),
+                updated_at: None,
             })
         );
 

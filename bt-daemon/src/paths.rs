@@ -167,7 +167,7 @@ pub(crate) fn codex_home() -> PathBuf {
 
 /// [`codex_home`] relative to an explicit user home directory.
 pub(crate) fn codex_home_in(home: &Path) -> PathBuf {
-    std::env::var_os("CODEX_HOME")
+    crate::env::var_os("CODEX_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"))

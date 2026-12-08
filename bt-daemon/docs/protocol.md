@@ -519,7 +519,9 @@ profiles, organizations, and destinations while sharing one daemon.
   `$CODEX_HOME/session_index.jsonl`, where the latest line for a thread id
   wins. `bt trace hook` reads that line backwards from the end of the file
   (bounded to the last 4 MiB) and stamps
-  `_bt_codex_thread_name: {thread_id, name}` on the payload; transcript import
+  `_bt_codex_thread_name: {thread_id, name, updated_at?}` on the payload, where
+  `updated_at` is the index entry's timestamp, so renaming back to an earlier
+  name is not deduplicated as a replay of that capture; transcript import
   does the same from the rollout's Codex home. The translator reads only that
   field, so replay never consults the mutable index. When the captured name
   differs from the last one written, the session root is renamed with a

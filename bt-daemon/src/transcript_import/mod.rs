@@ -1504,7 +1504,13 @@ mod tests {
         )
         .unwrap();
         let index = home.path().join("session_index.jsonl");
-        let mut lines = String::from("{\"id\":\"thread-a\",\"thread_name\":\"Placeholder\"}\n");
+        let entry = |id: &str, name: &str, at: &str| {
+            format!(
+                "{}\n",
+                json!({"id": id, "thread_name": name, "updated_at": at})
+            )
+        };
+        let mut lines = entry("thread-a", "Placeholder", "2026-01-01T00:00:03Z");
         std::fs::write(&index, &lines).unwrap();
         let name = |event: &Envelope| event.payload["_bt_codex_thread_name"]["name"].clone();
 
@@ -1515,7 +1521,11 @@ mod tests {
 
         // Codex writes its generated title to the index after the turn,
         // without touching the rollout.
-        lines.push_str("{\"id\":\"thread-a\",\"thread_name\":\"Generated title\"}\n");
+        lines.push_str(&entry(
+            "thread-a",
+            "Generated title",
+            "2026-01-01T00:00:04Z",
+        ));
         std::fs::write(&index, &lines).unwrap();
         let renamed = tail.poll(false).unwrap();
         assert_eq!(renamed.len(), 1, "{renamed:?}");
@@ -1527,9 +1537,20 @@ mod tests {
         );
 
         // Another thread's entry changes the index but not this thread's name.
-        lines.push_str("{\"id\":\"thread-b\",\"thread_name\":\"Other\"}\n");
+        lines.push_str(&entry("thread-b", "Other", "2026-01-01T00:00:05Z"));
         std::fs::write(&index, &lines).unwrap();
         assert!(tail.poll(false).unwrap().is_empty());
+
+        // Renaming back to the first name is a new rename. Its envelope must
+        // differ from the first one, or capture would drop it as a replay.
+        lines.push_str(&entry("thread-a", "Placeholder", "2026-01-01T00:00:06Z"));
+        std::fs::write(&index, &lines).unwrap();
+        let back = tail.poll(false).unwrap();
+        assert_eq!(back.len(), 1, "{back:?}");
+        assert_eq!(name(&back[0]), json!("Placeholder"));
+        let first_checkpoint = first.last().unwrap();
+        assert_eq!(back[0].ts_ms, first_checkpoint.ts_ms);
+        assert_ne!(back[0].payload, first_checkpoint.payload);
     }
 
     #[test]

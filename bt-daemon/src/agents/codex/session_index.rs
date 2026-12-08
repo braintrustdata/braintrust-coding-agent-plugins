@@ -24,6 +24,16 @@ const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 struct IndexEntry {
     id: Option<String>,
     thread_name: Option<String>,
+    updated_at: Option<String>,
+}
+
+/// A thread's current name and when Codex recorded it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct IndexedName {
+    pub name: String,
+    /// Codex's timestamp for the entry. It distinguishes a rename back to an
+    /// earlier name from that earlier entry.
+    pub updated_at: Option<String>,
 }
 
 /// The index for a Codex home directory.
@@ -35,7 +45,7 @@ pub(crate) fn path_in(codex_home: &Path) -> PathBuf {
 /// `thread_name`. Returns `None` when the index is missing or unreadable, the
 /// thread has no entry within the scan bound, or the latest name is empty.
 /// Garbled lines, including a partially written final line, are skipped.
-pub(crate) fn latest_thread_name(index: &Path, thread_id: &str) -> Option<String> {
+pub(crate) fn latest_thread_name(index: &Path, thread_id: &str) -> Option<IndexedName> {
     if thread_id.is_empty() {
         return None;
     }
@@ -71,7 +81,7 @@ pub(crate) fn latest_thread_name(index: &Path, thread_id: &str) -> Option<String
 
 /// `Some(name)` when `line` is a valid entry for `thread_id`; the inner value
 /// is `None` when that entry's name is empty.
-fn entry_name(line: &[u8], thread_id: &str) -> Option<Option<String>> {
+fn entry_name(line: &[u8], thread_id: &str) -> Option<Option<IndexedName>> {
     let line = std::str::from_utf8(line).ok()?;
     // Most lines belong to other threads; skip them without decoding.
     if !line.contains(thread_id) {
@@ -81,17 +91,24 @@ fn entry_name(line: &[u8], thread_id: &str) -> Option<Option<String>> {
     if entry.id.as_deref() != Some(thread_id) {
         return None;
     }
+    let updated_at = entry.updated_at;
     Some(
         entry
             .thread_name
             .map(|name| name.trim().to_owned())
-            .filter(|name| !name.is_empty()),
+            .filter(|name| !name.is_empty())
+            .map(|name| IndexedName { name, updated_at }),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The latest name alone, without its timestamp.
+    fn name(index: &Path, thread_id: &str) -> Option<String> {
+        latest_thread_name(index, thread_id).map(|entry| entry.name)
+    }
 
     fn line(id: &str, name: &str) -> String {
         format!(
@@ -119,11 +136,11 @@ mod tests {
             .concat(),
         );
         assert_eq!(
-            latest_thread_name(&index, "thread-a").as_deref(),
+            name(&index, "thread-a").as_deref(),
             Some("Review Codex update failure")
         );
         assert_eq!(
-            latest_thread_name(&index, "thread-b").as_deref(),
+            name(&index, "thread-b").as_deref(),
             Some("Other thread renamed")
         );
         assert_eq!(latest_thread_name(&index, "thread-c"), None);
@@ -133,7 +150,7 @@ mod tests {
     #[test]
     fn the_first_line_and_a_file_without_trailing_newline_are_read() {
         let (_dir, index) = write(line("only", "First").trim_end());
-        assert_eq!(latest_thread_name(&index, "only").as_deref(), Some("First"));
+        assert_eq!(name(&index, "only").as_deref(), Some("First"));
     }
 
     #[test]
@@ -147,10 +164,7 @@ mod tests {
         ));
         // Garbled lines and a partially written tail are skipped in favor of
         // the latest valid entry.
-        assert_eq!(
-            latest_thread_name(&index, "thread-a").as_deref(),
-            Some("Valid")
-        );
+        assert_eq!(name(&index, "thread-a").as_deref(), Some("Valid"));
 
         let (_dir, index) = write("\u{0}\u{1}binary thread-a\n");
         assert_eq!(latest_thread_name(&index, "thread-a"), None);
@@ -170,10 +184,7 @@ mod tests {
             ]
             .concat(),
         );
-        assert_eq!(
-            latest_thread_name(&index, "thread-a").as_deref(),
-            Some("Named")
-        );
+        assert_eq!(name(&index, "thread-a").as_deref(), Some("Named"));
 
         let (_dir, index) = write(&[line("thread-a", "Named"), line("thread-a", "  ")].concat());
         assert_eq!(latest_thread_name(&index, "thread-a"), None);
@@ -190,14 +201,11 @@ mod tests {
             contents.push_str(&filler);
         }
         let (_dir, index) = write(&contents);
-        assert_eq!(
-            latest_thread_name(&index, "thread-a").as_deref(),
-            Some("Across chunks")
-        );
+        assert_eq!(name(&index, "thread-a").as_deref(), Some("Across chunks"));
         let long_name = "y".repeat(CHUNK_BYTES as usize + 5);
         let (_dir, index) = write(&[line("thread-a", &long_name), filler].concat());
         assert_eq!(
-            latest_thread_name(&index, "thread-a").as_deref(),
+            name(&index, "thread-a").as_deref(),
             Some(long_name.as_str())
         );
     }
