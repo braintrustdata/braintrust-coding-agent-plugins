@@ -101,3 +101,11 @@ pub(super) struct AgentEnd {
     #[serde(default)]
     pub(super) will_retry: bool,
 }
+
+/// `session_info_changed`: Pi's current normalized session name, absent when
+/// the name is cleared.
+#[derive(Deserialize, Serialize)]
+pub(super) struct SessionInfoChanged {
+    #[serde(default)]
+    pub(super) name: Option<String>,
+}
