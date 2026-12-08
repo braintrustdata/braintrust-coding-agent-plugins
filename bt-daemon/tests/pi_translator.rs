@@ -1644,3 +1644,49 @@ fn pi_reopened_sessions_keep_their_name_and_honor_a_cleared_startup_name() {
         .iter()
         .any(|op| matches!(op, SpanOp::Merge(row) if row.name == "Pi")));
 }
+
+#[test]
+fn pi_default_root_name_includes_the_native_session_id() {
+    let native = "01a25705-081e-776c-a5d6-681f7860b0d4";
+    let with_id = |mut envelope: Envelope| {
+        envelope.payload["native_session_id"] = json!(native);
+        envelope
+    };
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "pi-session");
+    let mut ops = Vec::new();
+    feed(
+        &mut translator,
+        vec![
+            with_id(event("session_start", 1, json!({"reason":"new"}))),
+            with_id(renamed(2, Some("Named"))),
+            with_id(renamed(3, None)),
+        ],
+        &mut ops,
+    );
+    let default = format!("Pi: {native}");
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, SpanOp::Insert(row) if row.parent_span_ids.is_empty() && row.name == default)));
+    // Clearing the name restores the same distinguishable default.
+    assert_eq!(root_renames(&ops), ["Named", default.as_str()]);
+
+    // The id survives retirement, so a later clear still restores it.
+    let state = translator.save_state().unwrap();
+    let mut translator = registry.create("pi", "pi-session");
+    translator.restore_state(&state).unwrap();
+    let mut later = Vec::new();
+    feed(
+        &mut translator,
+        vec![renamed(4, Some("Again")), renamed(5, None)],
+        &mut later,
+    );
+    let names: Vec<_> = later
+        .iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row) if !row.name.is_empty() => Some(row.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["Again", default.as_str()]);
+}

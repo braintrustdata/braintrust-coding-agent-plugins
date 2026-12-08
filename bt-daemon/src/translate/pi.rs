@@ -37,6 +37,7 @@ impl TranslatorFactory for crate::agents::Pi {
             root_model: None,
             root_cwd: None,
             root_name: None,
+            native_session_id: None,
             turn: None,
             turn_output: None,
             last_turn_output: None,
@@ -56,7 +57,8 @@ impl TranslatorFactory for crate::agents::Pi {
     }
 }
 
-/// The root span's name until Pi names the session.
+/// Prefix of the root span's name until Pi names the session. The native
+/// session id follows it so unnamed sessions stay distinguishable.
 const DEFAULT_ROOT_NAME: &str = "Pi";
 
 fn decode<T: DeserializeOwned>(value: &Value) -> Option<T> {
@@ -94,6 +96,9 @@ struct PiTranslator {
     /// the default name.
     #[serde(default)]
     root_name: Option<String>,
+    /// Pi's own session id, shown in the default root name.
+    #[serde(default)]
+    native_session_id: Option<String>,
     /// The open turn's span id and the skills its prompt explicitly requested.
     turn: Option<(String, Vec<String>)>,
     turn_output: Option<Value>,
@@ -333,6 +338,14 @@ impl PiTranslator {
         }
         self.external_parent = None;
         self.effective_root_span_id = self.root_span_id.clone();
+        if let Some(id) = envelope
+            .payload
+            .get("native_session_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            self.native_session_id = Some(id.to_string());
+        }
         let mut metadata = serde_json::Map::new();
         metadata.insert("session_id".into(), json!(ctx.session_id));
         metadata.insert("source".into(), json!("pi"));
@@ -388,16 +401,22 @@ impl PiTranslator {
             span_id: self.root_span_id.clone(),
             root_span_id: self.effective_root_span_id.clone(),
             parent_span_ids: self.external_parent.clone().into_iter().collect(),
-            name: self
-                .root_name
-                .clone()
-                .unwrap_or_else(|| DEFAULT_ROOT_NAME.into()),
+            name: self.root_display_name(),
             span_type: SpanType::Task,
             start_ms: Some(envelope.ts_ms),
             metadata: Some(Value::Object(metadata)),
             tags: None,
             ..Default::default()
         })]
+    }
+
+    /// The session's name, or `Pi: <native session id>` while it has none.
+    fn root_display_name(&self) -> String {
+        match (&self.root_name, &self.native_session_id) {
+            (Some(name), _) => name.clone(),
+            (None, Some(id)) => format!("{DEFAULT_ROOT_NAME}: {id}"),
+            (None, None) => DEFAULT_ROOT_NAME.into(),
+        }
     }
 
     /// Applies the session's current name to the root span. Every source (a
@@ -416,10 +435,7 @@ impl PiTranslator {
             span_id: self.root_span_id.clone(),
             root_span_id: self.effective_root_span_id.clone(),
             parent_span_ids: self.external_parent.clone().into_iter().collect(),
-            name: self
-                .root_name
-                .clone()
-                .unwrap_or_else(|| DEFAULT_ROOT_NAME.into()),
+            name: self.root_display_name(),
             ..Default::default()
         }))
     }
