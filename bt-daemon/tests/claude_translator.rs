@@ -3765,7 +3765,7 @@ fn rename_names(ops: &[SpanOp]) -> Vec<String> {
 }
 
 #[test]
-fn claude_session_root_takes_the_last_recorded_title_of_either_kind() {
+fn claude_session_root_takes_the_last_changed_title_of_either_kind() {
     let mut live = LiveTranscript::new("named");
     let cwd = json!({"cwd": "/workspace/demo"});
     let mut all = Vec::new();
@@ -3817,12 +3817,23 @@ fn claude_session_root_takes_the_last_recorded_title_of_either_kind() {
     assert!(rename_names(&ops).is_empty(), "{ops:?}");
     all.extend(ops);
 
+    // After a rename Claude keeps re-appending the older generated title,
+    // often right after the explicit one. An unchanged row of either kind
+    // does not revert the name.
+    let ops = live.hook(
+        "Notification",
+        cwd.clone(),
+        &[custom_title("API Refactor"), ai_title("Greeting exchange")],
+    );
+    assert!(rename_names(&ops).is_empty(), "{ops:?}");
+    all.extend(ops);
+
     // Sources are not ranked: a later generated name wins over the explicit one.
     let ops = live.hook("Notification", cwd.clone(), &[ai_title("Later summary")]);
     assert_eq!(rename_names(&ops), ["Later summary"]);
     all.extend(ops);
 
-    // Within one read, only the last row matters.
+    // Within one read, the last changed row wins.
     let ops = live.hook(
         "UserPromptSubmit",
         json!({"cwd": "/workspace/demo", "prompt": "next"}),

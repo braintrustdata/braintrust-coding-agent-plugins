@@ -29,7 +29,7 @@ use hook_context::HookContext;
 use llm_call::LlmCall;
 use message_history::MessageHistory;
 use parsed_transcript::ParsedTranscript;
-use session_title::SessionTitleRecord;
+use session_title::{SessionTitleKind, SessionTitleRecord};
 pub(crate) use subagent_hook::SubagentHook;
 #[cfg(test)]
 use timestamp_envelope::parse_rfc3339_timestamp;
@@ -203,10 +203,16 @@ struct ClaudeTranslator {
     turn_limit: Option<TurnLimit>,
     #[serde(default)]
     last_turn_managed_run_id: Option<String>,
-    /// The latest name Claude recorded for the main session. Generated and
-    /// explicit names are not ranked: whichever was recorded last wins.
+    /// The latest name applied to the main session. Generated and explicit
+    /// names are not ranked: whichever changed last wins.
     #[serde(default)]
     session_title: Option<String>,
+    /// The last value seen for each kind of title row. Claude re-appends
+    /// unchanged rows of both kinds, so only a changed value applies a name.
+    #[serde(default)]
+    last_custom_title: Option<String>,
+    #[serde(default)]
+    last_ai_title: Option<String>,
     /// The name last merged onto the current root, so Claude's repeated rows
     /// do not rename it again.
     #[serde(default)]
@@ -270,6 +276,8 @@ impl ClaudeTranslator {
             turn_limit: None,
             last_turn_managed_run_id: None,
             session_title: None,
+            last_custom_title: None,
+            last_ai_title: None,
             emitted_session_title: None,
             last_ts_ms: 0,
         }
@@ -369,8 +377,16 @@ impl ClaudeTranslator {
         // Only the main transcript names the session; subagent transcripts
         // are read elsewhere. Scan before fork history is split off: a fork
         // copies its parent's title rows along with that history.
-        if let Some(title) = rows.iter().rev().find_map(SessionTitleRecord::title) {
-            self.session_title = Some(title);
+        for (kind, title) in rows.iter().filter_map(SessionTitleRecord::title) {
+            let last = match kind {
+                SessionTitleKind::CustomTitle => &mut self.last_custom_title,
+                SessionTitleKind::AiTitle => &mut self.last_ai_title,
+                SessionTitleKind::Other => continue,
+            };
+            if last.as_ref() != Some(&title) {
+                *last = Some(title.clone());
+                self.session_title = Some(title);
+            }
         }
         cursor.buffered.extend(rows);
         if fields.import_through_offset.is_none() && self.last_turn_id.is_none() {
