@@ -90,6 +90,8 @@ impl TranslatorFactory for crate::agents::Codex {
             compaction_trigger_by_turn: RecentMap::default(),
             compaction_spans: RecentSet::default(),
             pending: None,
+            thread_name: None,
+            emitted_thread_name: None,
             git: GitMetadataCache::shared(),
         })
     }
@@ -227,6 +229,13 @@ struct CodexTranslator {
     compaction_trigger_by_turn: RecentMap<String, String>,
     compaction_spans: RecentSet<String>,
     pending: Option<PendingWork>,
+    /// The latest thread name captured with this session's hooks.
+    #[serde(default)]
+    thread_name: Option<String>,
+    /// The name last written to the main root span. A capture repeating it
+    /// does not emit another rename.
+    #[serde(default)]
+    emitted_thread_name: Option<String>,
     #[serde(skip, default = "GitMetadataCache::shared")]
     git: Arc<GitMetadataCache>,
 }
@@ -240,6 +249,16 @@ impl AgentTranslator for CodexTranslator {
         self.first_observed_ms.get_or_insert(event.ts_ms);
         let payload = &event.payload;
         let mut ops = Vec::new();
+        // Subagent hooks carry the parent's session id; a name captured for
+        // any other thread never renames this session's root. Imports run
+        // under a namespaced session id, so compare the native thread id.
+        if let Some(captured) =
+            crate::agents::codex::ThreadName::decode(payload).filter(|captured| {
+                captured.thread_id == crate::ids::native_session_id(&event.session_id)
+            })
+        {
+            self.thread_name = Some(captured.name);
+        }
 
         // --- hook-specific side effects (before catch-up) ---
         match event.event.as_str() {
@@ -296,6 +315,10 @@ impl AgentTranslator for CodexTranslator {
         } else {
             self.finish_deferred_hook(self.deferred_hook(event, agent_id.is_none()), &mut ops);
         }
+        // A root opened during this catch-up already carries the name; an
+        // existing root is renamed here. A root that opens during pending
+        // catch-up picks the name up in `open_root`.
+        self.rename_main_root(event.ts_ms, &mut ops);
 
         Ok(ops)
     }
@@ -447,6 +470,26 @@ impl CodexTranslator {
             path.to_string(),
             Scope::new(path, ScopeKind::Main, turn_parent),
         );
+    }
+
+    /// Apply the latest captured thread name to an open main root. Whichever
+    /// name, automatic or explicit, was captured last wins.
+    fn rename_main_root(&mut self, ts_ms: i64, ops: &mut Vec<SpanOp>) {
+        if !self.root_opened || self.thread_name == self.emitted_thread_name {
+            return;
+        }
+        let Some(name) = self.thread_name.clone() else {
+            return;
+        };
+        ops.push(SpanOp::Merge(SpanRow {
+            span_id: self.root_span_id.clone(),
+            root_span_id: self.effective_root_span_id.clone(),
+            parent_span_ids: self.external_parent_span_id.clone().into_iter().collect(),
+            name: name.clone(),
+            late_merge_key: Some(format!("session:name:{ts_ms}")),
+            ..Default::default()
+        }));
+        self.emitted_thread_name = Some(name);
     }
 
     fn update_open_main_root_source(&self, ops: &mut Vec<SpanOp>) {
@@ -733,10 +776,12 @@ impl CodexTranslator {
                     return;
                 }
                 self.root_opened = true;
-                let name = match str_field(payload, "cwd") {
-                    Some(cwd) => format!("codex: {}", basename(&cwd)),
-                    None => "codex session".to_string(),
+                let name = match (&self.thread_name, str_field(payload, "cwd")) {
+                    (Some(thread_name), _) => thread_name.clone(),
+                    (None, Some(cwd)) => format!("codex: {}", basename(&cwd)),
+                    (None, None) => "codex session".to_string(),
                 };
+                self.emitted_thread_name = self.thread_name.clone();
                 let cwd = str_field(payload, "cwd");
                 self.root_cwd = cwd.clone();
                 let root_start_ms = self

@@ -29,6 +29,30 @@ pub(super) struct Tail {
     started: bool,
     checkpoints: usize,
     last_len: u64,
+    /// The thread's session index and id, known once envelopes are built.
+    index: Option<(PathBuf, String)>,
+    /// The index's size and modification time when it was last read.
+    index_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    /// The thread name on the last emitted envelope.
+    last_name: Option<String>,
+}
+
+impl Tail {
+    /// The thread's current name when the index changed since it was last
+    /// read, or `None` when it did not (or cannot be read).
+    fn refreshed_name(&mut self) -> Option<Option<String>> {
+        let (index, thread_id) = self.index.as_ref()?;
+        let metadata = std::fs::metadata(index).ok()?;
+        let stamp = (metadata.len(), metadata.modified().ok());
+        if self.index_stamp == Some(stamp) {
+            return None;
+        }
+        self.index_stamp = Some(stamp);
+        Some(
+            crate::agents::codex::ThreadName::capture(index, thread_id)
+                .map(|captured| captured.name),
+        )
+    }
 }
 
 impl TailSession for Tail {
@@ -37,7 +61,18 @@ impl TailSession for Tail {
         path: &Path,
         records: &IncrementalRecords,
     ) -> anyhow::Result<Vec<Envelope>> {
-        envelopes(path, &records.values)
+        let events = envelopes(path, &records.values)?;
+        if let Some(first) = events.first() {
+            let index = crate::agents::codex::session_index::path_in(&codex_home_for(path));
+            self.index = Some((index, first.session_id.clone()));
+        }
+        Ok(events)
+    }
+
+    fn changed_outside_transcript(&mut self) -> bool {
+        // A rename while the rollout is idle changes only the index.
+        self.refreshed_name()
+            .is_some_and(|name| name.is_some() && name != self.last_name)
     }
 
     fn poll(
@@ -70,6 +105,8 @@ impl TailSession for Tail {
             .last()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transcript import is missing its terminal envelope"))?;
+        let name =
+            crate::agents::codex::ThreadName::decode(&tail.payload).map(|captured| captured.name);
         if finalize {
             out.extend(
                 middle
@@ -78,7 +115,7 @@ impl TailSession for Tail {
                     .cloned(),
             );
             out.push(tail);
-        } else if len != self.last_len {
+        } else if len != self.last_len || (name.is_some() && name != self.last_name) {
             tail.event = "ImportCheckpoint".into();
             if let Some(payload) = tail.payload.as_object_mut() {
                 payload.insert("hook_event_name".into(), json!("ImportCheckpoint"));
@@ -86,6 +123,9 @@ impl TailSession for Tail {
             out.push(tail);
         }
         self.last_len = len;
+        if name.is_some() {
+            self.last_name = name;
+        }
         Ok(out)
     }
 }
@@ -129,9 +169,7 @@ pub(super) fn layout(roots: Vec<PathBuf>) -> TranscriptLayout {
 }
 
 fn roots(home: &Path) -> Vec<PathBuf> {
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
+    let codex_home = crate::paths::codex_home_in(home);
     vec![
         codex_home.join("sessions"),
         codex_home.join("archived_sessions"),
@@ -163,19 +201,22 @@ pub(super) fn envelopes(path: &Path, records: &[Value]) -> anyhow::Result<Vec<En
     let (start_ms, end_ms) = timestamp_bounds(records);
     let transcript_path = path.to_string_lossy();
     let last_message = last_message(records);
+    let index = crate::agents::codex::session_index::path_in(&codex_home_for(path));
+    let mut start_payload = json!({
+        "session_id": session_id,
+        "hook_event_name": "SessionStart",
+        "transcript_path": transcript_path,
+        "source": "import",
+        "_bt_import_through_ms": start_ms
+    });
+    crate::agents::codex::ThreadName::stamp(&mut start_payload, &index, &session_id);
     let mut events = vec![envelope(
         "codex",
         source_version.clone(),
         &session_id,
         "SessionStart",
         start_ms,
-        json!({
-            "session_id": session_id,
-            "hook_event_name": "SessionStart",
-            "transcript_path": transcript_path,
-            "source": "import",
-            "_bt_import_through_ms": start_ms
-        }),
+        start_payload,
     )];
     let mut checkpoints = records
         .iter()
@@ -218,21 +259,38 @@ pub(super) fn envelopes(path: &Path, records: &[Value]) -> anyhow::Result<Vec<En
         source_version.clone(),
         &mut visited,
     )?;
+    let mut stop_payload = json!({
+        "session_id": session_id,
+        "hook_event_name": "Stop",
+        "transcript_path": transcript_path,
+        "last_agent_message": last_message,
+        "_bt_import_through_ms": end_ms
+    });
+    // Tailing re-labels this envelope as each poll's checkpoint, so a live
+    // tail also picks up later renames.
+    crate::agents::codex::ThreadName::stamp(&mut stop_payload, &index, &session_id);
     events.push(envelope(
         "codex",
         source_version,
         &session_id,
         "Stop",
         end_ms,
-        json!({
-            "session_id": session_id,
-            "hook_event_name": "Stop",
-            "transcript_path": transcript_path,
-            "last_agent_message": last_message,
-            "_bt_import_through_ms": end_ms
-        }),
+        stop_payload,
     ));
     Ok(events)
+}
+
+/// The Codex home that owns a rollout: the parent of its `sessions` or
+/// `archived_sessions` root, else the configured Codex home.
+fn codex_home_for(path: &Path) -> PathBuf {
+    let root = transcript_search_root(path);
+    match root.file_name().and_then(|name| name.to_str()) {
+        Some("sessions" | "archived_sessions") => root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(crate::paths::codex_home),
+        _ => crate::paths::codex_home(),
+    }
 }
 
 fn append_subagent_events(

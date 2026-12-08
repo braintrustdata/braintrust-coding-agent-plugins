@@ -2747,3 +2747,222 @@ fn codex_llms_closed_normally_get_no_usage_note() {
     assert_eq!(llms.len(), 1, "{llms:?}");
     assert!(!llm_metadata(llms[0]).contains_key("usage_unavailable_reason"));
 }
+
+fn named(session: &str, event: &str, path: &str, thread_id: &str, name: &str) -> Envelope {
+    envelope(
+        session,
+        event,
+        path,
+        json!({ "_bt_codex_thread_name": { "thread_id": thread_id, "name": name } }),
+    )
+}
+
+/// Names written to the root by each op batch: the Insert's name or a Merge
+/// that renames it.
+fn root_names(ops: &[SpanOp], root_span_id: &str) -> Vec<String> {
+    ops.iter()
+        .filter_map(|op| match op {
+            SpanOp::Insert(row) | SpanOp::Merge(row)
+                if row.span_id == root_span_id && !row.name.is_empty() =>
+            {
+                Some(row.name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn codex_thread_name_renames_the_session_root_and_the_last_name_wins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    write_transcript(&transcript);
+    let path = transcript.to_str().unwrap();
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("codex", "thread-a");
+    let ctx = SessionCtx {
+        session_id: "thread-a".into(),
+        config: None,
+    };
+
+    // A name captured before the root opens becomes its initial name.
+    let mut ops = Vec::new();
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named(
+            "thread-a",
+            "SessionStart",
+            path,
+            "thread-a",
+            "Can you review",
+        ),
+        &mut ops,
+    );
+    let root_span_id = ops
+        .iter()
+        .find_map(|op| match op {
+            SpanOp::Insert(row)
+                if row.span_type == SpanType::Task && row.parent_span_ids.is_empty() =>
+            {
+                Some(row.span_id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(root_names(&ops, &root_span_id), ["Can you review"]);
+
+    // The generated title replaces the placeholder with a merge on the root.
+    let mut batch = Vec::new();
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named(
+            "thread-a",
+            "UserPromptSubmit",
+            path,
+            "thread-a",
+            "Review update failure",
+        ),
+        &mut batch,
+    );
+    let renames: Vec<&SpanRow> = batch
+        .iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row) if row.span_id == root_span_id && !row.name.is_empty() => Some(row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(renames.len(), 1);
+    assert_eq!(renames[0].name, "Review update failure");
+    assert!(renames[0].input.is_none() && renames[0].metadata.is_none());
+    assert!(renames[0].end_ms.is_none() && renames[0].output.is_none());
+    ops.extend(batch);
+
+    // Repeating the emitted name, omitting a capture, or capturing another
+    // thread's name leaves the root alone.
+    for event in [
+        named(
+            "thread-a",
+            "PostToolUse",
+            path,
+            "thread-a",
+            "Review update failure",
+        ),
+        envelope("thread-a", "PreToolUse", path, json!({})),
+        named(
+            "thread-a",
+            "SubagentStart",
+            path,
+            "child-thread",
+            "Subagent title",
+        ),
+    ] {
+        let mut batch = Vec::new();
+        handle_and_drain(&mut translator, &ctx, &event, &mut batch);
+        assert!(root_names(&batch, &root_span_id).is_empty(), "{batch:?}");
+        ops.extend(batch);
+    }
+
+    // An explicit rename back to an earlier name is still the latest name.
+    // The duplicate check survives retirement and restore.
+    let mut batch = Vec::new();
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named(
+            "thread-a",
+            "UserPromptSubmit",
+            path,
+            "thread-a",
+            "Can you review",
+        ),
+        &mut batch,
+    );
+    assert_eq!(root_names(&batch, &root_span_id), ["Can you review"]);
+    ops.extend(batch);
+    let state = translator.save_state().unwrap();
+    let mut translator = registry.create("codex", "thread-a");
+    translator.restore_state(&state).unwrap();
+    let mut batch = Vec::new();
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named("thread-a", "Stop", path, "thread-a", "Can you review"),
+        &mut batch,
+    );
+    assert!(root_names(&batch, &root_span_id).is_empty(), "{batch:?}");
+    ops.extend(batch);
+
+    assert_merges_preserve_insert_identity(&ops);
+    let rows = reduce(ops);
+    let root = &rows[&root_span_id];
+    assert_eq!(root.name, "Can you review");
+    assert_eq!(
+        root.metadata.as_ref().unwrap()["session_id"],
+        json!("session-1")
+    );
+}
+
+#[test]
+fn codex_thread_name_after_the_root_opens_renames_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    write_transcript(&transcript);
+    let path = transcript.to_str().unwrap();
+    let mut translator = Registry::default_agents().create("codex", "thread-a");
+    let ctx = SessionCtx {
+        session_id: "thread-a".into(),
+        config: None,
+    };
+    let mut ops = Vec::new();
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &envelope("thread-a", "SessionStart", path, json!({})),
+        &mut ops,
+    );
+    // The automatic title is written after the first turn and seen by the
+    // next hook.
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named("thread-a", "Stop", path, "thread-a", "List project files"),
+        &mut ops,
+    );
+    let rows = reduce(ops);
+    find(&rows, SpanType::Task, "List project files");
+    assert!(!rows.values().any(|row| row.name == "codex: myapp"));
+}
+
+#[test]
+fn codex_thread_name_applies_to_an_imported_session() {
+    // Imports run under `<thread>\u{1f}import\u{1f}<run>`; the captured name
+    // still carries the native thread id.
+    let session = "thread-a\u{1f}import\u{1f}run-1";
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    write_transcript(&transcript);
+    let path = transcript.to_str().unwrap();
+    let mut translator = Registry::default_agents().create("codex", session);
+    let ctx = SessionCtx {
+        session_id: session.into(),
+        config: None,
+    };
+    let mut ops = Vec::new();
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named(session, "SessionStart", path, "thread-a", "Imported title"),
+        &mut ops,
+    );
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named(session, "Stop", path, "thread-a", "Imported title"),
+        &mut ops,
+    );
+    let rows = reduce(ops);
+    find(&rows, SpanType::Task, "Imported title");
+    assert!(!rows.values().any(|row| row.name == "codex: myapp"));
+}

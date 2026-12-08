@@ -160,6 +160,19 @@ pub fn agent_settings_path(source: &str, explicit: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Codex's home directory: `CODEX_HOME` when set, else `~/.codex`.
+pub(crate) fn codex_home() -> PathBuf {
+    codex_home_in(&home())
+}
+
+/// [`codex_home`] relative to an explicit user home directory.
+pub(crate) fn codex_home_in(home: &Path) -> PathBuf {
+    crate::env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+}
+
 /// Muse Code's user configuration directory.
 pub(crate) fn muse_config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")

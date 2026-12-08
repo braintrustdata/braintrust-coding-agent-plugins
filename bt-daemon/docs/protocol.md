@@ -514,6 +514,18 @@ profiles, organizations, and destinations while sharing one daemon.
   Entries written before mirroring instead carry the whole transcript inline
   as `_bt_transcript_snapshot`, which translators still accept. Mirrors are
   GC'd after the retention period once no retained session references them.
+- **Codex thread names.** Codex records thread names, including automatic
+  titles and explicit renames, only in its shared, append-only
+  `$CODEX_HOME/session_index.jsonl`, where the latest line for a thread id
+  wins. `bt trace hook` reads that line backwards from the end of the file
+  (bounded to the last 4 MiB) and stamps
+  `_bt_codex_thread_name: {thread_id, name, updated_at?}` on the payload, where
+  `updated_at` is the index entry's timestamp, so renaming back to an earlier
+  name is not deduplicated as a replay of that capture; transcript import
+  does the same from the rollout's Codex home. The translator reads only that
+  field, so replay never consults the mutable index. When the captured name
+  differs from the last one written, the session root is renamed with a
+  `Merge`. A name Codex writes after a hook is applied at the next hook.
 - **Managed-run acceptance records.** Alongside session storage, each accepted
   event that carries a `managed_run_id` also appends `{session_id, route}` to
   `<data_dir>/managed-runs/<managed_run_id>.ndjson`. `managed_run.flush` reads
