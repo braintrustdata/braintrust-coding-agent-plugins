@@ -1690,3 +1690,34 @@ fn pi_default_root_name_includes_the_native_session_id() {
         .collect();
     assert_eq!(names, ["Again", default.as_str()]);
 }
+
+#[test]
+fn pi_adopted_legacy_root_restores_the_session_id_default_when_cleared() {
+    let native = "01a25705-081e-776c-a5d6-681f7860b0d4";
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "daemon-session");
+    let mut start = event("session_start", 1, json!({"reason":"resume"}));
+    start.payload["native_session_id"] = json!(native);
+    start.payload["legacy_resume"] = json!({
+        "span":"legacy-root",
+        "trace":"legacy-trace-root",
+        "turns":3,
+        "tools":7,
+    });
+    let mut ops = Vec::new();
+    feed(
+        &mut translator,
+        vec![start, renamed(2, Some("Named")), renamed(3, None)],
+        &mut ops,
+    );
+    let names: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row) if row.span_id == "legacy-root" && !row.name.is_empty() => {
+                Some(row.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["Named".to_string(), format!("Pi: {native}")]);
+}

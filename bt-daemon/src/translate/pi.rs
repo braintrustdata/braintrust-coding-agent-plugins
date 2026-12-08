@@ -125,6 +125,15 @@ impl AgentTranslator for PiTranslator {
     fn handle(&mut self, envelope: &Envelope, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
         self.last_ts = self.last_ts.max(envelope.ts_ms);
         let event = envelope.payload.get("event").unwrap_or(&envelope.payload);
+        // Record the id before opening the root: an adopted legacy root
+        // returns early but still restores this default when a name clears.
+        if let Some(id) = SessionIdentity::deserialize(&envelope.payload)
+            .ok()
+            .and_then(|identity| identity.native_session_id)
+            .filter(|id| !id.is_empty())
+        {
+            self.native_session_id = Some(id);
+        }
         let mut ops = self.ensure_root(envelope, ctx);
         if let Some(cwd) = envelope.payload.get("cwd").and_then(Value::as_str) {
             self.root_cwd = Some(cwd.to_string());
@@ -338,14 +347,6 @@ impl PiTranslator {
         }
         self.external_parent = None;
         self.effective_root_span_id = self.root_span_id.clone();
-        if let Some(id) = envelope
-            .payload
-            .get("native_session_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
-            self.native_session_id = Some(id.to_string());
-        }
         let mut metadata = serde_json::Map::new();
         metadata.insert("session_id".into(), json!(ctx.session_id));
         metadata.insert("source".into(), json!("pi"));
@@ -864,6 +865,13 @@ struct LegacyContinuation {
     parent_span_id: Option<String>,
     total_turns: u32,
     total_tool_calls: u32,
+}
+
+/// The native session id the extension adds to every event.
+#[derive(Deserialize)]
+struct SessionIdentity {
+    #[serde(default)]
+    native_session_id: Option<String>,
 }
 
 /// Envelope fields the extension adds to `session_start`.
