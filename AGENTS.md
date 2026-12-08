@@ -26,10 +26,10 @@ Plugin hooks are thin fail-open shell launchers that invoke
 
 ## Adding a coding-agent integration
 
-For complete integrations, use `$add-coding-agent-integration` to delegate the
-tracing audit, translator, capture, setup, managed run, import/attach, testing,
-and shipping work to the corresponding repo-local skills. Use a component skill
-directly for focused work. Every integration uses one source identity and daemon
+For a complete integration, `$add-coding-agent-integration` maps the tracing
+audit, translator, capture, setup, managed run, import/attach, testing, and
+shipping work to the repo-local skill for each part. For focused work, use the
+component skill directly. Every integration uses one source identity and daemon
 translator; hooks and plugins remain thin, fail-open, credential-free forwarders.
 
 Follow the [Braintrust instrumentation specification](https://github.com/braintrustdata/braintrust-spec/blob/main/skills/instrumentation-spec/SKILL.md)
@@ -39,7 +39,8 @@ limitation and preserve known parent totals rather than inventing attribution.
 
 ## Local development
 
-Use concrete Rust types for every known schema. Decode JSON at the input
+Use concrete Rust types for every known schema, so the compiler checks each
+field access and each schema is defined once. Decode JSON at the input
 boundary, then pass typed structs and enums through the implementation; serialize
 them at the output boundary. Share schema types across hooks, setup, managed
 runs, transcript import, replay, and other consumers of the same data instead of
@@ -173,13 +174,15 @@ commit, stamps versions only on the runner, and **overwrites the shared test
 distribution repository** without committing source changes or creating tags
 or releases. It does not require a PR.
 
-Prepare a separate version-bump PR for each Pi or OpenCode release, using a
-branch outside `release/`: that prefix is reserved for the distribution release
-workflow. After merging, delete its branch and dispatch the corresponding npm
-workflow against the merge SHA before creating the next version-bump branch.
-Wait for its configure job to finish before creating another branch. Configure
-checks the first remote branch containing the SHA, which must be `main`; check
-the job output for other existing branches that may cause validation to fail.
+Pi and OpenCode release through their npm workflows, dispatched against a
+merged version-bump SHA. Their configure job records the first remote branch
+that contains that SHA, and validation fails unless it is `main`, so any other
+branch containing the SHA can block the release. Prepare a separate
+version-bump PR for each release on a branch outside `release/`, which is
+reserved for the distribution release workflow. After merging, delete the
+branch, dispatch the npm workflow against the merge SHA, and wait for configure
+to finish before creating another branch. If validation fails, configure's
+`branch` output shows which branch it found.
 
 Codex and Cursor deployments can run their installed-plugin smoke workflows,
 which trace a real CLI session through the daemon when `OPENAI_API_KEY` or
