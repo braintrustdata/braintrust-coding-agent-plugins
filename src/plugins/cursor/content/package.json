@@ -2,7 +2,7 @@
   "name": "braintrust",
   "displayName": "Braintrust",
   "description": "Connect Grok Build desktop to Braintrust for AI-powered access to your projects, experiments, and logs",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "braintrustdata",
   "license": "MIT",
   "repository": {
