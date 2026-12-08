@@ -2705,7 +2705,7 @@ fn session_names(ops: &[SpanOp], session_id: &str) -> (String, String, Vec<(Stri
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no span for session {session_id}"));
+        .expect("no span for the session");
     let renames = ops
         .iter()
         .filter_map(|op| match op {
