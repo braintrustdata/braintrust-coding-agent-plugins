@@ -122,7 +122,7 @@ impl LocalCapture {
                     "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
                     self.receiver.url.clone(),
                 ),
-                ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json".into()),
+                ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf".into()),
                 ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", String::new()),
             ],
             ..Injection::default()
