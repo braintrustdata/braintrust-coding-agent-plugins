@@ -42,7 +42,6 @@ impl DevinTranslator {
             if let Some(turn) = self.export_turn(prompt, unique_prompt, &replies) {
                 if let Some(at) = user.timestamp {
                     let mut row = self.turn(turn.clone());
-                    row.is_turn = false;
                     row.start_ms = Some(at.timestamp_millis());
                     row.metadata = Some(json!({"timing_source": "atif_user_step_timestamp"}));
                     ops.push(SpanOp::Merge(row));

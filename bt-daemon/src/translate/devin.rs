@@ -20,6 +20,7 @@ impl TranslatorFactory for Devin {
             root_emitted: false,
             root_end_ms: None,
             turns: RecentMap::default(),
+            turn_count: 0,
             started_spans: RecentSet::default(),
             finished_tools: RecentSet::default(),
             observed_prompts: RecentMap::default(),
@@ -39,6 +40,8 @@ struct DevinTranslator {
     #[serde(default)]
     root_end_ms: Option<i64>,
     turns: RecentMap<String, bool>,
+    #[serde(default)]
+    turn_count: u64,
     started_spans: RecentSet<String>,
     finished_tools: RecentSet<String>,
     #[serde(default)]
@@ -74,8 +77,7 @@ impl DevinTranslator {
         SpanRow {
             parent_span_ids: vec![self.root.clone()],
             turn_span_id: Some(span_id.clone()),
-            is_turn: true,
-            ..self.row(span_id, "turn".into())
+            ..self.row(span_id, String::new())
         }
     }
 
@@ -273,10 +275,13 @@ impl AgentTranslator for DevinTranslator {
                     row.input = Some(json!([{"role": "user", "content": prompt}]));
                 }
                 if submitted.is_none() {
+                    self.turn_count += 1;
+                    row.name = format!("Turn {}", self.turn_count);
+                    row.is_turn = true;
+                    add_metadata(&mut row, "turn_number", json!(self.turn_count));
                     self.track_open(&row);
                     ops.push(SpanOp::Insert(row));
                 } else {
-                    row.is_turn = false;
                     ops.push(SpanOp::Merge(row));
                 }
             }
@@ -293,7 +298,6 @@ impl AgentTranslator for DevinTranslator {
                 last_assistant_message,
             } => turn.map(|id| {
                 let mut row = self.turn(id);
-                row.is_turn = false;
                 row.end_ms = Some(ts);
                 row.output = last_assistant_message
                     .map(|content| json!([{"role": "assistant", "content": content}]));

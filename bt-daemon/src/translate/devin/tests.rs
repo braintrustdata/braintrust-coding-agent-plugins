@@ -54,6 +54,8 @@ fn correlates_overlapping_tools_and_captures_the_final_reply_after_restore() {
         json!({"prompt_id": "p", "prompt": "Read both files", "source": "user"}),
     );
     let turn = submit[0].row();
+    assert_eq!(turn.name, "Turn 1");
+    assert_eq!(turn.metadata.as_ref().unwrap()["turn_number"], 1);
     assert_eq!(turn.parent_span_ids, [root.span_id.as_str()]);
     assert_eq!(
         turn.input,
@@ -115,6 +117,7 @@ fn correlates_overlapping_tools_and_captures_the_final_reply_after_restore() {
         json!({"prompt_id": "p", "stop_hook_active": false, "last_assistant_message": "One file is missing"}),
     );
     assert_eq!(stop[0].row().span_id, turn.span_id);
+    assert!(stop[0].row().name.is_empty());
     assert_eq!(
         stop[0].row().output,
         Some(json!([{"role": "assistant", "content": "One file is missing"}]))
@@ -156,6 +159,11 @@ fn correlates_overlapping_tools_and_captures_the_final_reply_after_restore() {
     assert_eq!(resumed[0].row().end_ms, Some(80));
     assert_eq!(resumed[1].row().parent_span_ids, [root.span_id.as_str()]);
     assert_ne!(resumed[1].row().span_id, turn.span_id);
+    assert_eq!(resumed[1].row().name, "Turn 2");
+    assert_eq!(
+        resumed[1].row().metadata.as_ref().unwrap()["turn_number"],
+        2
+    );
 }
 
 #[test]
@@ -287,7 +295,7 @@ fn enriches_captured_turn_with_model_steps_after_restore() {
             "schema_version": "ATIF-v1.7", "session_id": "devin-fixture",
             "agent": {"version":"3000.16.16"},
             "steps": [
-                {"source":"user","step_id":1,"message":"Read a file"},
+                {"source":"user","step_id":1,"message":"Read a file","timestamp":"2026-12-08T16:54:12.546Z"},
                 {"source":"agent","step_id":2,"model_name":"model-a",
                  "timestamp":"2026-12-08T16:54:12.552Z","message":"I'll read it.",
                  "metrics":{"prompt_tokens":10,"completion_tokens":2,"cached_tokens":5},
@@ -299,6 +307,11 @@ fn enriches_captured_turn_with_model_steps_after_restore() {
         }
     });
     let ops = send(&mut *translator, "SessionEnd", 30, snapshot.clone());
+    let timing = ops.iter().find(|op| {
+        let row = op.row();
+        row.span_id == turn.span_id && row.start_ms.is_some()
+    });
+    assert!(timing.is_some_and(|op| op.row().name.is_empty()));
     let models: Vec<_> = ops
         .iter()
         .map(SpanOp::row)
