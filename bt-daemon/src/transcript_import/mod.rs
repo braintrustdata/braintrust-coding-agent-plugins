@@ -65,6 +65,13 @@ pub(crate) trait TailSession: Send {
         finalize: bool,
     ) -> anyhow::Result<Vec<Envelope>>;
 
+    /// Whether state outside the transcript changed since the last poll, so
+    /// an unchanged transcript still needs a poll. Codex thread names, for
+    /// example, change only in Codex's separate session index.
+    fn changed_outside_transcript(&mut self) -> bool {
+        false
+    }
+
     /// Whether a rewritten transcript continues with the same translator
     /// instead of starting a new one. If so, the fresh tail that replaces this
     /// one receives [`Self::rewritten`].
@@ -488,7 +495,11 @@ impl TranscriptTail {
             Err(_) if !finalize => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        if refresh == Refresh::Unchanged && !finalize && !self.retry_envelopes {
+        if refresh == Refresh::Unchanged
+            && !finalize
+            && !self.retry_envelopes
+            && !self.session.changed_outside_transcript()
+        {
             return Ok(Vec::new());
         }
         if refresh == Refresh::Reset {
@@ -1472,6 +1483,53 @@ mod tests {
         assert!(second.iter().all(|event| event.event != "SessionStart"));
         assert_eq!(second.last().unwrap().event, "ImportCheckpoint");
         assert_eq!(tail.poll(true).unwrap().last().unwrap().event, "Stop");
+    }
+
+    #[test]
+    fn codex_tail_reports_a_rename_while_the_rollout_is_idle() {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-2026-01-01T00-00-01-thread-a.jsonl");
+        std::fs::write(
+            &rollout,
+            [
+                json!({"timestamp":"2026-01-01T00:00:01Z","type":"session_meta","payload":{"id":"thread-a"}}),
+                json!({"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}),
+            ]
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+        let index = home.path().join("session_index.jsonl");
+        let mut lines = String::from("{\"id\":\"thread-a\",\"thread_name\":\"Placeholder\"}\n");
+        std::fs::write(&index, &lines).unwrap();
+        let name = |event: &Envelope| event.payload["_bt_codex_thread_name"]["name"].clone();
+
+        let mut tail = TranscriptTail::new(rollout.clone(), ImportSource::Codex);
+        let first = tail.poll(false).unwrap();
+        assert_eq!(name(first.last().unwrap()), json!("Placeholder"));
+        assert!(tail.poll(false).unwrap().is_empty(), "nothing changed");
+
+        // Codex writes its generated title to the index after the turn,
+        // without touching the rollout.
+        lines.push_str("{\"id\":\"thread-a\",\"thread_name\":\"Generated title\"}\n");
+        std::fs::write(&index, &lines).unwrap();
+        let renamed = tail.poll(false).unwrap();
+        assert_eq!(renamed.len(), 1, "{renamed:?}");
+        assert_eq!(renamed[0].event, "ImportCheckpoint");
+        assert_eq!(name(&renamed[0]), json!("Generated title"));
+        assert!(
+            tail.poll(false).unwrap().is_empty(),
+            "the rename is reported once"
+        );
+
+        // Another thread's entry changes the index but not this thread's name.
+        lines.push_str("{\"id\":\"thread-b\",\"thread_name\":\"Other\"}\n");
+        std::fs::write(&index, &lines).unwrap();
+        assert!(tail.poll(false).unwrap().is_empty());
     }
 
     #[test]

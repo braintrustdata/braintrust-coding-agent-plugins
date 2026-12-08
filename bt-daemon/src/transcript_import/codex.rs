@@ -29,6 +29,30 @@ pub(super) struct Tail {
     started: bool,
     checkpoints: usize,
     last_len: u64,
+    /// The thread's session index and id, known once envelopes are built.
+    index: Option<(PathBuf, String)>,
+    /// The index's size and modification time when it was last read.
+    index_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    /// The thread name on the last emitted envelope.
+    last_name: Option<String>,
+}
+
+impl Tail {
+    /// The thread's current name when the index changed since it was last
+    /// read, or `None` when it did not (or cannot be read).
+    fn refreshed_name(&mut self) -> Option<Option<String>> {
+        let (index, thread_id) = self.index.as_ref()?;
+        let metadata = std::fs::metadata(index).ok()?;
+        let stamp = (metadata.len(), metadata.modified().ok());
+        if self.index_stamp == Some(stamp) {
+            return None;
+        }
+        self.index_stamp = Some(stamp);
+        Some(
+            crate::agents::codex::ThreadName::capture(index, thread_id)
+                .map(|captured| captured.name),
+        )
+    }
 }
 
 impl TailSession for Tail {
@@ -37,7 +61,18 @@ impl TailSession for Tail {
         path: &Path,
         records: &IncrementalRecords,
     ) -> anyhow::Result<Vec<Envelope>> {
-        envelopes(path, &records.values)
+        let events = envelopes(path, &records.values)?;
+        if let Some(first) = events.first() {
+            let index = crate::agents::codex::session_index::path_in(&codex_home_for(path));
+            self.index = Some((index, first.session_id.clone()));
+        }
+        Ok(events)
+    }
+
+    fn changed_outside_transcript(&mut self) -> bool {
+        // A rename while the rollout is idle changes only the index.
+        self.refreshed_name()
+            .is_some_and(|name| name.is_some() && name != self.last_name)
     }
 
     fn poll(
@@ -70,6 +105,8 @@ impl TailSession for Tail {
             .last()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transcript import is missing its terminal envelope"))?;
+        let name =
+            crate::agents::codex::ThreadName::decode(&tail.payload).map(|captured| captured.name);
         if finalize {
             out.extend(
                 middle
@@ -78,7 +115,7 @@ impl TailSession for Tail {
                     .cloned(),
             );
             out.push(tail);
-        } else if len != self.last_len {
+        } else if len != self.last_len || (name.is_some() && name != self.last_name) {
             tail.event = "ImportCheckpoint".into();
             if let Some(payload) = tail.payload.as_object_mut() {
                 payload.insert("hook_event_name".into(), json!("ImportCheckpoint"));
@@ -86,6 +123,9 @@ impl TailSession for Tail {
             out.push(tail);
         }
         self.last_len = len;
+        if name.is_some() {
+            self.last_name = name;
+        }
         Ok(out)
     }
 }
