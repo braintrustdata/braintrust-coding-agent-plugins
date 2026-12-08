@@ -55,6 +55,7 @@ impl Prepare {
             }
             let needs_overlay = parent.is_some()
                 || root.is_some()
+                || (is_root && config.root_span_name.is_some() && (insert || !row.name.is_empty()))
                 || (insert
                     && (is_root || subagent)
                     && (!config.tags.is_empty()
@@ -95,6 +96,11 @@ impl Prepare {
             if is_root {
                 if let Some(parent) = &parent {
                     row.parent_span_ids = vec![parent.clone()];
+                }
+                if let Some(name) = &config.root_span_name {
+                    if insert || !row.name.is_empty() {
+                        row.name = name.clone();
+                    }
                 }
             }
             if insert && (is_root || (self.source == "opencode" && is_subagent)) {
@@ -237,6 +243,7 @@ mod tests {
             additional_metadata: Some(
                 serde_json::json!({"custom": true, "source": "wrong", "_bt_private": true}),
             ),
+            root_span_name: Some("ci: review".into()),
             ..SessionRoute::default()
         }
         .with_auth(BackendAuth {
@@ -267,12 +274,49 @@ mod tests {
         Prepare::new("claude-code").apply(&mut routed, &config);
         let (SpanOp::Insert(root) | SpanOp::Merge(root)) = &routed[0];
         assert_eq!(root.tags.as_ref().unwrap(), &["route-tag"]);
+        assert_eq!(root.name, "ci: review");
         let metadata = root.metadata.as_ref().unwrap();
         assert_eq!(metadata["custom"], true);
         assert_eq!(metadata["source"], "claude-code");
         assert!(metadata.get("_bt_private").is_none());
         let (SpanOp::Insert(root) | SpanOp::Merge(root)) = &canonical[0];
+        assert_eq!(root.name, "Claude Code: workspace");
         assert!(root.tags.is_none());
         assert!(root.metadata.as_ref().unwrap().get("custom").is_none());
+    }
+
+    #[test]
+    fn root_span_name_replaces_root_inserts_and_renames() {
+        let config = SessionRoute {
+            root_span_name: Some("ci: review".into()),
+            ..SessionRoute::default()
+        }
+        .with_auth(BackendAuth {
+            token: String::new(),
+            api_url: None,
+            app_url: None,
+            org_name: None,
+            org_id: None,
+        });
+        let row = |span_id: &str, parent: Option<&str>, name: &str| crate::translate::SpanRow {
+            span_id: span_id.into(),
+            root_span_id: "root".into(),
+            parent_span_ids: parent.into_iter().map(Into::into).collect(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let mut ops = [
+            SpanOp::Insert(row("root", None, "Codex: repo")),
+            SpanOp::Insert(row("turn", Some("root"), "turn: 1")),
+            SpanOp::Merge(row("root", None, "thread title")),
+            SpanOp::Merge(row("root", None, "")),
+        ]
+        .map(super::super::live::SharedOp::new);
+        Prepare::new("codex").apply_shared(&mut ops, &config);
+        let names = ops.iter().map(|op| {
+            let (SpanOp::Insert(row) | SpanOp::Merge(row)) = op.as_ref();
+            row.name.as_str()
+        });
+        assert!(names.eq(["ci: review", "turn: 1", "ci: review", ""]));
     }
 }

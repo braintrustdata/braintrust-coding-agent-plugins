@@ -17,6 +17,8 @@ pub struct SessionConfig {
     pub tags: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub span_plugins: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_span_name: Option<String>,
 }
 
 impl SessionConfig {

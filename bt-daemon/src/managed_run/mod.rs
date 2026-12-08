@@ -114,6 +114,7 @@ async fn run_traced_inner(
     host: Option<crate::HostInfo>,
 ) -> anyhow::Result<std::process::ExitStatus> {
     args.validate_parent()?;
+    route.apply_root_span_name(args.root_span_name.as_deref())?;
     if let Some(components) = args.parent {
         route.destination = Some(wire::TraceDestination::ParentSpan { components });
     }
@@ -467,6 +468,7 @@ mod tests {
                 tags: Default::default(),
                 plugin: Vec::new(),
                 agent_args: Vec::new(),
+                root_span_name: None,
             },
             test_run_hook_command(),
             SessionRoute::default(),
@@ -489,6 +491,7 @@ mod tests {
                 tags: Default::default(),
                 plugin: Vec::new(),
                 agent_args: vec![OsString::from("--dangerously-bypass-hook-trust")],
+                root_span_name: None,
             },
             test_run_hook_command(),
             SessionRoute {

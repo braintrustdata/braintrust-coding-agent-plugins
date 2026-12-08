@@ -373,6 +373,7 @@ async fn attached_import_summary_reports_the_effective_parent_root() {
         additional_metadata: None,
         tags: Default::default(),
         span_plugins: Vec::new(),
+        root_span_name: None,
     };
 
     let summaries = import_transcript(
@@ -425,6 +426,7 @@ async fn import_uses_the_same_span_plugin_stage() {
                 additional_metadata: None,
                 tags: Default::default(),
                 span_plugins: vec![plugin],
+                root_span_name: None,
             }),
         )
         .await,
@@ -1204,6 +1206,7 @@ fn project(id: &str) -> SessionConfig {
         additional_metadata: None,
         tags: Default::default(),
         span_plugins: Vec::new(),
+        root_span_name: None,
     }
 }
 

@@ -313,6 +313,9 @@ pub struct RunArgs {
     /// Tag applied to each root span for this invocation. May be repeated or comma-separated.
     #[arg(long = "tag", env = "BRAINTRUST_TAGS", value_delimiter = ',')]
     pub tags: Vec<String>,
+    /// Name for each session root span in this invocation, replacing the agent's default.
+    #[arg(long, env = "BRAINTRUST_ROOT_SPAN_NAME", value_name = "NAME")]
+    pub root_span_name: Option<String>,
     /// Replace inherited span plugins instead of appending to them.
     #[arg(long)]
     pub no_inherit_plugins: bool,

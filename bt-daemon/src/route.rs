@@ -92,4 +92,21 @@ mod tests {
         let error = route.apply_tags(&[" ".into()]).unwrap_err();
         assert!(error.to_string().contains("must not be empty"));
     }
+
+    #[test]
+    fn root_span_name_overrides_a_route_after_trimming() {
+        let mut route = SessionRoute {
+            root_span_name: Some("saved".into()),
+            ..SessionRoute::default()
+        };
+        route.apply_root_span_name(None).unwrap();
+        assert_eq!(route.root_span_name.as_deref(), Some("saved"));
+        route.apply_root_span_name(Some(" PR 1: review ")).unwrap();
+        assert_eq!(route.root_span_name.as_deref(), Some("PR 1: review"));
+
+        let error = route.apply_root_span_name(Some(" ")).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("--root-span-name must not be empty"));
+    }
 }

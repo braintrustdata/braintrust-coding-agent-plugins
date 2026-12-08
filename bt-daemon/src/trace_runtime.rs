@@ -198,6 +198,7 @@ async fn session_config(
         additional_metadata: route.additional_metadata.clone(),
         tags: route.tags.clone(),
         span_plugins: route.span_plugins.clone(),
+        root_span_name: route.root_span_name.clone(),
     })
 }
 
@@ -1446,6 +1447,7 @@ mod tests {
             tags: Default::default(),
             plugin: Vec::new(),
             agent_args: Vec::new(),
+            root_span_name: None,
         };
         let parent = serde_json::from_value(serde_json::json!({
             "object_type": 2,
@@ -1510,6 +1512,7 @@ mod tests {
             tags: Default::default(),
             plugin: Vec::new(),
             agent_args: Vec::new(),
+            root_span_name: None,
         };
         let error = run_trace(
             TraceArgs {

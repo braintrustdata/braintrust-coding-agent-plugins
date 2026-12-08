@@ -852,6 +852,7 @@ mod tests {
             additional_metadata: None,
             tags: Default::default(),
             span_plugins: Vec::new(),
+            root_span_name: None,
         });
         sink.emit(&[SpanOp::Merge(SpanRow {
             span_id: "root".into(),
@@ -906,6 +907,7 @@ mod tests {
             additional_metadata: None,
             tags: Default::default(),
             span_plugins: Vec::new(),
+            root_span_name: None,
         });
         let turn = |error: Option<&str>, clear_error: bool| SpanRow {
             span_id: "turn".into(),

@@ -43,6 +43,7 @@ fn sample() -> Envelope {
             tags: Default::default(),
             additional_metadata: None,
             span_plugins: Vec::new(),
+            root_span_name: None,
         }),
     }
 }

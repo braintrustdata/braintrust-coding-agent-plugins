@@ -340,6 +340,19 @@ one of those commands:
 BRAINTRUST_TAGS=ci,release-validation bt trace run codex -- "summarize this change"
 ```
 
+### Root-span name
+
+Use `--root-span-name` on `bt trace run` to replace the agent's default name,
+such as `Claude Code: <workspace>`, on each session root span of that
+invocation. In automation, set `BRAINTRUST_ROOT_SPAN_NAME` instead:
+
+```bash
+BRAINTRUST_ROOT_SPAN_NAME="PR 123: review" bt trace run claude -- -p "review this change"
+```
+
+A persisted `braintrust.json` route can set `root_span_name` for hook-mode
+sessions; with `--inherit`, the flag overrides it for one invocation.
+
 Use `bt trace disable <agent>` to pause tracing while keeping the plugin and settings.
 Use `bt trace enable <agent>` to resume. If there is no saved configuration, or you provide
 explicit configuration options, `enable` runs installation and reports the result. Environment

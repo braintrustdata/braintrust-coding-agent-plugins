@@ -21,6 +21,9 @@ pub struct SessionRoute {
     /// setup, run, and import commands before entering a session route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub span_plugins: Vec<PathBuf>,
+    /// Name for each session root span, replacing the agent's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_span_name: Option<String>,
 }
 
 impl SessionRoute {
@@ -32,6 +35,7 @@ impl SessionRoute {
             additional_metadata: self.additional_metadata.clone(),
             tags: self.tags.clone(),
             span_plugins: self.span_plugins.clone(),
+            root_span_name: self.root_span_name.clone(),
         }
     }
 
@@ -114,6 +118,19 @@ impl SessionRoute {
             normalized.insert(tag.to_string());
         }
         self.tags = normalized;
+        Ok(())
+    }
+
+    /// Apply an invocation-local root-span name, rejecting a blank name.
+    pub(crate) fn apply_root_span_name(&mut self, name: Option<&str>) -> anyhow::Result<()> {
+        let Some(name) = name else {
+            return Ok(());
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("--root-span-name must not be empty");
+        }
+        self.root_span_name = Some(name.to_string());
         Ok(())
     }
 }

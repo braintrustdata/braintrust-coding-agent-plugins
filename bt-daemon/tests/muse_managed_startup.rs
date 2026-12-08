@@ -65,6 +65,7 @@ if [ "$1" = "--version" ]; then echo 'Muse Code 1.4.11'; exit 0; fi
             tags: Vec::new(),
             plugin: Vec::new(),
             agent_args: vec!["exec".into()],
+            root_span_name: None,
         },
         RunHookCommand {
             program: binary.into(),

@@ -331,6 +331,26 @@ mod tests {
     }
 
     #[test]
+    fn run_accepts_a_root_span_name() {
+        let run = Cli::try_parse_from([
+            "bt",
+            "run",
+            "claude",
+            "--root-span-name",
+            "PR 1: review",
+            "--",
+            "-p",
+            "review",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run.trace.command,
+            TraceCommand::Run(RunArgs { ref root_span_name, ref agent_args, .. })
+                if root_span_name.as_deref() == Some("PR 1: review") && agent_args.len() == 2
+        ));
+    }
+
+    #[test]
     fn setup_run_and_import_accept_tags() {
         let setup =
             Cli::try_parse_from(["bt", "setup", "claude", "--tag", "ci", "--tag", "docs"]).unwrap();

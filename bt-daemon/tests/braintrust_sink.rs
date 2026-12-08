@@ -35,6 +35,7 @@ fn session_config(base: &str) -> SessionConfig {
         additional_metadata: None,
         tags: Default::default(),
         span_plugins: Vec::new(),
+        root_span_name: None,
     }
 }
 

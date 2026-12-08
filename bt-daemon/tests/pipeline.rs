@@ -3198,6 +3198,7 @@ esac
                 tags: Vec::new(),
                 plugin: Vec::new(),
                 agent_args: vec![session_id.into(), mode.into()],
+                root_span_name: None,
             },
             RunHookCommand {
                 program: "unused-hook-command".into(),
@@ -3311,6 +3312,7 @@ async fn muse_managed_run_preserves_saved_settings_and_foreign_hooks() {
                 workspace.clone().into_os_string(),
                 "hello".into(),
             ],
+            root_span_name: None,
         },
         RunHookCommand {
             program: binary.into(),
@@ -3416,6 +3418,7 @@ async fn muse_managed_run_starts_its_isolated_daemon_before_sanitized_hooks() {
                     workspace.clone().into_os_string(),
                     "hello".into(),
                 ],
+                root_span_name: None,
             },
             RunHookCommand {
                 program: binary.into(),

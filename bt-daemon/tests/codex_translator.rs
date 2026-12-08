@@ -901,6 +901,7 @@ fn configured_ctx(session_id: &str, additional_metadata: Value) -> SessionCtx {
             additional_metadata: Some(additional_metadata),
             tags: ["ci".into(), "docs".into()].into_iter().collect(),
             span_plugins: Vec::new(),
+            root_span_name: None,
         }),
     }
 }
@@ -2226,6 +2227,7 @@ fn codex_root_source_merge_after_stop_keeps_external_parent() {
             additional_metadata: None,
             tags: Default::default(),
             span_plugins: Vec::new(),
+            root_span_name: None,
         }),
     };
     let registry = Registry::default_agents();
