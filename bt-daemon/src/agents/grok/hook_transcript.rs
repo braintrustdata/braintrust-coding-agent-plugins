@@ -11,6 +11,9 @@ pub(crate) struct HookTranscript {
     transcript_path: Option<String>,
     #[serde(rename = "_bt_grok_transcript_mirrors")]
     pub mirrors: Option<GrokReferences>,
+    /// Session title frozen from `summary.json` when the hook was captured.
+    #[serde(rename = "_bt_grok_session_title")]
+    pub session_title: Option<String>,
 }
 
 impl HookTranscript {

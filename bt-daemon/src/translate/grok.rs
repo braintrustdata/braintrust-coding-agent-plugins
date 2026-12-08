@@ -333,6 +333,12 @@ struct GrokTranslator {
     #[serde(default)]
     pending_prompt: Option<agent_host::PendingPrompt>,
     cwd: Option<String>,
+    /// Latest session title captured with a hook.
+    #[serde(default)]
+    session_title: Option<String>,
+    /// Name last merged onto the session root.
+    #[serde(default)]
+    session_name: Option<String>,
     #[serde(skip, default = "GitMetadataCache::shared")]
     git: Arc<GitMetadataCache>,
     last_ts_ms: i64,
@@ -367,6 +373,8 @@ impl GrokTranslator {
             agent_host: false,
             pending_prompt: None,
             cwd: None,
+            session_title: None,
+            session_name: None,
             git,
             last_ts_ms: 0,
         }
@@ -443,6 +451,29 @@ impl GrokTranslator {
             span_type: SpanType::Task,
             start_ms: Some(ts_ms),
             metadata: Some(Value::Object(metadata)),
+            ..Default::default()
+        }));
+    }
+
+    /// Rename the session root to the latest captured title once the root
+    /// exists. Grok's automatic titles and `/rename` both rewrite the same
+    /// field, so the title applied last wins regardless of its source.
+    fn sync_session_name(&mut self, ops: &mut Vec<SpanOp>) {
+        if !(self.root_open || self.root_closed) {
+            return;
+        }
+        let Some(title) = &self.session_title else {
+            return;
+        };
+        if self.session_name.as_ref() == Some(title) {
+            return;
+        }
+        self.session_name = Some(title.clone());
+        ops.push(SpanOp::Merge(SpanRow {
+            span_id: self.session_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
+            parent_span_ids: self.session_parent_span_ids.clone(),
+            name: title.clone(),
             ..Default::default()
         }));
     }
@@ -1336,6 +1367,14 @@ impl AgentTranslator for GrokTranslator {
             self.cwd = Some(cwd.to_string());
         }
         let transcript = HookTranscript::decode(&event.payload)?;
+        if let Some(title) = transcript
+            .session_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            self.session_title = Some(title.to_owned());
+        }
         self.agent_host |= transcript.is_agent_host();
         let (mut ops, complete) = if self.agent_host {
             (self.process_agent_host_hook(event)?, true)
@@ -1352,6 +1391,7 @@ impl AgentTranslator for GrokTranslator {
             }
             self.process_transcripts(event, transcript.mirrors.as_ref())?
         };
+        self.sync_session_name(&mut ops);
         if complete {
             self.finish_hook(event, &mut ops);
         } else {
@@ -1370,6 +1410,7 @@ impl AgentTranslator for GrokTranslator {
         let transcript = HookTranscript::decode(&pending.event.payload)?;
         let (mut ops, complete) =
             self.process_transcripts(&pending.event, transcript.mirrors.as_ref())?;
+        self.sync_session_name(&mut ops);
         if complete {
             self.pending = None;
             self.finish_hook(&pending.event, &mut ops);
