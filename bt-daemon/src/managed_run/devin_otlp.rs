@@ -57,14 +57,18 @@ async fn collect(
     State(state): State<Arc<Mutex<Buffer>>>,
     bytes: Bytes,
 ) -> (StatusCode, &'static str) {
-    let Ok(batch) = serde_json::from_slice::<Batch>(&bytes) else {
-        return (StatusCode::BAD_REQUEST, "{}");
-    };
+    // Keep the parse boundary bounded even when called without Axum's extractor.
+    if bytes.len() > MAX_BATCH_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "{}");
+    }
     let mut state = state.lock().await;
-    if state.bytes + bytes.len() > MAX_RUN_BYTES {
+    if bytes.len() > MAX_RUN_BYTES - state.bytes {
         tracing::warn!("Devin local telemetry exceeded the capture limit");
         return (StatusCode::PAYLOAD_TOO_LARGE, "{}");
     }
+    let Ok(batch) = serde_json::from_slice::<Batch>(&bytes) else {
+        return (StatusCode::BAD_REQUEST, "{}");
+    };
     state.bytes += bytes.len();
     state.records.extend(batch.records());
     (StatusCode::OK, "{}")
@@ -158,6 +162,28 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn enforces_batch_and_run_limits_before_decoding() {
+        let state = Arc::new(Mutex::new(Buffer::default()));
+        let oversized = Bytes::from(vec![b' '; MAX_BATCH_BYTES + 1]);
+        assert_eq!(
+            collect(State(state.clone()), oversized).await.0,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        );
+
+        let valid = Bytes::from_static(br#"{"resourceLogs":[]}"#);
+        state.lock().await.bytes = MAX_RUN_BYTES - valid.len();
+        assert_eq!(
+            collect(State(state.clone()), valid.clone()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            collect(State(state.clone()), valid).await.0,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        );
+        assert_eq!(state.lock().await.bytes, MAX_RUN_BYTES);
+    }
 
     #[test]
     fn decodes_observed_devin_model_and_tool_attribute_types() {
