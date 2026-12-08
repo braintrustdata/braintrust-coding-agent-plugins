@@ -5,9 +5,9 @@ description: Package and release a coding-agent tracing integration through its 
 
 # Ship a coding-agent integration
 
-Require verification evidence from `test-coding-agent-integration`. Do not
-publish, tag, or mutate a live distribution unless the user explicitly requests
-that release action.
+Require verification evidence from `test-coding-agent-integration`. Publishing,
+tagging, or pushing to a live distribution reaches users, so do it only when the
+user explicitly requests that release action.
 
 ## Prepare the distribution
 

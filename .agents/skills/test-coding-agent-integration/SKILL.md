@@ -28,6 +28,8 @@ source rather than copying another agent's test layout.
 ## Validate and report
 
 Run the repositories' canonical formatting, linting, unit, integration, locked
-dependency, package, generated-artifact, and diff checks. Explicitly execute
-real-agent tests that the default runner skips and confirm they actually ran.
+dependency, package, generated-artifact, and diff checks. Real-agent tests are
+ignored by a default `cargo test` because they need installed agents; run them
+with `--ignored` as in `bt-daemon/tests/support/README.md`, and check that the
+output names them, since a filter that matches no tests still passes.
 Report exact commands, versions, results, skipped tests, and remaining gaps.
