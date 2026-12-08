@@ -41,6 +41,10 @@ Start a new local `devin` session in that repository. Set
 
 ## Hook fidelity
 
+Each hook gives `bt` up to eight seconds to capture the event. Devin can
+continue if capture times out. Events that the daemon has yet to journal can
+be missing from the trace.
+
 A live macOS probe on Devin CLI `3000.15.14` captured matching
 `tool_use_id` values across pre/post hooks for parallel shell calls and the final
 assistant reply in `Stop.last_assistant_message`. Both fields are absent from the

@@ -57,7 +57,7 @@ for event, groups in hooks.items():
     hook = groups[0]["hooks"][0]
     assert hook["type"] == "command", event
     assert hook["command"] == (
-        "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+        "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
     ), event
 
 for path in (".devin-plugin", "plugin.json", ".mcp.json", "mcp.json", "hooks.json"):

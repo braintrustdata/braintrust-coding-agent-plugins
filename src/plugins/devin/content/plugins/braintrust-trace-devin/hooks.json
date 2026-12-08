@@ -4,7 +4,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+          "command": "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
         }
       ]
     }
@@ -14,7 +14,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+          "command": "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
         }
       ]
     }
@@ -24,7 +24,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+          "command": "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
         }
       ]
     }
@@ -34,7 +34,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+          "command": "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
         }
       ]
     }
@@ -44,7 +44,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+          "command": "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
         }
       ]
     }
@@ -54,7 +54,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+          "command": "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
         }
       ]
     }
@@ -64,7 +64,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+          "command": "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
         }
       ]
     }
@@ -74,7 +74,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "bt trace hook --source devin --flush-on-turn-end > /dev/null 2>&1 || true"
+          "command": "bt trace hook --source devin --flush-on-turn-end --capture-timeout-ms 8000 > /dev/null 2>&1 || true"
         }
       ]
     }
