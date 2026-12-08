@@ -1,6 +1,10 @@
 use super::{Agent, Identity, Register, Registrar};
 use std::sync::Arc;
 
+pub(crate) mod session_index;
+mod thread_name;
+pub(crate) use thread_name::ThreadName;
+
 pub(crate) struct Codex;
 
 pub(crate) const IDENTITY: Identity = Identity {

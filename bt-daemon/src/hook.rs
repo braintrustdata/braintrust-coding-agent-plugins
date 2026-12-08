@@ -279,6 +279,15 @@ async fn capture_hook(
     {
         crate::muse::images::enrich(&mut payload);
     }
+    if crate::translate::canonical_source_name(&args.source) == "codex" {
+        // Codex names threads only in its shared index. The hook runs in
+        // Codex's environment, so it resolves the same `CODEX_HOME`.
+        crate::agents::codex::ThreadName::stamp(
+            &mut payload,
+            &crate::agents::codex::session_index::path_in(&paths::codex_home()),
+            &session_id,
+        );
+    }
 
     if args.flush_on_turn_end {
         route.flush_mode = wire::FlushMode::FlushOnTurnEnd;

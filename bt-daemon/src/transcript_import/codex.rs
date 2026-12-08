@@ -129,9 +129,7 @@ pub(super) fn layout(roots: Vec<PathBuf>) -> TranscriptLayout {
 }
 
 fn roots(home: &Path) -> Vec<PathBuf> {
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
+    let codex_home = crate::paths::codex_home_in(home);
     vec![
         codex_home.join("sessions"),
         codex_home.join("archived_sessions"),
@@ -163,19 +161,22 @@ pub(super) fn envelopes(path: &Path, records: &[Value]) -> anyhow::Result<Vec<En
     let (start_ms, end_ms) = timestamp_bounds(records);
     let transcript_path = path.to_string_lossy();
     let last_message = last_message(records);
+    let index = crate::agents::codex::session_index::path_in(&codex_home_for(path));
+    let mut start_payload = json!({
+        "session_id": session_id,
+        "hook_event_name": "SessionStart",
+        "transcript_path": transcript_path,
+        "source": "import",
+        "_bt_import_through_ms": start_ms
+    });
+    crate::agents::codex::ThreadName::stamp(&mut start_payload, &index, &session_id);
     let mut events = vec![envelope(
         "codex",
         source_version.clone(),
         &session_id,
         "SessionStart",
         start_ms,
-        json!({
-            "session_id": session_id,
-            "hook_event_name": "SessionStart",
-            "transcript_path": transcript_path,
-            "source": "import",
-            "_bt_import_through_ms": start_ms
-        }),
+        start_payload,
     )];
     let mut checkpoints = records
         .iter()
@@ -218,21 +219,38 @@ pub(super) fn envelopes(path: &Path, records: &[Value]) -> anyhow::Result<Vec<En
         source_version.clone(),
         &mut visited,
     )?;
+    let mut stop_payload = json!({
+        "session_id": session_id,
+        "hook_event_name": "Stop",
+        "transcript_path": transcript_path,
+        "last_agent_message": last_message,
+        "_bt_import_through_ms": end_ms
+    });
+    // Tailing re-labels this envelope as each poll's checkpoint, so a live
+    // tail also picks up later renames.
+    crate::agents::codex::ThreadName::stamp(&mut stop_payload, &index, &session_id);
     events.push(envelope(
         "codex",
         source_version,
         &session_id,
         "Stop",
         end_ms,
-        json!({
-            "session_id": session_id,
-            "hook_event_name": "Stop",
-            "transcript_path": transcript_path,
-            "last_agent_message": last_message,
-            "_bt_import_through_ms": end_ms
-        }),
+        stop_payload,
     ));
     Ok(events)
+}
+
+/// The Codex home that owns a rollout: the parent of its `sessions` or
+/// `archived_sessions` root, else the configured Codex home.
+fn codex_home_for(path: &Path) -> PathBuf {
+    let root = transcript_search_root(path);
+    match root.file_name().and_then(|name| name.to_str()) {
+        Some("sessions" | "archived_sessions") => root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(crate::paths::codex_home),
+        _ => crate::paths::codex_home(),
+    }
 }
 
 fn append_subagent_events(

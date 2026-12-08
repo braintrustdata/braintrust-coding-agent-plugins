@@ -1383,6 +1383,41 @@ mod tests {
     }
 
     #[test]
+    fn codex_import_captures_the_thread_name_from_its_codex_home() {
+        let home = tempfile::tempdir().unwrap();
+        let day = home
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("01")
+            .join("01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-2026-01-01T00-00-01-thread-a.jsonl");
+        std::fs::write(
+            home.path().join("session_index.jsonl"),
+            concat!(
+                "{\"id\":\"thread-a\",\"thread_name\":\"Can you review\"}\n",
+                "{\"id\":\"thread-b\",\"thread_name\":\"Other\"}\n",
+                "{\"id\":\"thread-a\",\"thread_name\":\"Review update failure\"}\n",
+            ),
+        )
+        .unwrap();
+        let records = vec![
+            json!({"timestamp":"2026-01-01T00:00:01Z","type":"session_meta","payload":{"id":"thread-a"}}),
+            json!({"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"task_complete"}}),
+        ];
+        let events = codex::envelopes(&rollout, &records).unwrap();
+        let captured = json!({"thread_id": "thread-a", "name": "Review update failure"});
+        assert_eq!(events[0].event, "SessionStart");
+        assert_eq!(events[0].payload["_bt_codex_thread_name"], captured);
+        assert_eq!(events.last().unwrap().event, "Stop");
+        assert_eq!(
+            events.last().unwrap().payload["_bt_codex_thread_name"],
+            captured
+        );
+    }
+
+    #[test]
     fn codex_import_adds_native_turn_checkpoints() {
         let records = vec![
             json!({"timestamp":"2026-01-01T00:00:01Z","type":"session_meta","payload":{"id":"session-123"}}),
