@@ -424,9 +424,12 @@ fn standalone_subagent_session_id(path: &Path, records: &[Value]) -> Option<Stri
     if !stem.starts_with("agent-") || path.parent()?.file_name()? != "subagents" {
         return None;
     }
-    let parent = records
-        .iter()
-        .find_map(|record| string_at(record, "/sessionId"))?;
+    let parent = records.iter().find_map(|record| {
+        ClaudeTranscriptEnvelope::deserialize(record)
+            .ok()?
+            .session_id()
+            .map(str::to_owned)
+    })?;
     let session_id = format!("{parent}_{stem}");
     validate_session_id(&session_id).ok()?;
     Some(session_id)
@@ -477,10 +480,7 @@ pub(crate) struct SubagentLaunch {
 pub(crate) fn subagent_launch(path: &Path) -> anyhow::Result<Option<SubagentLaunch>> {
     let file = std::fs::File::open(path)?;
     for line in std::io::BufReader::new(file).lines() {
-        let Ok(record) = serde_json::from_str::<Value>(&line?) else {
-            continue;
-        };
-        let Ok(envelope) = ClaudeTranscriptEnvelope::deserialize(&record) else {
+        let Ok(envelope) = serde_json::from_str::<ClaudeTranscriptEnvelope>(&line?) else {
             continue;
         };
         if !envelope.is_import_turn_start() {
@@ -488,7 +488,7 @@ pub(crate) fn subagent_launch(path: &Path) -> anyhow::Result<Option<SubagentLaun
         }
         return Ok(envelope.prompt_text().map(|prompt| SubagentLaunch {
             prompt,
-            cwd: string_at(&record, "/cwd").map(PathBuf::from),
+            cwd: envelope.cwd().map(PathBuf::from),
         }));
     }
     Ok(None)

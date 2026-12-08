@@ -17,7 +17,7 @@ use crate::plugin_eval::sync::{DatasetSpec, ExperimentSpec, SyncSource};
 use crate::transcript_import::{subagent_outcome, SubagentOutcome};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_PREFIX: &str = "claude-skill-eval";
@@ -48,7 +48,9 @@ impl<'a> BenchmarkSync<'a> {
         options: &'a PlanOptions,
         transcripts: BTreeMap<PathBuf, PathBuf>,
     ) -> Self {
-        let identity = std::path::absolute(&workspace.dir)
+        // Resolve symlinks so every path to the iteration names the same sync.
+        let identity = std::fs::canonicalize(&workspace.dir)
+            .or_else(|_| std::path::absolute(&workspace.dir))
             .unwrap_or_else(|_| workspace.dir.clone())
             .to_string_lossy()
             .into_owned();
@@ -347,13 +349,22 @@ impl SyncSource for BenchmarkSync<'_> {
                     pass_rate,
                 )?);
             }
-            for (index, expectation) in grading.expectations.iter().enumerate() {
+            // Keyed by text, so regrading in another order updates each
+            // expectation's score. Repeated texts are told apart by occurrence.
+            let mut occurrences = HashMap::<&str, usize>::new();
+            for expectation in &grading.expectations {
                 let (Some(text), Some(passed)) = (expectation.text.as_deref(), expectation.passed)
                 else {
                     continue;
                 };
+                let occurrence = occurrences.entry(text).or_default();
+                *occurrence += 1;
+                let key = match *occurrence {
+                    1 => format!("expectation{SEP}{text}"),
+                    nth => format!("expectation{SEP}{text}{SEP}{nth}"),
+                };
                 rows.push(score(
-                    &format!("expectation{SEP}{index}{SEP}{text}"),
+                    &key,
                     text,
                     serde_json::to_value(expectation)?,
                     f64::from(u8::from(passed)),

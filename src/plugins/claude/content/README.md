@@ -188,7 +188,7 @@ per query: `expected` is whether the skill should trigger, and the
 `trigger_passed` and `trigger_accuracy` scores record how it did. For a
 `run_loop.py` result, each iteration's experiment is compared to the first
 (the original description), and rows record their `train` or `test` split.
-`run_loop.py` results do not name their skill, so pass `--experiment-prefix`.
+`run_loop.py` results do not name their skill, so pass `--experiment-prefix <SKILL>` to name it, or choose a dataset with `--dataset` or `--no-dataset`.
 Trigger evals run `claude -p` without recording which session answered
 which query, so these experiments have no agent sessions.
 

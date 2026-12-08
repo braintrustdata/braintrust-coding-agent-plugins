@@ -47,6 +47,10 @@ pub(crate) struct TranscriptEnvelope {
     // Claude stores tool-specific data here, such as a Bash or Agent result.
     #[serde(rename = "toolUseResult")]
     pub(super) tool_use_result: Option<Value>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    /// The working directory when the row was written.
+    cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +229,15 @@ impl TranscriptEnvelope {
 
     fn user_text(&self) -> Option<&str> {
         self.content()?.single_text()
+    }
+
+    /// The session the row belongs to. A subagent's rows carry its parent's.
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref().filter(|cwd| !cwd.is_empty())
     }
 
     /// A user prompt's text, such as the task a subagent was launched with.

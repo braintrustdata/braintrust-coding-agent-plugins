@@ -191,9 +191,22 @@ impl EvalArgs {
         let Some(from) = &self.from else {
             return Ok(None);
         };
-        match self.source {
-            EvalSource::Claude => Document::read(from).map(Some),
+        let document = match self.source {
+            EvalSource::Claude => Document::read(from)?,
+        };
+        if let Document::SkillTrigger((result, file, _)) = &document {
+            if result.skill_name().is_none()
+                && self.experiment_prefix.is_none()
+                && self.dataset.is_none()
+                && !self.no_dataset
+            {
+                anyhow::bail!(
+                    "{} does not name its skill, so its queries cannot be matched to a dataset; pass --experiment-prefix <SKILL>, --dataset <NAME>, or --no-dataset",
+                    file.display()
+                );
+            }
         }
+        Ok(Some(document))
     }
 }
 
@@ -289,6 +302,9 @@ struct DocumentProbe {
 
 impl Document {
     fn read(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            anyhow::bail!("{} does not exist", path.display());
+        }
         if path.is_dir() {
             if path.join(RESULT_FILE_NAME).is_file() {
                 return Ok(Self::Plugin(EvalResult::read(path)?));

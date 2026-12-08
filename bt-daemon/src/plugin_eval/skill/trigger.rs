@@ -131,6 +131,11 @@ struct Probe {
 }
 
 impl TriggerResult {
+    /// The skill, as `run_eval.py` names it. `run_loop.py` does not.
+    pub fn skill_name(&self) -> Option<&str> {
+        self.skill_name.as_deref().filter(|name| !name.is_empty())
+    }
+
     /// Read `run_eval.py` or `run_loop.py` output, or the `results.json` in
     /// a `run_loop.py --results-dir` directory, with the file it came from
     /// and its bytes.
@@ -241,8 +246,23 @@ impl<'a> TriggerSync<'a> {
         }
     }
 
-    fn skill_name(&self) -> &str {
-        self.result.skill_name.as_deref().unwrap_or(DEFAULT_PREFIX)
+    /// The skill the result is for: as it names itself, else as the
+    /// experiment prefix names it. `run_loop.py` results do not name theirs.
+    fn skill_name(&self) -> Option<&str> {
+        self.result
+            .skill_name()
+            .or(self.options.experiment_prefix.as_deref())
+    }
+
+    /// Queries are matched to dataset records within one dataset, so
+    /// different skills' identical queries keep their own expectations.
+    fn dataset_name(&self) -> String {
+        self.options.dataset_name.clone().unwrap_or_else(|| {
+            format!(
+                "{DEFAULT_PREFIX} · {}",
+                self.skill_name().unwrap_or("unnamed skill")
+            )
+        })
     }
 
     fn iteration(&self, index: usize) -> &'a Iteration {
@@ -261,7 +281,8 @@ impl<'a> TriggerSync<'a> {
             .options
             .experiment_prefix
             .as_deref()
-            .unwrap_or_else(|| self.skill_name());
+            .or(self.result.skill_name())
+            .unwrap_or(DEFAULT_PREFIX);
         let key = &self.run_key[..8];
         match self.iteration(index).number {
             Some(number) => format!("{prefix} · trigger · iteration {number} · {key}"),
@@ -269,19 +290,17 @@ impl<'a> TriggerSync<'a> {
         }
     }
 
+    /// An explicit `--base-experiment`, else a loop's original description.
     pub fn base_experiment(&self, index: usize) -> Option<String> {
-        if index == 0 {
-            return None;
-        }
         self.options
             .base_experiment
             .clone()
-            .or_else(|| Some(self.experiment_name(0)))
+            .or_else(|| (index > 0).then(|| self.experiment_name(0)))
     }
 
     fn record_id(&self, query: &str) -> String {
         crate::ids::span_id(
-            &format!("{DEFAULT_PREFIX}:dataset:{}", self.skill_name()),
+            &format!("{DEFAULT_PREFIX}:dataset:{}", self.dataset_name()),
             query,
         )
     }
@@ -324,11 +343,7 @@ impl SyncSource for TriggerSync<'_> {
             return Ok(None);
         }
         Ok(Some(DatasetSpec {
-            name: self
-                .options
-                .dataset_name
-                .clone()
-                .unwrap_or_else(|| format!("{DEFAULT_PREFIX} · {}", self.skill_name())),
+            name: self.dataset_name(),
             metadata: namespaced_metadata(
                 None,
                 METADATA_KEY,
@@ -371,7 +386,7 @@ impl SyncSource for TriggerSync<'_> {
                 let metadata = ExperimentMetadata {
                     kind: "trigger",
                     run_id: &self.run_key,
-                    skill: self.result.skill_name.as_deref(),
+                    skill: self.result.skill_name(),
                     iteration: iteration.number,
                     description: iteration.description.as_deref(),
                     original: index == 0 && summary.is_some(),
@@ -468,7 +483,7 @@ impl SyncSource for TriggerSync<'_> {
                 self.result.skipped_queries
             ));
         }
-        if self.result.skill_name.is_none() && self.options.experiment_prefix.is_none() {
+        if self.result.skill_name().is_none() && self.options.experiment_prefix.is_none() {
             warnings.push(
                 "run_loop.py results do not name their skill; pass --experiment-prefix <SKILL> to name the experiments".into(),
             );
@@ -485,7 +500,8 @@ struct Namespaced<T> {
 #[derive(Serialize)]
 struct DatasetMetadata<'a> {
     kind: &'static str,
-    skill: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill: Option<&'a str>,
     schema_version: u32,
 }
 

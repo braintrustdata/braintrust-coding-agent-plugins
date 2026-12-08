@@ -451,6 +451,30 @@ fn benchmark_identities_are_stable_per_iteration() {
     };
     assert_eq!(rows(&first), rows(&again));
 
+    // A symlinked path to the iteration is the same sync.
+    #[cfg(unix)]
+    {
+        let link = temp.path().join("linked-iteration");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let linked = Workspace::read(&link).unwrap();
+        let linked = BenchmarkSync::new(&linked, &options, BTreeMap::new());
+        assert_eq!(first.run_key, linked.run_key);
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    // Regrading in another order updates each expectation's score.
+    let grading = dir.join("pirate-greeting/with_skill/grading.json");
+    let mut graded: Value = serde_json::from_slice(&std::fs::read(&grading).unwrap()).unwrap();
+    graded["expectations"].as_array_mut().unwrap().reverse();
+    write_json(&grading, &graded);
+    let regraded = Workspace::read(&dir).unwrap();
+    let regraded = BenchmarkSync::new(&regraded, &options, BTreeMap::new());
+    let mut before = rows(&first);
+    let mut after = rows(&regraded);
+    before.sort_by_key(ToString::to_string);
+    after.sort_by_key(ToString::to_string);
+    assert_eq!(before, after);
+
     // Another iteration gets new experiments, but shares dataset records.
     let next = temp.path().join("demo-skill-workspace/iteration-3");
     std::fs::rename(&dir, &next).unwrap();
@@ -540,6 +564,18 @@ fn a_trigger_eval_is_one_experiment_with_a_row_per_query() {
     assert!((miss["scores"][ACCURACY_SCORE].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
     assert!(sync.traces(&0).is_empty());
     assert_eq!(sync.warnings().len(), 1, "{:?}", sync.warnings());
+
+    let options = PlanOptions {
+        base_experiment: Some("main".into()),
+        ..PlanOptions::default()
+    };
+    let compared = TriggerSync::new(&result, &options, &bytes);
+    assert_eq!(
+        compared.experiments().unwrap()[0]
+            .base_experiment
+            .as_deref(),
+        Some("main")
+    );
 }
 
 #[test]
@@ -611,6 +647,60 @@ fn a_trigger_loop_compares_each_description_to_the_original() {
     assert_eq!(later[0]["scores"][PASSED_SCORE], 1.0);
     // The loop does not name its skill.
     assert!(sync.warnings()[0].contains("--experiment-prefix"));
+
+    // The prefix names the skill, so two skills' identical queries keep
+    // their own dataset records and expectations.
+    let named = |skill: &str| PlanOptions {
+        experiment_prefix: Some(skill.into()),
+        ..PlanOptions::default()
+    };
+    let (first, second) = (named("skill-a"), named("skill-b"));
+    let first = TriggerSync::new(&result, &first, &bytes);
+    let second = TriggerSync::new(&result, &second, &bytes);
+    assert_eq!(
+        first.dataset().unwrap().unwrap().name,
+        "claude-skill-trigger-eval · skill-a"
+    );
+    assert_ne!(
+        first.dataset_rows("ds").unwrap()[0]["id"],
+        second.dataset_rows("ds").unwrap()[0]["id"]
+    );
+    assert!(first.warnings().is_empty(), "{:?}", first.warnings());
+}
+
+#[test]
+fn an_unnamed_trigger_loop_needs_a_skill_or_dataset_before_login() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: crate::plugin_eval::EvalArgs,
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let results = temp.path().join("loop/2026-12-01_103000");
+    write_json(
+        &results.join(TRIGGER_RESULTS_FILE),
+        &json!({"history": [{"iteration": 1, "train_results": [
+            {"query": "say hi like a pirate", "should_trigger": true}]}]}),
+    );
+    let read = |extra: &[&str]| {
+        let mut argv = vec!["bt", "claude", "--from", results.to_str().unwrap()];
+        argv.extend(extra);
+        Cli::try_parse_from(argv).unwrap().args.read_from()
+    };
+    let error = read(&[]).err().unwrap().to_string();
+    assert!(error.contains("--experiment-prefix"), "{error}");
+    for extra in [
+        &["--experiment-prefix", "demo-skill"][..],
+        &["--dataset", "pirate-queries"],
+        &["--no-dataset"],
+    ] {
+        assert!(matches!(
+            read(extra).unwrap(),
+            Some(Document::SkillTrigger(_))
+        ));
+    }
 }
 
 #[test]
@@ -655,6 +745,14 @@ fn from_detects_each_result_kind() {
             Document::read(&path).unwrap(),
             Document::Plugin(_)
         ));
+    }
+
+    for missing in [
+        iteration.join("missing").join(BENCHMARK_FILE),
+        temp.path().join("missing.json"),
+    ] {
+        let error = Document::read(&missing).err().unwrap().to_string();
+        assert!(error.contains("does not exist"), "{error}");
     }
 
     let other = temp.path().join("other.json");
