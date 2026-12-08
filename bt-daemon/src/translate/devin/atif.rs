@@ -17,6 +17,22 @@ pub(crate) struct Atif {
     pub(super) steps: Vec<Step>,
 }
 
+impl Atif {
+    pub(super) fn discard_prior_turns(&mut self, started_ms: i64) {
+        // Devin's export includes the entire conversation even after resume.
+        // Restrict recovery to the invocation that supplied this snapshot.
+        let mut current = false;
+        self.steps.retain(|step| {
+            if step.source == Source::User {
+                current = step
+                    .timestamp
+                    .is_none_or(|ts| ts.timestamp_millis() >= started_ms);
+            }
+            current
+        });
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct Agent {
     pub(super) version: Option<String>,

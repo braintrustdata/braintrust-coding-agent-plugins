@@ -1,6 +1,7 @@
 pub(crate) mod atif;
 mod atif_spans;
 mod hook_event;
+mod managed_tools;
 pub(crate) mod overflow;
 pub(crate) mod telemetry;
 mod telemetry_spans;
@@ -30,6 +31,8 @@ impl TranslatorFactory for Devin {
             tool_turns: RecentMap::default(),
             observed_turns: RecentMap::default(),
             managed_captures: RecentSet::default(),
+            managed_tools: BTreeMap::new(),
+            retiring: false,
             open: BTreeMap::new(),
             incomplete: RecentSet::default(),
             last_ts_ms: None,
@@ -57,6 +60,10 @@ struct DevinTranslator {
     observed_turns: RecentMap<String, telemetry_spans::HookTurn>,
     #[serde(default)]
     managed_captures: RecentSet<String>,
+    #[serde(default)]
+    managed_tools: BTreeMap<String, managed_tools::ManagedTools>,
+    #[serde(skip)]
+    retiring: bool,
     #[serde(default, with = "super::state::rows")]
     open: BTreeMap<String, SpanRow>,
     #[serde(default)]
@@ -319,6 +326,10 @@ impl AgentTranslator for DevinTranslator {
             }
         }
 
+        let defer_tool = matches!(
+            kind,
+            HookKind::PreToolUse(_) | HookKind::PostToolUse { .. } | HookKind::PermissionRequest(_)
+        );
         let op = match kind {
             HookKind::PreToolUse(tool) => self.record_tool(tool, None, None, turn.as_deref(), ts),
             HookKind::PostToolUse {
@@ -378,15 +389,39 @@ impl AgentTranslator for DevinTranslator {
             }),
             HookKind::UserPromptSubmit { .. } | HookKind::Unknown => None,
         };
-        ops.extend(op);
+        if let Some(op) = op {
+            if let Some(invocation) = event
+                .managed_run_id
+                .as_ref()
+                .filter(|id| defer_tool && !self.managed_captures.contains(id))
+            {
+                self.open.remove(&op.row().span_id);
+                self.managed_tools
+                    .entry(invocation.to_owned())
+                    .or_default()
+                    .hold(op);
+            } else {
+                ops.push(op);
+            }
+        }
         GitMetadataCache::shared().enrich_rows(cwd.as_deref(), &mut ops);
         Ok(ops)
     }
 
+    fn prepare_retirement(&mut self) {
+        self.retiring = true;
+    }
+
     fn finalize(&mut self, _ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
-        Ok(self
+        let mut ops = self
             .last_ts_ms
-            .map_or_else(Vec::new, |ts| self.close_unfinished(ts)))
+            .map_or_else(Vec::new, |ts| self.close_unfinished(ts));
+        if !std::mem::take(&mut self.retiring) {
+            for tools in std::mem::take(&mut self.managed_tools).into_values() {
+                tools.release(self, &[], &mut ops);
+            }
+        }
+        Ok(ops)
     }
 }
 

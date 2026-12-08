@@ -17,9 +17,19 @@ pub(super) struct HookTurn {
 }
 
 impl DevinTranslator {
-    pub(super) fn managed_capture(&mut self, capture: Capture, ctx: &SessionCtx) -> Vec<SpanOp> {
+    pub(super) fn managed_capture(
+        &mut self,
+        mut capture: Capture,
+        ctx: &SessionCtx,
+    ) -> Vec<SpanOp> {
         if !self.managed_captures.insert(capture.invocation.clone()) {
             return Vec::new();
+        }
+        capture.atif = capture
+            .atif
+            .filter(|export| export.session_id == ctx.session_id);
+        if let Some((export, started_ms)) = capture.atif.as_mut().zip(capture.started_ms) {
+            export.discard_prior_turns(started_ms);
         }
         let mut ops = Vec::new();
         let mut groups = Vec::<(&str, Vec<&Record>)>::new();
@@ -114,6 +124,7 @@ impl DevinTranslator {
         let mut atif_models = BTreeMap::new();
         let mut native_model_turns = BTreeSet::new();
         let mut native_ops = Vec::new();
+        let mut agent_ops = Vec::new();
         for ((prompt_id, records), turn) in groups.into_iter().zip(turn_ids) {
             let prompt = prompt_record(&records);
             let Some(turn) = turn.or_else(|| {
@@ -181,12 +192,19 @@ impl DevinTranslator {
             }) {
                 native_model_turns.insert(turn.clone());
             }
-            self.telemetry_turn(&capture.invocation, &turn, &records, &mut native_ops);
+            self.telemetry_turn(
+                &capture.invocation,
+                &turn,
+                &records,
+                &mut agent_ops,
+                &mut native_ops,
+            );
         }
-        if let Some(export) = capture
-            .atif
-            .filter(|export| export.session_id == ctx.session_id)
-        {
+        ops.extend(agent_ops);
+        if let Some(tools) = self.managed_tools.remove(&capture.invocation) {
+            tools.release(self, &native_ops, &mut ops);
+        }
+        if let Some(export) = capture.atif {
             if let Some(version) = &export.agent.version {
                 let mut root = self.row(self.root.clone(), String::new());
                 add_metadata(&mut root, "devin_version", json!(version));
@@ -274,6 +292,7 @@ impl DevinTranslator {
         invocation: &str,
         turn: &str,
         records: &[&Record],
+        agent_ops: &mut Vec<SpanOp>,
         ops: &mut Vec<SpanOp>,
     ) {
         let mut agents = BTreeMap::<&str, (&str, Option<i64>, Option<i64>)>::new();
@@ -291,6 +310,10 @@ impl DevinTranslator {
             entry.1 = entry.1.into_iter().chain(start).min();
             entry.2 = entry.2.max(record.timestamp_ms);
         }
+        let launches: BTreeMap<_, _> = records
+            .iter()
+            .filter_map(|record| record.subagent_launch())
+            .collect();
         for (&agent, &(parent, start, end)) in &agents {
             let mut row = self.child(
                 self.agent_id(invocation, turn, agent),
@@ -309,7 +332,21 @@ impl DevinTranslator {
             row.metadata = Some(
                 json!({"devin_agent_id":agent,"devin_parent_agent_id":parent,"timing_source":"devin_observed_events"}),
             );
-            ops.push(SpanOp::Insert(row));
+            if let Some(launch) = launches.get(agent) {
+                row.input = launch.record.tool_arguments();
+                row.output = launch.report.map(|report| Value::String(report.to_owned()));
+            }
+            if row.output.is_none() {
+                row.output = records.iter().rev().find_map(|record| {
+                    (record.kind == Kind::AssistantResponse
+                        && record.agent_id.as_deref() == Some(agent))
+                    .then_some(record.response.as_ref())
+                    .flatten()
+                    .cloned()
+                    .map(Value::String)
+                });
+            }
+            agent_ops.push(SpanOp::Insert(row));
         }
 
         let decisions: BTreeMap<_, _> = records
@@ -352,6 +389,14 @@ impl DevinTranslator {
                         if !value.is_null() {
                             add_metadata(&mut row, key, value);
                         }
+                    }
+                    if let Some(task) = agent
+                        .and_then(|id| launches.get(id))
+                        .and_then(|launch| launch.record.subagent_task())
+                    {
+                        row.input = Some(json!([{"role":"user","content":task}]));
+                        add_metadata(&mut row, "input_reconstructed", json!(true));
+                        add_metadata(&mut row, "input_scope", json!("subagent_task"));
                     }
                     if record.kind == Kind::ApiError {
                         row.error = record.error.clone().or_else(|| record.error_kind.clone());

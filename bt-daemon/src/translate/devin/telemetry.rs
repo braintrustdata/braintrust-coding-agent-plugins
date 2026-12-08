@@ -89,6 +89,11 @@ fn native_success<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+pub(super) struct SubagentLaunch<'a> {
+    pub record: &'a Record,
+    pub report: Option<&'a str>,
+}
+
 impl Record {
     pub(crate) fn local_session_id(&self) -> &str {
         // Current Devin CLI prefixes the local ID with its authenticated user
@@ -98,6 +103,47 @@ impl Record {
             .and_then(|user| self.session_id.strip_prefix(user))
             .and_then(|rest| rest.strip_prefix(':'))
             .unwrap_or(&self.session_id)
+    }
+
+    pub(super) fn subagent_launch(&self) -> Option<(&str, SubagentLaunch<'_>)> {
+        if self.kind != Kind::ToolResult || self.tool_name.as_deref() != Some("run_subagent") {
+            return None;
+        }
+        let output = self.tool_output.as_deref()?;
+        if let Some(background) = output.strip_prefix("Background subagent started with agent_id=")
+        {
+            let (id, _) = background.split_once(". ")?;
+            return Some((
+                id,
+                SubagentLaunch {
+                    record: self,
+                    report: None,
+                },
+            ));
+        }
+        let (header, report) = output.split_once(":\n\n")?;
+        let id = header
+            .strip_prefix("Subagent agent_id=")?
+            .strip_suffix(" completed successfully")?;
+        Some((
+            id,
+            SubagentLaunch {
+                record: self,
+                report: Some(report),
+            },
+        ))
+    }
+
+    pub(super) fn subagent_task(&self) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Arguments {
+            task: String,
+        }
+        Some(
+            serde_json::from_str::<Arguments>(self.tool_input.as_deref()?)
+                .ok()?
+                .task,
+        )
     }
 
     pub(super) fn tool_arguments(&self) -> Option<Value> {
@@ -127,5 +173,23 @@ impl Record {
         .into_iter()
         .filter_map(|(key, count)| count.map(|count| (key.into(), json!(count))))
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn associates_a_background_launch_with_its_native_agent_id() {
+        let record = Record {
+            kind: Kind::ToolResult,
+            tool_name: Some("run_subagent".into()),
+            tool_output: Some("Background subagent started with agent_id=538819f1. You can wait for this agent to finish using the read_subagent tool.".into()),
+            ..Record::default()
+        };
+        let (id, launch) = record.subagent_launch().unwrap();
+        assert_eq!(id, "538819f1");
+        assert!(launch.report.is_none());
     }
 }

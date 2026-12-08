@@ -8,6 +8,16 @@ fn send(
     ts_ms: i64,
     fields: Value,
 ) -> Vec<SpanOp> {
+    send_with_invocation(translator, event, ts_ms, fields, None)
+}
+
+fn send_with_invocation(
+    translator: &mut dyn AgentTranslator,
+    event: &str,
+    ts_ms: i64,
+    fields: Value,
+    invocation: Option<&str>,
+) -> Vec<SpanOp> {
     let mut payload = json!({"hook_event_name": event, "session_id": "devin-fixture"});
     payload
         .as_object_mut()
@@ -23,7 +33,7 @@ fn send(
                 ts_ms,
                 payload,
                 plugin_version: None,
-                managed_run_id: None,
+                managed_run_id: invocation.map(str::to_owned),
                 capture: None,
                 route: None,
                 config: None,
@@ -360,28 +370,46 @@ fn managed_capture_combines_native_timing_with_atif_usage_and_reparents_hook_too
     .row()
     .span_id
     .clone();
-    let tool = send(
-        &mut *translator,
-        "PreToolUse",
-        1_400,
-        json!({"prompt_id":"hook-prompt","tool_name":"read","tool_use_id":"child-read"}),
-    )[0]
-    .row()
-    .span_id
-    .clone();
+    let invoke = Some("invocation");
+    let hook = json!({"prompt_id":"hook-prompt","tool_name":"read","tool_use_id":"child-read","tool_input":{"file_path":"a.txt"}});
+    assert!(
+        send_with_invocation(&mut *translator, "PreToolUse", 1400, hook.clone(), invoke).is_empty()
+    );
+    let mut post = hook;
+    post["tool_response"] = json!({"success":true,"output":"full hook output"});
+    assert!(send_with_invocation(&mut *translator, "PostToolUse", 1450, post, invoke).is_empty());
+    let ctx = SessionCtx {
+        session_id: "devin-fixture".into(),
+        config: None,
+    };
+    translator.prepare_retirement();
+    let saved = translator.save_state().unwrap();
+    assert!(translator
+        .finalize(&ctx)
+        .unwrap()
+        .iter()
+        .all(|op| op.row().span_type != SpanType::Tool));
+    let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+    translator.restore_state(&saved).unwrap();
     let snapshot = json!({"invocation":"invocation","records":[
         {"event.name":"user_prompt","event.sequence":1,"session.id":"account:devin-fixture","user.id":"account","prompt.id":"native-prompt","timestamp_ms":1000},
         {"event.name":"api_request","event.sequence":2,"session.id":"devin-fixture","prompt.id":"native-prompt","request_id":"request-main","model":"swe","timestamp_ms":1300,"duration_ms":299,"usage.acu":0.25},
         {"event.name":"api_request","event.sequence":3,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","request_id":"request-child","model":"child-model","timestamp_ms":1400,"duration_ms":50,"output_tokens":2},
         {"event.name":"tool_decision","event.sequence":4,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","tool_name":"read","tool_use_id":"child-read","decision":"accept","source":"config","timestamp_ms":1405},
-        {"event.name":"tool_result","event.sequence":5,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","tool_name":"read","tool_use_id":"child-read","success":true,"timestamp_ms":1450,"duration_ms":40,"tool_output":"contents"}
+        {"event.name":"tool_result","event.sequence":5,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","tool_name":"read","tool_use_id":"child-read","success":true,"timestamp_ms":1450,"duration_ms":40,"tool_output":"contents"},
+        {"event.name":"tool_result","event.sequence":6,"session.id":"devin-fixture","prompt.id":"native-prompt","tool_name":"run_subagent","tool_use_id":"spawn","timestamp_ms":1460,"tool_input":"{\"task\":\"Read a.txt\"}","tool_output":"Subagent agent_id=child completed successfully:\n\nreport"}
     ],"atif":{"schema_version":"ATIF-v1.7","session_id":"devin-fixture","agent":{},"steps":[
         {"step_id":1,"source":"user","timestamp":"1970-01-01T00:00:01.000Z","message":"Read the file"},
         {"step_id":2,"source":"agent","timestamp":"1970-01-01T00:00:01.001Z","model_name":"swe","metrics":{"prompt_tokens":7,"completion_tokens":3},"tool_calls":[
             {"tool_call_id":"spawn","function_name":"run_subagent","arguments":{}}
         ],"observation":{"results":[{"source_call_id":"spawn","content":"report"}]}}
     ]}});
-    let ops = send(&mut *translator, super::telemetry::EVENT, 1_600, snapshot);
+    let ops = send(
+        &mut *translator,
+        super::telemetry::EVENT,
+        1_600,
+        snapshot.clone(),
+    );
     let rows: Vec<_> = ops.iter().map(SpanOp::row).collect();
     let models: Vec<_> = rows
         .iter()
@@ -408,9 +436,20 @@ fn managed_capture_combines_native_timing_with_atif_usage_and_reparents_hook_too
         .find(|row| row.name == "Devin subagent")
         .unwrap();
     assert_eq!(child.parent_span_ids, [turn.as_str()]);
-    assert!(rows.iter().any(|row| row.span_id == tool
-        && row.parent_span_ids == [child.span_id.as_str()]
-        && row.output == Some(json!("contents"))));
+    assert_eq!(child.input, Some(json!({"task":"Read a.txt"})));
+    assert_eq!(child.output, Some(json!("report")));
+    assert!(models
+        .iter()
+        .any(|row| row.parent_span_ids == [child.span_id.as_str()]
+            && row.input == Some(json!([{"role":"user","content":"Read a.txt"}]))));
+    let first_tool_op = ops
+        .iter()
+        .find(|op| op.row().span_type == SpanType::Tool && op.row().name == "read")
+        .unwrap();
+    assert!(matches!(first_tool_op, SpanOp::Insert(_)));
+    let read = first_tool_op.row();
+    assert_eq!(read.parent_span_ids, [child.span_id.as_str()]);
+    assert_eq!(read.output, Some(json!("full hook output")));
     assert!(rows.iter().any(|row| row
         .metadata
         .as_ref()
@@ -418,6 +457,61 @@ fn managed_capture_combines_native_timing_with_atif_usage_and_reparents_hook_too
     assert!(rows
         .iter()
         .any(|row| row.name == "run_subagent" && row.output == Some(json!("report"))));
+}
+
+#[test]
+fn managed_resume_does_not_reemit_model_steps_from_the_prior_turn() {
+    let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+    send_with_invocation(
+        &mut *translator,
+        "UserPromptSubmit",
+        1010,
+        json!({"prompt_id":"old","prompt":"Old"}),
+        Some("first"),
+    );
+    let mut snapshot = json!({"invocation":"first","started_ms":900,"records":[
+        {"event.name":"user_prompt","event.sequence":1,"session.id":"devin-fixture","prompt.id":"first","timestamp_ms":1000,"prompt":"Old"},
+        {"event.name":"api_request","event.sequence":2,"session.id":"devin-fixture","prompt.id":"first","request_id":"first-model","model":"swe","timestamp_ms":1200,"duration_ms":190}
+    ],"atif":{"schema_version":"ATIF-v1.7","session_id":"devin-fixture","agent":{},"steps":[
+        {"step_id":1,"source":"user","timestamp":"1970-01-01T00:00:01Z","message":"Old"},
+        {"step_id":2,"source":"agent","timestamp":"1970-01-01T00:00:01.010Z","model_name":"swe","message":"First reply"}
+    ]}});
+    let first = send(
+        &mut *translator,
+        super::telemetry::EVENT,
+        1300,
+        snapshot.clone(),
+    );
+    assert!(first
+        .iter()
+        .any(|op| matches!(op, SpanOp::Insert(row) if row.span_type == SpanType::Llm)));
+    snapshot["invocation"] = json!("second");
+    snapshot["started_ms"] = json!(2000);
+    send_with_invocation(
+        &mut *translator,
+        "UserPromptSubmit",
+        2010,
+        json!({"prompt_id":"new","prompt":"New"}),
+        Some("second"),
+    );
+    snapshot["records"] = json!([
+        {"event.name":"user_prompt","event.sequence":1,"session.id":"devin-fixture","prompt.id":"second","timestamp_ms":2000,"prompt":"New"},
+        {"event.name":"api_request","event.sequence":2,"session.id":"devin-fixture","prompt.id":"second","request_id":"second-model","model":"swe","timestamp_ms":2200,"duration_ms":190}
+    ]);
+    snapshot["atif"]["steps"].as_array_mut().unwrap().extend([
+        json!({"step_id":3,"source":"user","timestamp":"1970-01-01T00:00:02Z","message":"New"}),
+        json!({"step_id":4,"source":"agent","timestamp":"1970-01-01T00:00:02.010Z","model_name":"swe","message":"Second reply"}),
+    ]);
+    let resumed = send(&mut *translator, super::telemetry::EVENT, 2500, snapshot);
+    let inserts: Vec<_> = resumed
+        .iter()
+        .filter_map(|op| match op {
+            SpanOp::Insert(row) if row.span_type == SpanType::Llm => Some(row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inserts.len(), 1);
+    assert_eq!(inserts[0].metadata.as_ref().unwrap()["atif_step_id"], 4);
 }
 
 #[test]
