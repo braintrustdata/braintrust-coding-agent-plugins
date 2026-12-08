@@ -2934,3 +2934,35 @@ fn codex_thread_name_after_the_root_opens_renames_it() {
     find(&rows, SpanType::Task, "List project files");
     assert!(!rows.values().any(|row| row.name == "codex: myapp"));
 }
+
+#[test]
+fn codex_thread_name_applies_to_an_imported_session() {
+    // Imports run under `<thread>\u{1f}import\u{1f}<run>`; the captured name
+    // still carries the native thread id.
+    let session = "thread-a\u{1f}import\u{1f}run-1";
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    write_transcript(&transcript);
+    let path = transcript.to_str().unwrap();
+    let mut translator = Registry::default_agents().create("codex", session);
+    let ctx = SessionCtx {
+        session_id: session.into(),
+        config: None,
+    };
+    let mut ops = Vec::new();
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named(session, "SessionStart", path, "thread-a", "Imported title"),
+        &mut ops,
+    );
+    handle_and_drain(
+        &mut translator,
+        &ctx,
+        &named(session, "Stop", path, "thread-a", "Imported title"),
+        &mut ops,
+    );
+    let rows = reduce(ops);
+    find(&rows, SpanType::Task, "Imported title");
+    assert!(!rows.values().any(|row| row.name == "codex: myapp"));
+}

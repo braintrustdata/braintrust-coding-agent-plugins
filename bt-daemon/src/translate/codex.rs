@@ -250,9 +250,12 @@ impl AgentTranslator for CodexTranslator {
         let payload = &event.payload;
         let mut ops = Vec::new();
         // Subagent hooks carry the parent's session id; a name captured for
-        // any other thread never renames this session's root.
-        if let Some(captured) = crate::agents::codex::ThreadName::decode(payload)
-            .filter(|captured| captured.thread_id == event.session_id)
+        // any other thread never renames this session's root. Imports run
+        // under a namespaced session id, so compare the native thread id.
+        if let Some(captured) =
+            crate::agents::codex::ThreadName::decode(payload).filter(|captured| {
+                captured.thread_id == crate::ids::native_session_id(&event.session_id)
+            })
         {
             self.thread_name = Some(captured.name);
         }
