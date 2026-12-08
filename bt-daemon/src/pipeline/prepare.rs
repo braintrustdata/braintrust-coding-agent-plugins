@@ -55,7 +55,7 @@ impl Prepare {
             }
             let needs_overlay = parent.is_some()
                 || root.is_some()
-                || (is_root && config.root_span_name.is_some() && (insert || !row.name.is_empty()))
+                || (is_root && config.root_span_name.is_some())
                 || (insert
                     && (is_root || subagent)
                     && (!config.tags.is_empty()
@@ -98,9 +98,7 @@ impl Prepare {
                     row.parent_span_ids = vec![parent.clone()];
                 }
                 if let Some(name) = &config.root_span_name {
-                    if insert || !row.name.is_empty() {
-                        row.name = name.clone();
-                    }
+                    row.name = name.clone();
                 }
             }
             if insert && (is_root || (self.source == "opencode" && is_subagent)) {
@@ -286,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn root_span_name_replaces_root_inserts_and_renames() {
+    fn root_span_name_names_resumed_roots_and_replaces_renames() {
         let config = SessionRoute {
             root_span_name: Some("ci: review".into()),
             ..SessionRoute::default()
@@ -306,10 +304,9 @@ mod tests {
             ..Default::default()
         };
         let mut ops = [
-            SpanOp::Insert(row("root", None, "Codex: repo")),
-            SpanOp::Insert(row("turn", Some("root"), "turn: 1")),
-            SpanOp::Merge(row("root", None, "thread title")),
             SpanOp::Merge(row("root", None, "")),
+            SpanOp::Insert(row("turn", Some("root"), "turn: 2")),
+            SpanOp::Merge(row("root", None, "thread title")),
         ]
         .map(super::super::live::SharedOp::new);
         Prepare::new("codex").apply_shared(&mut ops, &config);
@@ -317,6 +314,6 @@ mod tests {
             let (SpanOp::Insert(row) | SpanOp::Merge(row)) = op.as_ref();
             row.name.as_str()
         });
-        assert!(names.eq(["ci: review", "turn: 1", "ci: review", ""]));
+        assert!(names.eq(["ci: review", "turn: 2", "ci: review"]));
     }
 }
