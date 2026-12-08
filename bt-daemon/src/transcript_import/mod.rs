@@ -1971,4 +1971,51 @@ mod tests {
             assert_eq!(events[2].event, expected);
         }
     }
+
+    #[test]
+    fn claude_import_names_the_root_from_titles_around_its_turns() {
+        use crate::translate::{Registry, SessionCtx, SpanOp};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        let records = [
+            json!({"type":"ai-title","aiTitle":"Generated name","sessionId":"session"}),
+            json!({"type":"user","sessionId":"session","timestamp":"2026-01-01T00:00:01Z","message":{"content":"question"}}),
+            json!({"type":"assistant","sessionId":"session","timestamp":"2026-01-01T00:00:02Z","message":{"id":"call","content":[{"type":"text","text":"answer"}]}}),
+            // `/rename` after the last turn is read by the import's SessionEnd.
+            json!({"type":"custom-title","customTitle":"Chosen name","sessionId":"session"}),
+            json!({"type":"agent-name","agentName":"Chosen name","sessionId":"session"}),
+            json!({"type":"custom-title","customTitle":"Chosen name","sessionId":"session"}),
+        ];
+        std::fs::write(
+            &path,
+            records
+                .iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let events = transcript_envelopes(&path, ImportSource::Claude).unwrap();
+        let mut translator = Registry::default_agents().create("claude-code", "session");
+        let ctx = SessionCtx {
+            session_id: "session".into(),
+            config: None,
+        };
+        let mut ops = Vec::new();
+        for event in events {
+            ops.extend(translator.handle(&event, &ctx).unwrap());
+            while let Some(more) = translator.drain_pending(&ctx).unwrap() {
+                ops.extend(more);
+            }
+        }
+        let renames = ops
+            .iter()
+            .filter_map(|op| match op {
+                SpanOp::Merge(row) if row.parent_span_ids.is_empty() && !row.name.is_empty() => {
+                    Some(row.name.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(renames, ["Generated name", "Chosen name"]);
+    }
 }

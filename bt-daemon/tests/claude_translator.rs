@@ -224,7 +224,7 @@ fn claude_real_fixture_matches_session_turn_tool_and_token_contract() {
     let rows = reduce(replay("test-fixture"));
     let roots: Vec<_> = rows
         .values()
-        .filter(|row| row.name.starts_with("Claude Code:"))
+        .filter(|row| row.parent_span_ids.is_empty())
         .collect();
     let turns: Vec<_> = rows
         .values()
@@ -240,6 +240,10 @@ fn claude_real_fixture_matches_session_turn_tool_and_token_contract() {
         .collect();
 
     assert_eq!(roots.len(), 1);
+    assert_eq!(
+        roots[0].name, "Test subagents and tool calls",
+        "the transcript's ai-title names the session"
+    );
     assert_eq!(turns.len(), 4);
     assert_eq!(tools.len(), 13);
     assert_eq!(llms.len(), 7, "one LLM span per unique requestId");
@@ -3727,4 +3731,194 @@ fn claude_emits_each_model_call_once_the_next_request_starts() {
     assert!(calls
         .iter()
         .all(|call| call.parent_span_ids == r1.parent_span_ids));
+}
+
+fn custom_title(title: &str) -> Value {
+    json!({"type": "custom-title", "customTitle": title, "sessionId": "named"})
+}
+
+fn ai_title(title: &str) -> Value {
+    json!({"type": "ai-title", "aiTitle": title, "sessionId": "named"})
+}
+
+/// `(root span, name)` for every rename of a session root, in emission order.
+fn root_renames(ops: &[SpanOp]) -> Vec<(String, String)> {
+    ops.iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row)
+                if row.parent_span_ids.is_empty()
+                    && row.span_id == row.root_span_id
+                    && !row.name.is_empty() =>
+            {
+                Some((row.span_id.clone(), row.name.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn rename_names(ops: &[SpanOp]) -> Vec<String> {
+    root_renames(ops)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect()
+}
+
+#[test]
+fn claude_session_root_takes_the_last_recorded_title_of_either_kind() {
+    let mut live = LiveTranscript::new("named");
+    let cwd = json!({"cwd": "/workspace/demo"});
+    let mut all = Vec::new();
+
+    let ops = live.hook(
+        "UserPromptSubmit",
+        json!({"cwd": "/workspace/demo", "prompt": "hello"}),
+        &[ai_title("Greeting exchange")],
+    );
+    let insert = ops
+        .iter()
+        .position(|op| matches!(op, SpanOp::Insert(row) if row.name == "Claude Code: demo"))
+        .expect("the prompt opens the session root");
+    let rename = ops
+        .iter()
+        .position(|op| matches!(op, SpanOp::Merge(row) if row.name == "Greeting exchange"))
+        .expect("the generated title renames the root");
+    assert!(insert < rename, "the rename follows the root insert");
+    let SpanOp::Merge(row) = &ops[rename] else {
+        unreachable!()
+    };
+    assert!(
+        row.metadata.is_none()
+            && row.input.is_none()
+            && row.output.is_none()
+            && row.end_ms.is_none(),
+        "a rename leaves other root fields untouched: {row:?}"
+    );
+    all.extend(ops);
+
+    // Claude re-appends the current name; an unchanged name is not merged.
+    let ops = live.hook(
+        "Notification",
+        cwd.clone(),
+        &[ai_title("Greeting exchange"), ai_title("Greeting exchange")],
+    );
+    assert!(rename_names(&ops).is_empty(), "{ops:?}");
+    all.extend(ops);
+
+    // An explicit name replaces the generated one.
+    let ops = live.hook("Stop", cwd.clone(), &[custom_title("API Refactor")]);
+    assert_eq!(rename_names(&ops), ["API Refactor"]);
+    all.extend(ops);
+    let ops = live.hook(
+        "Notification",
+        cwd.clone(),
+        &[custom_title("API Refactor"), custom_title("API Refactor")],
+    );
+    assert!(rename_names(&ops).is_empty(), "{ops:?}");
+    all.extend(ops);
+
+    // Sources are not ranked: a later generated name wins over the explicit one.
+    let ops = live.hook("Notification", cwd.clone(), &[ai_title("Later summary")]);
+    assert_eq!(rename_names(&ops), ["Later summary"]);
+    all.extend(ops);
+
+    // Within one read, only the last row matters.
+    let ops = live.hook(
+        "UserPromptSubmit",
+        json!({"cwd": "/workspace/demo", "prompt": "next"}),
+        &[custom_title("Interim"), ai_title("Final name")],
+    );
+    assert_eq!(rename_names(&ops), ["Final name"]);
+    all.extend(ops);
+
+    let renames = root_renames(&all);
+    let roots = renames
+        .iter()
+        .map(|(span, _)| span)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(roots.len(), 1, "every rename targets the one session root");
+    let root = renames[0].0.clone();
+    assert_eq!(reduce(all)[&root].name, "Final name");
+}
+
+#[test]
+fn claude_title_read_before_the_root_names_each_later_root() {
+    let mut live = LiveTranscript::new("named");
+    let cwd = json!({"cwd": "/workspace/demo"});
+
+    // Passive hooks do not start a trace, so the name waits for the root.
+    let ops = live.hook("SessionStart", cwd.clone(), &[custom_title("Early name")]);
+    assert!(ops.is_empty(), "{ops:?}");
+    let ops = live.hook(
+        "UserPromptSubmit",
+        json!({"cwd": "/workspace/demo", "prompt": "hello"}),
+        &[],
+    );
+    let renames = root_renames(&ops);
+    assert_eq!(renames.len(), 1, "{ops:?}");
+    let (first_root, name) = &renames[0];
+    assert_eq!(name, "Early name");
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, SpanOp::Insert(row) if &row.span_id == first_root)));
+
+    // A daemon restart restores which name the root already carries.
+    let state = live.translator.save_state().unwrap();
+    live.translator = Registry::default_agents().create("claude-code", "named");
+    live.translator.restore_state(&state).unwrap();
+    let ops = live.hook("Stop", cwd.clone(), &[custom_title("Early name")]);
+    assert!(rename_names(&ops).is_empty(), "{ops:?}");
+
+    // A resumed session opens a new root, which takes the session's name.
+    live.hook("SessionEnd", cwd.clone(), &[]);
+    live.hook(
+        "SessionStart",
+        json!({"cwd": "/workspace/demo", "source": "resume"}),
+        &[],
+    );
+    let ops = live.hook(
+        "UserPromptSubmit",
+        json!({"cwd": "/workspace/demo", "prompt": "again"}),
+        &[],
+    );
+    let renames = root_renames(&ops);
+    assert_eq!(renames.len(), 1, "{ops:?}");
+    assert_ne!(&renames[0].0, first_root);
+    assert_eq!(renames[0].1, "Early name");
+}
+
+#[test]
+fn claude_subagent_transcript_titles_do_not_rename_the_session() {
+    let mut live = LiveTranscript::new("named");
+    let agent_path = live.path.with_file_name("agent-a1.jsonl");
+    std::fs::write(
+        &agent_path,
+        format!(
+            "{}\n{}\n{}\n",
+            custom_title("Subagent name"),
+            ai_title("Subagent summary"),
+            assistant_record("agent-request", json!([{"type": "text", "text": "done"}])),
+        ),
+    )
+    .unwrap();
+    let agent = json!({
+        "cwd": "/workspace/demo",
+        "agent_id": "a1",
+        "agent_type": "general-purpose",
+        "agent_transcript_path": agent_path,
+    });
+
+    let mut ops = live.hook(
+        "UserPromptSubmit",
+        json!({"cwd": "/workspace/demo", "prompt": "delegate"}),
+        &[],
+    );
+    ops.extend(live.hook("SubagentStart", agent.clone(), &[]));
+    ops.extend(live.hook("TranscriptUpdate", agent.clone(), &[]));
+    ops.extend(live.hook("SubagentStop", agent, &[]));
+    assert!(
+        !model_calls(&ops).is_empty(),
+        "the subagent transcript was read: {ops:?}"
+    );
+    assert!(root_renames(&ops).is_empty(), "{ops:?}");
 }
