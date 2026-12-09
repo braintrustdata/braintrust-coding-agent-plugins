@@ -13,6 +13,7 @@ mod llm_call;
 mod message_history;
 mod native_field;
 mod parsed_transcript;
+mod stop_hook;
 mod subagent_hook;
 mod timestamp_envelope;
 mod tool_completion_hook;
@@ -28,6 +29,7 @@ use hook_context::HookContext;
 use llm_call::LlmCall;
 use message_history::MessageHistory;
 use parsed_transcript::ParsedTranscript;
+use stop_hook::StopHook;
 pub(crate) use subagent_hook::SubagentHook;
 #[cfg(test)]
 use timestamp_envelope::parse_rfc3339_timestamp;
@@ -1374,6 +1376,7 @@ impl ClaudeTranslator {
         let Some(turn_id) = self.turn.as_ref().map(|turn| turn.id.clone()) else {
             return;
         };
+        let hook = StopHook::deserialize(&event.payload).unwrap_or_default();
         // Imported turns have a synthetic Stop and still carry the native
         // limit marker in their bounded transcript prefix.
         self.observe_turn_limit();
@@ -1398,21 +1401,12 @@ impl ClaudeTranslator {
         );
         let Some(turn) = self.turn.take() else { return };
         let end_ms = self.execution_end(&turn, event.ts_ms, ops);
-        let native_output = event
-            .payload
-            .get("last_assistant_message")
-            .or_else(|| event.payload.get("output"));
-        let output = match turn.structured_output {
-            Some(report) if outcome == "completed" => ["last_assistant_message", "output"]
-                .into_iter()
-                .filter_map(|field| event.payload.get(field))
-                .find(|value| {
-                    !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty())
-                })
-                .cloned()
-                .or(Some(report)),
-            _ => native_output.cloned(),
+        let report = if outcome == "completed" {
+            turn.structured_output
+        } else {
+            None
         };
+        let output = hook.into_output(report);
         if output.as_ref().is_some_and(|output| !output.is_null()) {
             self.last_turn_output = output.clone();
         }
