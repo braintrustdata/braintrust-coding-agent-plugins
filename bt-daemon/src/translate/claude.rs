@@ -1688,9 +1688,32 @@ impl AgentTranslator for ClaudeTranslator {
             }
             "UserPromptSubmit" => {
                 let prompt = UserPromptHook::deserialize(&event.payload).unwrap_or_default();
-                self.flush_previous_turn_rows(&prompt, &mut ops);
-                event_op_start = ops.len();
-                self.open_turn(event, prompt, &mut ops);
+                if let Some(notice) = prompt.text().filter(|text| is_starfolk_hook_notice(text)) {
+                    let parent_id = self
+                        .turn
+                        .as_ref()
+                        .map_or(&self.session_span_id, |turn| &turn.id);
+                    ops.push(SpanOp::Insert(SpanRow {
+                        span_id: ids::span_id(
+                            &self.session_id,
+                            &format!("starfolk-hook-notice:{parent_id}:{}", event.ts_ms),
+                        ),
+                        root_span_id: self.root_span_id.clone(),
+                        parent_span_ids: vec![parent_id.clone()],
+                        turn_span_id: self.owner_of(parent_id),
+                        name: "Starfolk hook notice".into(),
+                        span_type: SpanType::Task,
+                        start_ms: Some(event.ts_ms),
+                        end_ms: Some(event.ts_ms),
+                        input: Some(json!(notice)),
+                        metadata: Some(json!({"input_kind": "task_notification"})),
+                        ..Default::default()
+                    }));
+                } else {
+                    self.flush_previous_turn_rows(&prompt, &mut ops);
+                    event_op_start = ops.len();
+                    self.open_turn(event, prompt, &mut ops);
+                }
             }
             "UserPromptExpansion" => self.record_skill(event, &mut ops),
             "PreToolUse" => self.pre_tool(event, &mut ops),
@@ -1982,6 +2005,18 @@ pub(crate) fn task_notification_id(prompt: &str) -> Option<&str> {
     let (id, _) = rest.split_once("</task-id>")?;
     let id = id.trim();
     (!id.is_empty()).then_some(id)
+}
+
+fn is_starfolk_hook_notice(prompt: &str) -> bool {
+    prompt
+        .trim()
+        .strip_prefix("<task-notification>")
+        .and_then(|body| body.strip_suffix("</task-notification>"))
+        .is_some_and(|body| {
+            body.trim_start()
+                .starts_with("starfolk-user: its skill.prompt hook was skipped.")
+                && !body.contains('<')
+        })
 }
 
 fn is_real_user_record(record: &Value) -> bool {
@@ -2355,6 +2390,21 @@ mod tests {
         decode, parse_rfc3339_timestamp, parse_timestamp_ms, read_snapshot_bounded,
         successful_subagent_handback_message, TranscriptEnvelope,
     };
+
+    #[test]
+    fn starfolk_hook_notice_is_not_a_transcript_turn_boundary() {
+        let notice = "<task-notification>\nstarfolk-user: its skill.prompt hook was skipped.\n</task-notification>";
+        let quoted = format!("Explain this notice: {notice}");
+        for (text, starts_turn) in [(notice, false), (quoted.as_str(), true)] {
+            let row: TranscriptEnvelope = serde_json::from_value(serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]}
+            }))
+            .unwrap();
+            assert_eq!(row.is_user_prompt(), starts_turn);
+            assert_eq!(row.is_import_turn_start(), starts_turn);
+        }
+    }
 
     #[test]
     fn transcript_envelope_decodes_native_fixture_rows() {

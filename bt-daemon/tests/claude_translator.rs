@@ -1987,6 +1987,55 @@ fn claude_handbacks_continue_the_originating_human_turn_with_real_model_work() {
 }
 
 #[test]
+fn claude_starfolk_hook_notice_preserves_the_active_user_turn() {
+    let notice = concat!(
+        "<task-notification>\n",
+        "starfolk-user: its skill.prompt hook was skipped. ",
+        "\"cc-plugin-sec-default\" runs first and sent the event on past it.\n",
+        "</task-notification>"
+    );
+    let quoted = format!("Explain this notice: {notice}");
+    let rows = replay_continuation_events(
+        vec![
+            (
+                "UserPromptSubmit",
+                10,
+                json!({"prompt": "Please check the test."}),
+            ),
+            ("UserPromptSubmit", 20, json!({"prompt": notice})),
+            (
+                "Stop",
+                30,
+                json!({"last_assistant_message": "The test passed."}),
+            ),
+            ("UserPromptSubmit", 40, json!({"prompt": quoted})),
+            ("Stop", 50, json!({})),
+        ],
+        false,
+    );
+
+    let turn = rows.values().find(|row| row.name == "Turn 1").unwrap();
+    assert_eq!(turn.input, Some(json!("Please check the test.")));
+    assert_eq!(turn.output, Some(json!("The test passed.")));
+    assert_eq!(turn.end_ms, Some(30));
+    let notice_span = rows
+        .values()
+        .find(|row| row.name == "Starfolk hook notice")
+        .unwrap();
+    assert_eq!(notice_span.input, Some(json!(notice)));
+    assert_eq!(notice_span.parent_span_ids, vec![turn.span_id.clone()]);
+    assert_eq!(notice_span.turn_span_id.as_ref(), Some(&turn.span_id));
+    let next = rows.values().find(|row| row.name == "Turn 2").unwrap();
+    assert_eq!(next.input, Some(json!(quoted)));
+    assert_eq!(
+        rows.values()
+            .filter(|row| row.name.starts_with("Turn "))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn claude_unknown_handbacks_are_session_children_but_quoted_tags_are_human_turns() {
     let notification =
         "<task-notification><task-id>unknown</task-id><result>Done</result></task-notification>";
