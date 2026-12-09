@@ -162,6 +162,8 @@ struct ClaudeTranslator {
     #[serde(default)]
     activity_bounds: ActivityBounds,
     prompt_turns: RecentMap<String, Arc<String>>,
+    #[serde(default)]
+    transcript_skill_commands: RecentMap<String, String>,
     pending_prompts: VecDeque<PendingPrompt>,
     record_turns: RecentMap<String, Arc<String>>,
     request_turns: RecentMap<String, Arc<String>>,
@@ -244,6 +246,7 @@ impl ClaudeTranslator {
             activity_bounds: ActivityBounds::default(),
             tool_seq: 0,
             prompt_turns: RecentMap::default(),
+            transcript_skill_commands: RecentMap::default(),
             pending_prompts: VecDeque::new(),
             record_turns: RecentMap::default(),
             request_turns: RecentMap::default(),
@@ -784,15 +787,7 @@ impl ClaudeTranslator {
         // PreToolUse only proves that Claude proposed a call. Approval is
         // recorded once a terminal hook or transcript result proves whether
         // the call executed or was denied.
-        let skill = skill_load(&tool_name, &input);
-        let mut metadata = tool_metadata(
-            event,
-            &tool_name,
-            &call_id,
-            None,
-            skill.as_ref(),
-            &self.requested_skills,
-        );
+        let mut metadata = tool_metadata(event, &tool_name, &call_id, None, None, &[]);
         let span_type = if tool_name == "AskUserQuestion" {
             if let Some(fields) = metadata.as_object_mut() {
                 fields.insert("wait_kind".into(), json!("user_question"));
@@ -805,7 +800,7 @@ impl ClaudeTranslator {
             span_id: span_id.clone(),
             root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![parent_id.clone()],
-            name: tool_span_name(&tool_name, &input, skill.as_ref()),
+            name: tool_span_name(&tool_name, &input, None),
             span_type,
             start_ms: Some(event.ts_ms),
             input: Some(input.clone()),
@@ -858,7 +853,18 @@ impl ClaudeTranslator {
                 self.subagent_handbacks.insert(agent_id, message.clone());
             }
         }
-        let skill = skill_load(&tool_name, &input);
+        let actual_input = raw_tool_input(&event.payload)
+            .or_else(|| {
+                self.pending_tools
+                    .get(&call_id)
+                    .map(|pending| &pending.input)
+            })
+            .unwrap_or(&input);
+        let skill = if approval == ToolApproval::Approved && error.is_none() {
+            skill_load(&tool_name, actual_input)
+        } else {
+            None
+        };
         let mut metadata = tool_metadata(
             event,
             &tool_name,
@@ -874,6 +880,7 @@ impl ClaudeTranslator {
         if let Some(interrupted) = event.payload.get("is_interrupt").and_then(Value::as_bool) {
             metadata["is_interrupt"] = json!(interrupted);
         }
+        let name = tool_span_name(&tool_name, actual_input, skill.as_ref());
         if let Some(pending) = self.pending_tools.remove(&call_id) {
             // A PreToolUse hook may rewrite the call via `updatedInput`, so the
             // terminal hook's `tool_input` is what the call ran (or was denied)
@@ -883,8 +890,8 @@ impl ClaudeTranslator {
                 span_id: pending.span_id,
                 root_span_id: self.root_span_id.clone(),
                 parent_span_ids: vec![pending.parent_id],
-                name: if rewritten {
-                    tool_span_name(&tool_name, &input, skill.as_ref())
+                name: if rewritten || skill.is_some() {
+                    name
                 } else {
                     String::new()
                 },
@@ -1164,6 +1171,7 @@ impl ClaudeTranslator {
         self.emitted_requests.clear();
         self.emitted_tools.clear();
         self.prompt_turns = RecentMap::default();
+        self.transcript_skill_commands = RecentMap::default();
         self.pending_prompts.clear();
         self.record_turns = RecentMap::default();
         self.request_turns = RecentMap::default();
@@ -1231,6 +1239,40 @@ impl ClaudeTranslator {
             };
             let Some(owner) = owner else { continue };
             if let Some(row) = user_prompt {
+                if let Some(prompt_id) = &row.prompt_id {
+                    if let Some((name, _)) = row.skill_command() {
+                        self.transcript_skill_commands
+                            .insert(prompt_id.clone(), name.to_owned());
+                    } else if row.is_skill_companion() {
+                        if let Some(name) = self.transcript_skill_commands.remove(prompt_id) {
+                            if let Some((root_span_id, parent_id)) =
+                                self.turn_identities.get(owner.as_str()).cloned()
+                            {
+                                let names = if self
+                                    .turn
+                                    .as_ref()
+                                    .is_some_and(|turn| turn.id == owner.as_str())
+                                {
+                                    push_unique(&mut self.requested_skills, name);
+                                    self.requested_skills.clone()
+                                } else {
+                                    vec![name]
+                                };
+                                ops.push(SpanOp::Merge(SpanRow {
+                                    span_id: owner.as_str().to_owned(),
+                                    root_span_id,
+                                    parent_span_ids: vec![parent_id],
+                                    metadata: explicit_skill_metadata(&names),
+                                    late_merge_key: Some(format!(
+                                        "claude-skill-request:{prompt_id}"
+                                    )),
+                                    ..Default::default()
+                                }));
+                            }
+                        }
+                    }
+                }
+
                 if let Some(content) = row
                     .content()
                     .map(|content| json!(content))
@@ -1316,10 +1358,20 @@ impl ClaudeTranslator {
             }
             self.emitted_tools.insert(tool.call_id.clone());
             if let Some(pending) = self.pending_tools.remove(&tool.call_id) {
+                let requested = if self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.id == pending.parent_id)
+                {
+                    self.requested_skills.as_slice()
+                } else {
+                    &[]
+                };
                 ops.push(SpanOp::Merge(tool.into_update(
                     pending.span_id,
                     self.root_span_id.clone(),
                     pending.parent_id,
+                    requested,
                 )));
             } else {
                 let span_key = format!("tool:{}", tool.call_id);
@@ -1331,10 +1383,16 @@ impl ClaudeTranslator {
                 } else {
                     parent
                 };
+                let requested = if self.turn.as_ref().is_some_and(|turn| turn.id == parent) {
+                    self.requested_skills.as_slice()
+                } else {
+                    &[]
+                };
                 let mut row = tool.into_row(
                     ids::span_id(&self.session_id, &span_key),
                     self.root_span_id.clone(),
                     parent.to_string(),
+                    requested,
                 );
                 row.turn_span_id = self.owner_of(parent);
                 ops.push(SpanOp::Insert(row));

@@ -485,6 +485,36 @@ async fn imports_multiple_transcripts_in_one_invocation() {
 }
 
 #[tokio::test]
+async fn importing_claude_attributes_a_confirmed_slash_skill_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("claude-skill.jsonl");
+    let output = tmp.path().join("out");
+    write_jsonl(
+        &transcript,
+        &[
+            json!({"type":"user","sessionId":"claude-skill","promptId":"p1","timestamp":"2026-01-01T00:00:01Z","message":{"content":"<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>this patch</command-args>"}}),
+            json!({"type":"user","sessionId":"claude-skill","promptId":"p1","isMeta":true,"timestamp":"2026-01-01T00:00:02Z","message":{"content":"Base directory for this skill: /repo/skills/review\n\nInstructions"}}),
+            json!({"type":"assistant","sessionId":"claude-skill","timestamp":"2026-01-01T00:00:03Z","message":{"id":"m1","model":"claude-test","content":[{"type":"text","text":"done"}]}}),
+        ],
+    );
+    import_transcript(
+        &transcript,
+        ImportSource::Claude,
+        import_daemon::target(&output, None).await,
+        false,
+    )
+    .await
+    .unwrap();
+    let rows = rows(&output.join("claude-skill.ndjson"));
+    assert!(rows
+        .iter()
+        .any(|row| row.pointer("/Insert/input") == Some(&json!("/review this patch"))));
+    assert!(rows.iter().any(
+        |row| row.pointer("/Merge/metadata/loaded_skills") == Some(&json!([{"name":"review"}]))
+    ));
+}
+
+#[tokio::test]
 async fn importing_claude_desktop_fork_preserves_context_without_recounting_parent() {
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path().join("parent.jsonl");
