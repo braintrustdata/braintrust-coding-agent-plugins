@@ -1,6 +1,6 @@
 //! Pi: the Braintrust extension installed from npm by Pi's package manager.
 
-use super::common::{CommandRunner, SystemCommandRunner};
+use super::common::{doctor_capture, CommandRunner};
 use crate::agents::Pi;
 use crate::setup::Setup;
 
@@ -34,8 +34,8 @@ impl Setup for Pi {
         runner.run("pi", &["update", &plugin_spec()])
     }
 
-    fn diagnose(&self, _runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
-        let output = SystemCommandRunner::capture("pi", &["list"], None)?;
+    fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
+        let output = runner.text("pi", &["list"])?;
         let output = std::str::from_utf8(&output)?;
         anyhow::ensure!(
             pi_list_has_extension(output),
@@ -46,14 +46,10 @@ impl Setup for Pi {
 
     /// Whether `pi list` reports a pinned version of the extension.
     fn stale(&self) -> bool {
-        let output = crate::subprocess::background_command("pi")
-            .arg("list")
-            .output();
-        let Ok(output) = output else { return false };
-        if !output.status.success() {
+        let Ok(output) = doctor_capture("pi", &["list"], None) else {
             return false;
-        }
-        let installed = String::from_utf8_lossy(&output.stdout);
+        };
+        let installed = String::from_utf8_lossy(&output);
         let expected = plugin_spec();
         installed.lines().any(|line| {
             let plugin = line.trim();

@@ -81,7 +81,9 @@ fn diagnose_at(path: &Path) -> anyhow::Result<()> {
     })?;
     let config: OpenCodeConfig = serde_json::from_slice(&raw)?;
     anyhow::ensure!(
-        config.find_plugin(is_ours).is_some(),
+        config
+            .find_plugin(|plugin| plugin.references_package(PACKAGE))
+            .is_some(),
         "Braintrust tracing plugin is not installed; run `bt trace install opencode`"
     );
     Ok(())
@@ -132,6 +134,18 @@ mod tests {
         std::fs::write(&path, "invalid").unwrap();
         assert!(diagnose_at(&path).is_err());
         std::fs::write(&path, r#"{"plugin":["other"]}"#).unwrap();
+        assert!(diagnose_at(&path).is_err());
+        std::fs::write(
+            &path,
+            r#"{"plugin":[["@braintrust/trace-opencode@^1",{"custom":true}]]}"#,
+        )
+        .unwrap();
+        assert!(diagnose_at(&path).is_ok());
+        std::fs::write(
+            &path,
+            r#"{"plugin":[["@braintrust/trace-opencode-extra",{}]]}"#,
+        )
+        .unwrap();
         assert!(diagnose_at(&path).is_err());
         enable_at(&path).unwrap();
         assert!(diagnose_at(&path).is_ok());

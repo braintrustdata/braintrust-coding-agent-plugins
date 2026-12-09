@@ -52,7 +52,7 @@ pub(crate) trait Setup: Agent {
 pub(crate) fn capture_diagnostic(source: &str) -> Option<String> {
     let setup = registrar().setup.get(source)?;
     setup
-        .diagnose(&mut SystemCommandRunner)
+        .diagnose(&mut common::DoctorCommandRunner)
         .err()
         .map(|error| format!("{source} capture configuration: {error:#}"))
 }
