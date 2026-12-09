@@ -572,7 +572,10 @@ async fn doctor_output_at(
                 | DoctorAgent::Grok
         )
     {
-        warnings.push("plugin installation can be checked, but activation in a running agent session cannot be verified by doctor".into());
+        warnings.push(
+            "Braintrust tracing plugin activation in a running agent session cannot be verified"
+                .into(),
+        );
     }
     if enabled && args.agent == DoctorAgent::Codex {
         if let Err(error) = crate::codex_hooks::diagnose().await {

@@ -54,7 +54,7 @@ pub(crate) fn capture_diagnostic(source: &str) -> Option<String> {
     setup
         .diagnose(&mut SystemCommandRunner)
         .err()
-        .map(|error| format!("could not confirm {source} capture configuration: {error:#}"))
+        .map(|error| format!("{source} capture configuration: {error:#}"))
 }
 
 fn adapter(agent: SetupAgent) -> &'static dyn Setup {

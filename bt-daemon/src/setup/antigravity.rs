@@ -118,10 +118,14 @@ impl Setup for Antigravity {
             .find(|plugin| plugin.name == PLUGIN)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Antigravity tracing plugin is missing; run `bt trace install antigravity`"
+                    "Braintrust tracing plugin is not installed; run `bt trace install antigravity`"
                 )
             })?;
-        anyhow::ensure!(plugin.enabled == Some(true), "Antigravity tracing plugin enablement could not be confirmed; check `agy plugin list` and run `agy plugin enable {PLUGIN}` if needed");
+        match plugin.enabled {
+            Some(true) => {}
+            Some(false) => anyhow::bail!("Braintrust tracing plugin is not activated; run `agy plugin enable {PLUGIN}`"),
+            None => anyhow::bail!("Braintrust tracing plugin activation could not be verified; check `agy plugin list --json`"),
+        }
         Ok(())
     }
 }

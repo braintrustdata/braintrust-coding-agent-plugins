@@ -83,9 +83,15 @@ impl Setup for Claude {
     fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
         let plugins = list_plugins(runner)?;
         let plugin = installed_plugin(&plugins).ok_or_else(|| {
-            anyhow::anyhow!("Claude tracing plugin is missing; run `bt trace install claude`")
+            anyhow::anyhow!(
+                "Braintrust tracing plugin is not installed; run `bt trace install claude`"
+            )
         })?;
-        anyhow::ensure!(plugin.enabled == Some(true), "Claude tracing plugin is disabled or its enabled state is unavailable; check `claude plugin list --json`");
+        match plugin.enabled {
+            Some(true) => {}
+            Some(false) => anyhow::bail!("Braintrust tracing plugin is not activated; run `claude plugin enable trace-claude-code@braintrust-claude-plugin`"),
+            None => anyhow::bail!("Braintrust tracing plugin activation could not be verified; check `claude plugin list --json`"),
+        }
         Ok(())
     }
 

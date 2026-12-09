@@ -74,13 +74,19 @@ impl Setup for Grok {
     fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
         let plugins = list_plugins(runner)?;
         let plugin = installed_plugin(&plugins).ok_or_else(|| {
-            anyhow::anyhow!("Grok tracing plugin is missing; run `bt trace install grok`")
+            anyhow::anyhow!(
+                "Braintrust tracing plugin is not installed; run `bt trace install grok`"
+            )
         })?;
         anyhow::ensure!(
             is_published(plugin),
-            "Grok tracing plugin has an unexpected source; run `bt trace install grok`"
+            "Braintrust tracing plugin has an unexpected source; run `bt trace install grok`"
         );
-        anyhow::ensure!(plugin.enabled == Some(true), "Grok tracing plugin enablement could not be confirmed; check `grok plugin list --json` and reload the plugin");
+        match plugin.enabled {
+            Some(true) => {}
+            Some(false) => anyhow::bail!("Braintrust tracing plugin is not activated; run `grok plugin enable trace-grok`"),
+            None => anyhow::bail!("Braintrust tracing plugin activation could not be verified; check `grok plugin list --json`"),
+        }
         Ok(())
     }
 

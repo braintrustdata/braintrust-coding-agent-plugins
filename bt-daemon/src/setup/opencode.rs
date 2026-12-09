@@ -80,7 +80,10 @@ fn diagnose_at(path: &Path) -> anyhow::Result<()> {
         )
     })?;
     let config: OpenCodeConfig = serde_json::from_slice(&raw)?;
-    anyhow::ensure!(config.find_plugin(is_ours).is_some(), "{NOT_INSTALLED}");
+    anyhow::ensure!(
+        config.find_plugin(is_ours).is_some(),
+        "Braintrust tracing plugin is not installed; run `bt trace install opencode`"
+    );
     Ok(())
 }
 

@@ -78,86 +78,92 @@ async fn inspect_with(command: std::process::Command, activate: bool) -> anyhow:
         .spawn()
         .context("start Codex to activate tracing hooks")?;
     let stderr = StderrTail::capture(&mut child);
-    let result =
-        tokio::time::timeout(TIMEOUT, async {
-            let mut stdin = child.stdin.take().context("Codex stdin unavailable")?;
-            let stdout = child.stdout.take().context("Codex stdout unavailable")?;
-            let mut stdout = BufReader::new(stdout.take(8 * 1024 * 1024));
-            request::<Value>(&mut stdin, &mut stdout, 1, "initialize", json!({
-            "clientInfo":{"name":"braintrust_trace_setup","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"experimentalApi":true}
-        })).await?;
-            stdin.write_all(b"{\"method\":\"initialized\"}\n").await?;
-            let config: ConfigRead = request(
-                &mut stdin,
-                &mut stdout,
-                2,
-                "config/read",
-                json!({"includeLayers":false}),
-            )
-            .await?;
+    let result = tokio::time::timeout(TIMEOUT, async {
+        let mut stdin = child.stdin.take().context("Codex stdin unavailable")?;
+        let stdout = child.stdout.take().context("Codex stdout unavailable")?;
+        let mut stdout = BufReader::new(stdout.take(8 * 1024 * 1024));
+        request::<Value>(
+            &mut stdin,
+            &mut stdout,
+            1,
+            "initialize",
+            json!({
+                "clientInfo":{"name":"braintrust_trace_setup","version":env!("CARGO_PKG_VERSION")},
+                "capabilities":{"experimentalApi":true}
+            }),
+        )
+        .await?;
+        stdin.write_all(b"{\"method\":\"initialized\"}\n").await?;
+        let config: ConfigRead = request(
+            &mut stdin,
+            &mut stdout,
+            2,
+            "config/read",
+            json!({"includeLayers":false}),
+        )
+        .await?;
+        anyhow::ensure!(
+            config.config.hooks_enabled(),
+            "Codex hooks are disabled in config; enable hooks and retry setup"
+        );
+        let plugins: PluginList = request(
+            &mut stdin,
+            &mut stdout,
+            3,
+            "plugin/list",
+            json!({
+                "cwds":[cwd], "forceRefetch":false, "marketplaceKinds":["local"]
+            }),
+        )
+        .await?;
+        anyhow::ensure!(
+            plugins.has_active_plugin(PLUGIN),
+            "Braintrust tracing plugin is not installed or activated; run `bt trace install codex`"
+        );
+        let hooks: HooksList = request(
+            &mut stdin,
+            &mut stdout,
+            4,
+            "hooks/list",
+            json!({"cwds":[cwd]}),
+        )
+        .await?;
+        let edits = trust_edits(&hooks)?;
+        if !activate {
             anyhow::ensure!(
-                config.config.hooks_enabled(),
-                "Codex hooks are disabled in config; enable hooks and retry setup"
+                edits.is_empty(),
+                "Braintrust hooks are not activated; run `bt trace install codex`"
             );
-            let plugins: PluginList = request(
+            return Ok(());
+        }
+        if !edits.is_empty() {
+            request::<Value>(
                 &mut stdin,
                 &mut stdout,
-                3,
-                "plugin/list",
+                5,
+                "config/batchWrite",
                 json!({
-                    "cwds":[cwd], "forceRefetch":false, "marketplaceKinds":["local"]
+                    "edits":[{"keyPath":"hooks.state", "value":edits,"mergeStrategy":"upsert"}],
+                    "reloadUserConfig":true
                 }),
             )
             .await?;
-            anyhow::ensure!(
-                plugins.has_active_plugin(PLUGIN),
-                "Codex tracing plugin is not installed and enabled; rerun `bt trace install codex`"
-            );
-            let hooks: HooksList = request(
-                &mut stdin,
-                &mut stdout,
-                4,
-                "hooks/list",
-                json!({"cwds":[cwd]}),
-            )
-            .await?;
-            let edits = trust_edits(&hooks)?;
-            if !activate {
-                anyhow::ensure!(
-                    edits.is_empty(),
-                    "Braintrust hooks are not activated; run `bt trace install codex`"
-                );
-                return Ok(());
-            }
-            if !edits.is_empty() {
-                request::<Value>(
-                    &mut stdin,
-                    &mut stdout,
-                    5,
-                    "config/batchWrite",
-                    json!({
-                        "edits":[{"keyPath":"hooks.state", "value":edits,"mergeStrategy":"upsert"}],
-                        "reloadUserConfig":true
-                    }),
-                )
-                .await?;
-            }
-            let hooks: HooksList = request(
-                &mut stdin,
-                &mut stdout,
-                6,
-                "hooks/list",
-                json!({"cwds":[cwd]}),
-            )
-            .await?;
-            anyhow::ensure!(
-                trust_edits(&hooks)?.is_empty(),
-                "Codex did not retain Braintrust hook trust after setup"
-            );
-            Ok(())
-        })
-        .await;
+        }
+        let hooks: HooksList = request(
+            &mut stdin,
+            &mut stdout,
+            6,
+            "hooks/list",
+            json!({"cwds":[cwd]}),
+        )
+        .await?;
+        anyhow::ensure!(
+            trust_edits(&hooks)?.is_empty(),
+            "Codex did not retain Braintrust hook trust after setup"
+        );
+        Ok(())
+    })
+    .await;
     let _ = child.kill().await;
     match result {
         // Inline the cause chain: callers may print only the top-level message.

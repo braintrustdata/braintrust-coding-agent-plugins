@@ -39,7 +39,7 @@ impl Setup for Pi {
         let output = std::str::from_utf8(&output)?;
         anyhow::ensure!(
             pi_list_has_extension(output),
-            "Pi tracing extension is missing; run `bt trace install pi`"
+            "Braintrust tracing extension is not installed; run `bt trace install pi`"
         );
         Ok(())
     }
