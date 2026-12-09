@@ -21,8 +21,7 @@ use super::git::GitMetadataCache;
 use super::recent::{RecentMap, RecentSet};
 use super::tool::{
     add_tool_approval, compile_skill_regex, explicit_skill_metadata, is_skill_name,
-    prompt_skill_names, push_unique, skill_md_paths, tool_approval_metadata, SkillLoad,
-    ToolApproval,
+    prompt_skill_names, push_unique, tool_approval_metadata, SkillLoad, ToolApproval,
 };
 use super::{
     local_username, AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory,
@@ -138,6 +137,10 @@ struct OpenTool {
     turn_id: String,
     start_ms: i64,
     name: String,
+    #[serde(default)]
+    skill: Option<SkillLoad>,
+    #[serde(default)]
+    explicit_skill: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Scope {
@@ -1200,18 +1203,14 @@ impl CodexTranslator {
         // Skill / permission classification.
         let skill = detect_skill(&tool_name, input.as_ref());
         let permission = permission_info(input.as_ref());
-        let mut name = tool_name.clone();
+        let explicit_skill = skill
+            .as_ref()
+            .is_some_and(|skill| skill.was_requested(&explicit_skills));
         let mut tags: Vec<String> = Vec::new();
         let mut metadata = Map::new();
         metadata.insert("tool_name".into(), json!(tool_name));
         metadata.insert("call_id".into(), json!(call_id));
         metadata.insert("turn_id".into(), json!(turn_id));
-        if let Some(skill) = &skill {
-            if let Some(skill_name) = &skill.name {
-                name = format!("skill: {skill_name}");
-            }
-            skill.insert_metadata(&mut metadata, &explicit_skills);
-        }
         if let Some(permission) = permission {
             metadata.insert("permission".into(), permission);
             tags.push("permission-request".to_string());
@@ -1222,7 +1221,7 @@ impl CodexTranslator {
             root_span_id: self.effective_root_span_id.clone(),
             turn_span_id: self.turn_owners.get(&turn_span).cloned(),
             parent_span_ids: vec![turn_span],
-            name,
+            name: tool_name.clone(),
             span_type: SpanType::Tool,
             start_ms: Some(ts),
             input,
@@ -1237,6 +1236,8 @@ impl CodexTranslator {
                 turn_id,
                 start_ms: ts,
                 name: tool_name,
+                skill,
+                explicit_skill,
             },
         );
     }
@@ -1273,8 +1274,31 @@ impl CodexTranslator {
             .map(|output| tool_output::classify(&tool.name, output))
             .unwrap_or_default();
         add_tool_approval(&mut outcome.metadata, Some(ToolApproval::Approved));
+        let mut name = String::new();
+        let command_incomplete = outcome
+            .metadata
+            .get("command_outcomes")
+            .and_then(Value::as_array)
+            .is_some_and(|commands| {
+                commands
+                    .iter()
+                    .any(|command| command["outcome"] != "success")
+            });
+        if let Some(skill) = tool
+            .skill
+            .filter(|_| output.is_some() && outcome.error.is_none() && !command_incomplete)
+        {
+            name = skill.display_name();
+            skill.insert_metadata(&mut outcome.metadata, &[]);
+            if tool.explicit_skill {
+                outcome
+                    .metadata
+                    .insert("skill_load_trigger".into(), json!("explicit"));
+            }
+        }
         ops.push(SpanOp::Merge(SpanRow {
             span_id: tool.span_id,
+            name,
             root_span_id: self.effective_root_span_id.clone(),
             parent_span_ids: self.turn_parent_span_ids(&tool.turn_id),
             end_ms: Some(ts),
@@ -1854,72 +1878,68 @@ fn args_object(args: Option<&Value>) -> Option<Map<String, Value>> {
     }
 }
 
-fn string_candidates(args: Option<&Value>) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(raw) = args.and_then(Value::as_str) {
-        candidates.push(raw.to_string());
+fn detect_skill(tool_name: &str, args: Option<&Value>) -> Option<SkillLoad> {
+    #[derive(Default, Deserialize)]
+    struct SkillArgs {
+        #[serde(alias = "package")]
+        name: Option<String>,
+        #[serde(alias = "file_path", alias = "filePath")]
+        path: Option<String>,
+        #[serde(alias = "command")]
+        cmd: Option<String>,
     }
-    if let Some(object) = args_object(args) {
-        for key in [
-            "path",
-            "file_path",
-            "filePath",
-            "file",
-            "command",
-            "cmd",
-            "resource",
-        ] {
-            if let Some(value) = object.get(key).and_then(Value::as_str) {
-                candidates.push(value.to_string());
-            }
-        }
+    let args = match args {
+        Some(Value::String(text)) => serde_json::from_str::<SkillArgs>(text).ok(),
+        Some(value) => SkillArgs::deserialize(value).ok(),
+        None => None,
+    };
+    if tool_name == "skills.read" {
+        let args = args.unwrap_or_default();
+        return Some(SkillLoad {
+            name: args.name,
+            path: args.path,
+        });
     }
-    candidates
+    let args = args?;
+    let name = tool_name.rsplit('.').next()?;
+    match name {
+        "read" | "read_file" => super::tool::skill_file_load(args.path.as_deref()?),
+        "exec_command" | "shell_command" => command_skill(args.cmd.as_deref()?),
+        _ => None,
+    }
 }
 
-fn detect_skill(tool_name: &str, args: Option<&Value>) -> Option<SkillLoad> {
-    if tool_name == "skills.read" {
-        if let Some(object) = args_object(args) {
-            return Some(SkillLoad {
-                name: object
-                    .get("name")
-                    .or_else(|| object.get("package"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                path: None,
-            });
-        }
+fn command_skill(command: &str) -> Option<SkillLoad> {
+    static READ: OnceLock<Option<Regex>> = OnceLock::new();
+    static SCRIPT: OnceLock<Option<Regex>> = OnceLock::new();
+    // Recognize simple reads or script execution with a literal operand. A
+    // write, grep, inventory command, or diagnostic mentioning a path is not
+    // evidence that the contents entered the model's context.
+    let command = command.trim();
+    if command.contains(['|', ';', '>', '<', '`', '\n']) || command.contains("$(") {
+        return None;
     }
-    static SCRIPT_PATH: OnceLock<Option<Regex>> = OnceLock::new();
-    // A script only identifies a skill when it lives in a skill directory's
-    // own `scripts/` folder (`…/skills/<name>/scripts/…`). Arbitrary
-    // `scripts/` folders (`runtime/scripts/x.sh`, `scripts/scripts/y`) are
-    // ordinary project files, not skill loads.
-    let script_path = SCRIPT_PATH
-        .get_or_init(|| {
-            compile_skill_regex(
-                r#"(?i)(?:^|[\s"'`=])((?:[^\s"'`]*[\\/])?skills[\\/](?:[^\s"'`\\/]+[\\/])*?([^\s"'`\\/]+)[\\/]scripts[\\/][^\s"'`]+)"#,
-            )
-        })
-        .as_ref()?;
-    for candidate in string_candidates(args) {
-        if let Some(load) = skill_md_paths(&candidate).next() {
-            return Some(load);
-        }
-        if let Some(capture) = script_path.captures(&candidate) {
-            let (Some(path), Some(name)) = (capture.get(1), capture.get(2)) else {
-                continue;
-            };
-            if !is_skill_name(name.as_str()) {
-                continue;
-            }
-            return Some(SkillLoad {
-                name: Some(name.as_str().to_string()),
-                path: Some(path.as_str().to_string()),
-            });
-        }
+    let command = command.rsplit("&&").next()?.trim();
+    let read = READ.get_or_init(|| compile_skill_regex(
+        r#"^(?:cat|head|tail|sed -n)\s+(?:(?:-[a-zA-Z]+|[0-9]+|['"][0-9,]+p['"])\s+)*["']?([^"'\s]+SKILL\.md|SKILL\.md)["']?(?:\s|$)"#,
+    ));
+    if let Some(path) = read
+        .as_ref()
+        .and_then(|re| re.captures(command))
+        .and_then(|capture| capture.get(1))
+    {
+        return super::tool::skill_file_load(path.as_str());
     }
-    None
+    let script = SCRIPT.get_or_init(|| compile_skill_regex(
+        r#"^(?:(?:bash|sh|zsh|python[0-9.]*|node|bun)\s+)?["']?((?:[^"'\s]*[\\/])?skills[\\/](?:[^"'\s\\/]+[\\/])*?([^"'\s\\/]+)[\\/]scripts[\\/][^"'\s]+)["']?(?:\s|$)"#,
+    ));
+    let captures = script.as_ref()?.captures(command)?;
+    let path = captures.get(1)?.as_str();
+    let name = captures.get(2)?.as_str();
+    is_skill_name(name).then(|| SkillLoad {
+        name: Some(name.into()),
+        path: Some(path.into()),
+    })
 }
 
 fn permission_info(args: Option<&Value>) -> Option<Value> {

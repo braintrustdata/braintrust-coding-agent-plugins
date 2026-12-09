@@ -1149,16 +1149,16 @@ fn tool_and_llm_payloads_preserve_original_contract() {
         json!(["review"])
     );
 
-    let tool = find(&rows, SpanType::Tool, "skill: review");
+    let tool = find(&rows, SpanType::Tool, "exec_command");
     assert!(tool.input.as_ref().unwrap().is_string());
     let metadata = tool.metadata.as_ref().unwrap();
     assert_eq!(metadata["tool_name"], json!("exec_command"));
     assert_eq!(metadata["call_id"], json!("c1"));
     assert_eq!(metadata["turn_id"], json!("t1"));
-    assert_eq!(metadata["tool_kind"], json!("skill"));
-    assert_eq!(metadata["skill_name"], json!("review"));
-    assert_eq!(metadata["skill_path"], json!("/tmp/review/SKILL.md"));
-    assert_eq!(metadata["skill_load_trigger"], json!("explicit"));
+    assert!(metadata.get("tool_kind").is_none());
+    assert!(metadata.get("skill_name").is_none());
+    assert!(metadata.get("skill_path").is_none());
+    assert!(metadata.get("skill_load_trigger").is_none());
     assert_eq!(
         metadata["permission"]["sandbox_permissions"],
         json!("require_escalated")
@@ -2479,6 +2479,8 @@ fn codex_script_paths_are_skills_only_inside_a_skill_directory() {
         "python3 /home/u/.codex/skills/.system/skill-creator/scripts/init_skill.py demo",
         "cd /repo && bash .agents/skills/release/scripts/publish.sh",
         "find . -name SKILL.md",
+        "echo /repo/skills/review/SKILL.md",
+        "sed -i s/a/b/ /repo/skills/review/SKILL.md",
     ]
     .into_iter()
     .enumerate()
@@ -2490,6 +2492,8 @@ fn codex_script_paths_are_skills_only_inside_a_skill_directory() {
                          "arguments": json!({ "cmd": command }).to_string(),
                          "metadata": { "turn_id": "t1" } } }),
         );
+        records.push(json!({"timestamp":"2026-01-01T00:00:05Z", "type":"response_item",
+            "payload":{"type":"function_call_output","call_id":format!("c{index}"),"output":{"exit_code":0,"output":"result"}}}));
     }
     records.push(complete);
     let rows = translate_rollout(records);

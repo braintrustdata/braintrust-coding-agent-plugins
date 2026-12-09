@@ -101,7 +101,7 @@ pub fn skill_file_load(path: &str) -> Option<SkillLoad> {
         return None;
     }
     Some(SkillLoad {
-        name: Some(skill_dir_name(path)?),
+        name: skill_dir_name(path),
         path: Some(path.to_string()),
     })
 }
