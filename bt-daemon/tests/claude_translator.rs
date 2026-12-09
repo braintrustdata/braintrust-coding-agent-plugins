@@ -2983,6 +2983,79 @@ fn claude_root_records_the_last_completed_turn_output() {
 }
 
 #[test]
+fn claude_uses_accepted_structured_output_when_the_turn_has_no_reply() {
+    let report = json!({"checks": [{"name": "provider coverage", "passed": true}]});
+    for (tool_event, agent_id, stop_event, stop_payload, expected) in [
+        ("PostToolUse", None, "Stop", json!({}), Some(report.clone())),
+        (
+            "PostToolUse",
+            None,
+            "Stop",
+            json!({"last_assistant_message": null}),
+            Some(report.clone()),
+        ),
+        (
+            "PostToolUse",
+            None,
+            "Stop",
+            json!({"last_assistant_message": " "}),
+            Some(report.clone()),
+        ),
+        (
+            "PostToolUse",
+            None,
+            "Stop",
+            json!({"last_assistant_message": "Final reply"}),
+            Some(json!("Final reply")),
+        ),
+        ("PostToolUseFailure", None, "Stop", json!({}), None),
+        ("PermissionDenied", None, "Stop", json!({}), None),
+        ("PostToolUse", Some("worker"), "Stop", json!({}), None),
+        ("PostToolUse", None, "StopFailure", json!({}), None),
+    ] {
+        let rows = replay_continuation_events(
+            vec![
+                (
+                    "UserPromptSubmit",
+                    10,
+                    json!({"prompt": "Audit SDK providers"}),
+                ),
+                (
+                    "PreToolUse",
+                    15,
+                    json!({
+                        "agent_id": agent_id, "tool_name": "StructuredOutput",
+                        "tool_use_id": "audit-report", "tool_input": {"checks": []},
+                    }),
+                ),
+                (
+                    tool_event,
+                    20,
+                    json!({
+                        "agent_id": agent_id, "tool_name": "StructuredOutput",
+                        "tool_use_id": "audit-report", "tool_input": report,
+                        "tool_response": "Structured output provided successfully",
+                    }),
+                ),
+                (stop_event, 30, stop_payload),
+                ("SessionEnd", 40, json!({})),
+            ],
+            false,
+        );
+        let turn = rows.values().find(|row| row.name == "Turn 1").unwrap();
+        let root = &rows[&turn.root_span_id];
+        assert_eq!(
+            turn.output, expected,
+            "{tool_event}, {agent_id:?}, {stop_event}"
+        );
+        assert_eq!(
+            root.output, expected,
+            "{tool_event}, {agent_id:?}, {stop_event}"
+        );
+    }
+}
+
+#[test]
 fn claude_marks_only_requested_skill_loads_explicit() {
     let mut translator = Registry::default_agents().create("claude-code", "skills");
     let ctx = SessionCtx {
