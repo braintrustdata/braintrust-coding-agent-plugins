@@ -806,10 +806,11 @@ impl ClaudeTranslator {
             let report = raw_tool_input(&event.payload)
                 .or_else(|| pending.as_ref().map(|tool| &tool.input))
                 .filter(|input| !input.is_null());
-            let turn = self
-                .turn
-                .as_mut()
-                .filter(|turn| pending.as_ref().is_none_or(|tool| tool.parent_id == turn.id));
+            let turn = self.turn.as_mut().filter(|turn| {
+                pending
+                    .as_ref()
+                    .is_none_or(|tool| tool.parent_id == turn.id)
+            });
             if let (Some(turn), Some(report)) = (turn, report) {
                 turn.structured_output = Some(report.clone());
             }
