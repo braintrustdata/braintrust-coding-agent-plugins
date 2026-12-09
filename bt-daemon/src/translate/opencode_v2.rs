@@ -12,7 +12,7 @@ use super::{
     opencode::session_name::{SessionNames, SessionSpan},
     opencode::{requested_skills, skill_load},
     recent::RecentSet,
-    tool::{push_unique, SkillLoad, ToolApproval},
+    tool::{push_unique, ExplicitSkillMetadata, SkillLoad, ToolApproval},
     AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType,
 };
 use crate::{ids, wire::Envelope};
@@ -294,7 +294,7 @@ impl OpenCodeV2Translator {
             metadata: Some(span_value(TurnMetadata {
                 turn_number: s.turn_number,
                 model: None,
-                loaded_skill_names: skills,
+                explicit_skills: ExplicitSkillMetadata::new(&skills),
             })),
             ..Default::default()
         }));
@@ -454,7 +454,7 @@ impl AgentTranslator for OpenCodeV2Translator {
                         metadata: Some(span_value(TurnMetadata {
                             turn_number: s.turn_number,
                             model: Some(model.clone()),
-                            loaded_skill_names: s.turn_skills.clone(),
+                            explicit_skills: ExplicitSkillMetadata::new(&s.turn_skills),
                         })),
                         ..Default::default()
                     }))
@@ -515,10 +515,7 @@ impl AgentTranslator for OpenCodeV2Translator {
                     &format!("tool:{}:{}:{}", data.session_id, data.message_id, data.id),
                 );
                 let skill = skill_load(&name, &data.input);
-                let span_name = skill
-                    .as_ref()
-                    .and_then(|skill| skill.name.as_ref())
-                    .map_or_else(|| name.clone(), |skill| format!("skill: {skill}"));
+                let span_name = name.clone();
                 s.calls
                     .entry(data.message_id.clone())
                     .or_default()
@@ -819,14 +816,17 @@ impl OpenCodeV2Translator {
             .push(Message::tool(call.into(), result));
         let mut metadata = ToolMetadata::new(&tool.name, call);
         metadata.tool_approval = Some(ToolApproval::Approved);
-        if let Some(skill) = &tool.skill {
+        let mut name = String::new();
+        if let Some(skill) = tool.skill.as_ref().filter(|_| error.is_none()) {
+            name = skill.display_name();
             metadata.tool_kind = Some("skill");
-            metadata.skill_name = Some(skill.name.as_deref());
+            metadata.skill_name = skill.name.as_deref();
             metadata.skill_path = skill.path.as_deref();
             metadata.skill_load_trigger = skill.was_requested(&s.turn_skills).then_some("explicit");
         }
         vec![SpanOp::Merge(SpanRow {
             span_id: tool.span_id,
+            name,
             root_span_id: s.trace_root.clone(),
             parent_span_ids: vec![tool.parent],
             end_ms: Some(ts),

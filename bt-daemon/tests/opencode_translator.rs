@@ -2648,7 +2648,7 @@ fn opencode_v2_marks_prompt_skills_explicit() {
         ),
     ];
     for (call, name, input) in [
-        ("requested", "skill", json!({"name":"review"})),
+        ("requested", "skill", json!({"id":"review"})),
         ("chosen", "skill", json!({"name":"simplify"})),
         (
             "read",
@@ -2680,6 +2680,14 @@ fn opencode_v2_marks_prompt_skills_explicit() {
         );
     }
     let rows = reduce(ops);
+    assert!(rows.values().any(|row| row.is_turn
+        && row
+            .metadata
+            .as_ref()
+            .is_some_and(
+                |metadata| metadata["loaded_skill_names"] == json!(["review"])
+                    && metadata["loaded_skills"] == json!([{"name":"review"}])
+            )));
     let requested = tool_named(&rows, "skill: review");
     assert_eq!(requested["tool_kind"], "skill");
     assert_eq!(requested["skill_load_trigger"], "explicit");
