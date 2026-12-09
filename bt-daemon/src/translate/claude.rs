@@ -473,7 +473,7 @@ impl ClaudeTranslator {
         if let Some(effort) = &self.effort {
             metadata.insert("effort".into(), json!(effort));
         }
-        if let Some(kind) = turn_input_kind(&event.payload) {
+        if let Some(kind) = turn_input_kind(&event.payload, prompt.text()) {
             metadata.insert("input_kind".into(), json!(kind));
         }
         if let Some((trigger, task_id)) = continuation {
@@ -1688,7 +1688,9 @@ impl AgentTranslator for ClaudeTranslator {
             }
             "UserPromptSubmit" => {
                 let prompt = UserPromptHook::deserialize(&event.payload).unwrap_or_default();
-                if let Some(notice) = prompt.text().filter(|text| is_starfolk_hook_notice(text)) {
+                if turn_input_kind(&event.payload, prompt.text()) == Some("task_notification")
+                    && continuation_origin(&event.payload, prompt.text()).is_none()
+                {
                     let parent_id = self
                         .turn
                         .as_ref()
@@ -1696,16 +1698,16 @@ impl AgentTranslator for ClaudeTranslator {
                     ops.push(SpanOp::Insert(SpanRow {
                         span_id: ids::span_id(
                             &self.session_id,
-                            &format!("starfolk-hook-notice:{parent_id}:{}", event.ts_ms),
+                            &format!("task-notification:{parent_id}:{}", event.ts_ms),
                         ),
                         root_span_id: self.root_span_id.clone(),
                         parent_span_ids: vec![parent_id.clone()],
                         turn_span_id: self.owner_of(parent_id),
-                        name: "Starfolk hook notice".into(),
+                        name: "Task notification".into(),
                         span_type: SpanType::Task,
                         start_ms: Some(event.ts_ms),
                         end_ms: Some(event.ts_ms),
-                        input: Some(json!(notice)),
+                        input: (!prompt.prompt.is_missing()).then(|| json!(prompt.prompt)),
                         metadata: Some(json!({"input_kind": "task_notification"})),
                         ..Default::default()
                     }));
@@ -1997,26 +1999,23 @@ fn continuation_origin<'a>(
 }
 
 pub(crate) fn task_notification_id(prompt: &str) -> Option<&str> {
-    let body = prompt
-        .trim()
-        .strip_prefix("<task-notification>")?
-        .strip_suffix("</task-notification>")?;
+    let body = task_notification_body(prompt)?;
     let (_, rest) = body.split_once("<task-id>")?;
     let (id, _) = rest.split_once("</task-id>")?;
     let id = id.trim();
     (!id.is_empty()).then_some(id)
 }
 
-fn is_starfolk_hook_notice(prompt: &str) -> bool {
-    prompt
+fn task_notification_body(prompt: &str) -> Option<&str> {
+    let body = prompt
         .trim()
-        .strip_prefix("<task-notification>")
-        .and_then(|body| body.strip_suffix("</task-notification>"))
-        .is_some_and(|body| {
-            body.trim_start()
-                .starts_with("starfolk-user: its skill.prompt hook was skipped.")
-                && !body.contains('<')
-        })
+        .strip_prefix("<task-notification>")?
+        .strip_suffix("</task-notification>")?;
+    (!body.contains("</task-notification>")).then_some(body)
+}
+
+fn is_unlinked_task_notification(prompt: &str) -> bool {
+    task_notification_body(prompt).is_some() && task_notification_id(prompt).is_none()
 }
 
 fn is_real_user_record(record: &Value) -> bool {
@@ -2361,7 +2360,7 @@ fn is_interrupt_reason(reason: &str) -> bool {
     )
 }
 
-fn turn_input_kind(payload: &Value) -> Option<&'static str> {
+fn turn_input_kind(payload: &Value, prompt: Option<&str>) -> Option<&'static str> {
     let source = payload
         .get("prompt_source")
         .or_else(|| payload.get("promptSource"))
@@ -2373,13 +2372,7 @@ fn turn_input_kind(payload: &Value) -> Option<&'static str> {
         Some("quick_reply" | "quick-reply") => Some("quick_reply"),
         Some("task_notification" | "task-notification") => Some("task_notification"),
         Some("scheduled" | "scheduled_wake" | "scheduled-wake") => Some("scheduled_wake"),
-        _ if payload
-            .get("prompt")
-            .and_then(Value::as_str)
-            .is_some_and(|prompt| prompt.trim_start().starts_with("<task-notification")) =>
-        {
-            Some("task_notification")
-        }
+        _ if prompt.and_then(task_notification_body).is_some() => Some("task_notification"),
         _ => None,
     }
 }
@@ -2392,10 +2385,12 @@ mod tests {
     };
 
     #[test]
-    fn starfolk_hook_notice_is_not_a_transcript_turn_boundary() {
-        let notice = "<task-notification>\nstarfolk-user: its skill.prompt hook was skipped.\n</task-notification>";
+    fn unlinked_task_notification_is_not_a_transcript_turn_boundary() {
+        let notice =
+            "<task-notification><summary>A service restarted</summary></task-notification>";
         let quoted = format!("Explain this notice: {notice}");
-        for (text, starts_turn) in [(notice, false), (quoted.as_str(), true)] {
+        let linked = "<task-notification><task-id>worker</task-id></task-notification>";
+        for (text, starts_turn) in [(notice, false), (quoted.as_str(), true), (linked, true)] {
             let row: TranscriptEnvelope = serde_json::from_value(serde_json::json!({
                 "type": "user",
                 "message": {"role": "user", "content": [{"type": "text", "text": text}]}

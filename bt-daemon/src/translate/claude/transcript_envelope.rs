@@ -1,6 +1,6 @@
 use super::native_field::deserialize_optional_string;
-use super::{is_starfolk_hook_notice, parse_timestamp_ms};
 use super::transcript_content::TranscriptContent;
+use super::{is_unlinked_task_notification, parse_timestamp_ms};
 use crate::json::Field;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -187,7 +187,7 @@ impl TranscriptEnvelope {
     pub(super) fn is_user_prompt(&self) -> bool {
         self.kind.as_deref() == Some("user")
             && !self.is_compact_summary
-            && !self.user_text().is_some_and(is_starfolk_hook_notice)
+            && !self.user_text().is_some_and(is_unlinked_task_notification)
             && !self
                 .content()
                 .is_some_and(TranscriptContent::has_tool_result)

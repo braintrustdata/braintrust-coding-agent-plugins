@@ -1987,13 +1987,11 @@ fn claude_handbacks_continue_the_originating_human_turn_with_real_model_work() {
 }
 
 #[test]
-fn claude_starfolk_hook_notice_preserves_the_active_user_turn() {
-    let notice = concat!(
-        "<task-notification>\n",
-        "starfolk-user: its skill.prompt hook was skipped. ",
-        "\"cc-plugin-sec-default\" runs first and sent the event on past it.\n",
-        "</task-notification>"
-    );
+fn claude_unlinked_task_notifications_preserve_the_active_user_turn() {
+    let notice = "<task-notification>Background status changed</task-notification>";
+    let markup_notice =
+        "<task-notification><summary>A service restarted</summary></task-notification>";
+    let typed = "Background work has started";
     let quoted = format!("Explain this notice: {notice}");
     let rows = replay_continuation_events(
         vec![
@@ -2003,6 +2001,12 @@ fn claude_starfolk_hook_notice_preserves_the_active_user_turn() {
                 json!({"prompt": "Please check the test."}),
             ),
             ("UserPromptSubmit", 20, json!({"prompt": notice})),
+            ("UserPromptSubmit", 21, json!({"prompt": markup_notice})),
+            (
+                "UserPromptSubmit",
+                22,
+                json!({"prompt": typed, "prompt_source": "task_notification"}),
+            ),
             (
                 "Stop",
                 30,
@@ -2018,13 +2022,15 @@ fn claude_starfolk_hook_notice_preserves_the_active_user_turn() {
     assert_eq!(turn.input, Some(json!("Please check the test.")));
     assert_eq!(turn.output, Some(json!("The test passed.")));
     assert_eq!(turn.end_ms, Some(30));
-    let notice_span = rows
-        .values()
-        .find(|row| row.name == "Starfolk hook notice")
-        .unwrap();
-    assert_eq!(notice_span.input, Some(json!(notice)));
-    assert_eq!(notice_span.parent_span_ids, vec![turn.span_id.clone()]);
-    assert_eq!(notice_span.turn_span_id.as_ref(), Some(&turn.span_id));
+    for notification in [notice, markup_notice, typed] {
+        let span = rows
+            .values()
+            .find(|row| row.input == Some(json!(notification)))
+            .unwrap();
+        assert_eq!(span.name, "Task notification");
+        assert_eq!(span.parent_span_ids, vec![turn.span_id.clone()]);
+        assert_eq!(span.turn_span_id.as_ref(), Some(&turn.span_id));
+    }
     let next = rows.values().find(|row| row.name == "Turn 2").unwrap();
     assert_eq!(next.input, Some(json!(quoted)));
     assert_eq!(
