@@ -100,6 +100,30 @@ impl Setup for Antigravity {
     fn update(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
         update_at(runner, &paths::antigravity_config_dir())
     }
+
+    fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Plugin {
+            name: String,
+            enabled: Option<bool>,
+        }
+        let config = paths::antigravity_config_dir();
+        let list: Vec<Plugin> = serde_json::from_value(runner.json_in_home(
+            "agy",
+            &["plugin", "list", "--json"],
+            home(&config)?,
+        )?)?;
+        let plugin = list
+            .iter()
+            .find(|plugin| plugin.name == PLUGIN)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Antigravity tracing plugin is missing; run `bt trace install antigravity`"
+                )
+            })?;
+        anyhow::ensure!(plugin.enabled == Some(true), "Antigravity tracing plugin enablement could not be confirmed; check `agy plugin list` and run `agy plugin enable {PLUGIN}` if needed");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +148,25 @@ mod tests {
 
         fn run_in_home(&mut self, program: &str, _: &[&str], _: &Path) -> anyhow::Result<()> {
             anyhow::bail!("failed to run `{program}`; install {program} and ensure it is on PATH")
+        }
+    }
+
+    #[test]
+    fn doctor_reports_missing_disabled_and_active_plugin() {
+        for (plugins, healthy) in [
+            (serde_json::json!([]), false),
+            (
+                serde_json::json!([{"name": PLUGIN, "enabled": false}]),
+                false,
+            ),
+            (serde_json::json!([{"name": PLUGIN, "enabled": true}]), true),
+        ] {
+            assert_eq!(
+                Antigravity
+                    .diagnose(&mut FakeRunner::new([plugins]))
+                    .is_ok(),
+                healthy
+            );
         }
     }
 

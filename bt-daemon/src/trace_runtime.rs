@@ -557,6 +557,28 @@ async fn doctor_output_at(
             "tracing is disabled; run `bt trace enable {source}`"
         ));
     }
+    if enabled {
+        if let Some(warning) = crate::setup::capture_diagnostic(source) {
+            warnings.push(warning);
+        }
+    }
+    if enabled
+        && matches!(
+            args.agent,
+            DoctorAgent::Claude
+                | DoctorAgent::OpenCode
+                | DoctorAgent::Pi
+                | DoctorAgent::Antigravity
+                | DoctorAgent::Grok
+        )
+    {
+        warnings.push("plugin installation can be checked, but activation in a running agent session cannot be verified by doctor".into());
+    }
+    if enabled && args.agent == DoctorAgent::Codex {
+        if let Err(error) = crate::codex_hooks::diagnose().await {
+            warnings.push(format!("{error:#}"));
+        }
+    }
     if let Some(warning) = plugin_activation_warning(args.agent, enabled) {
         warnings.push(warning.into());
     }

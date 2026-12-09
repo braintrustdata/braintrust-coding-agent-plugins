@@ -39,10 +39,22 @@ pub(crate) trait Setup: Agent {
     fn stale(&self) -> bool {
         false
     }
+    /// Inspect persistent capture configuration without changing it.
+    fn diagnose(&self, _runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// A problem that keeps an enabled adapter from tracing, for `doctor`.
     fn activation_warning(&self) -> Option<&'static str> {
         None
     }
+}
+
+pub(crate) fn capture_diagnostic(source: &str) -> Option<String> {
+    let setup = registrar().setup.get(source)?;
+    setup
+        .diagnose(&mut SystemCommandRunner)
+        .err()
+        .map(|error| format!("could not confirm {source} capture configuration: {error:#}"))
 }
 
 fn adapter(agent: SetupAgent) -> &'static dyn Setup {

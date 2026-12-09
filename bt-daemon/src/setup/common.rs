@@ -32,7 +32,11 @@ pub(super) struct SystemCommandRunner;
 impl SystemCommandRunner {
     /// Run a background command, capturing its output and failing on a
     /// non-zero exit status.
-    fn capture(program: &str, args: &[&str], home: Option<&Path>) -> anyhow::Result<Vec<u8>> {
+    pub(super) fn capture(
+        program: &str,
+        args: &[&str],
+        home: Option<&Path>,
+    ) -> anyhow::Result<Vec<u8>> {
         let mut command = crate::subprocess::background_command(program);
         command.args(args);
         if let Some(home) = home {

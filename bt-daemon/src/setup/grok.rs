@@ -13,6 +13,7 @@ const PLUGIN_SOURCE: &str = "braintrustdata/braintrust-grok-plugin";
 struct InstalledPlugin {
     name: String,
     source: Option<String>,
+    enabled: Option<bool>,
 }
 
 fn installed_plugin(plugins: &[InstalledPlugin]) -> Option<&InstalledPlugin> {
@@ -70,6 +71,19 @@ impl Setup for Grok {
         runner.run("grok", &["plugin", "update", PLUGIN])
     }
 
+    fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
+        let plugins = list_plugins(runner)?;
+        let plugin = installed_plugin(&plugins).ok_or_else(|| {
+            anyhow::anyhow!("Grok tracing plugin is missing; run `bt trace install grok`")
+        })?;
+        anyhow::ensure!(
+            is_published(plugin),
+            "Grok tracing plugin has an unexpected source; run `bt trace install grok`"
+        );
+        anyhow::ensure!(plugin.enabled == Some(true), "Grok tracing plugin enablement could not be confirmed; check `grok plugin list --json` and reload the plugin");
+        Ok(())
+    }
+
     fn activation_warning(&self) -> Option<&'static str> {
         Some(
             "Grok 1.0.13 requires `/reload-plugins` in each active session after plugin installation or update before its hooks become active",
@@ -81,6 +95,30 @@ impl Setup for Grok {
 mod tests {
     use super::*;
     use crate::setup::common::test_support::FakeRunner;
+
+    #[test]
+    fn doctor_checks_plugin_source_and_enabled_state() {
+        for (plugins, healthy) in [
+            (serde_json::json!([]), false),
+            (
+                serde_json::json!([{"name": PLUGIN, "source": PLUGIN_SOURCE, "enabled": false}]),
+                false,
+            ),
+            (
+                serde_json::json!([{"name": PLUGIN, "source": "other", "enabled": true}]),
+                false,
+            ),
+            (
+                serde_json::json!([{"name": PLUGIN, "source": PLUGIN_SOURCE, "enabled": true}]),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                Grok.diagnose(&mut FakeRunner::new([plugins])).is_ok(),
+                healthy
+            );
+        }
+    }
 
     #[test]
     fn installs_published_plugin_then_enables_it_when_missing() {

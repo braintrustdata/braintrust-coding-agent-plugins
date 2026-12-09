@@ -50,12 +50,21 @@ use transport::request;
 use trust_state::TrustState;
 
 pub(crate) async fn activate() -> anyhow::Result<()> {
-    activate_with(crate::subprocess::background_command("codex")).await
+    inspect_with(crate::subprocess::background_command("codex"), true).await
 }
 
 /// Takes the Codex command so the real-Codex contract test can isolate
 /// `CODEX_HOME` and select `CODEX_BIN`.
+#[cfg(test)]
 async fn activate_with(command: std::process::Command) -> anyhow::Result<()> {
+    inspect_with(command, true).await
+}
+
+pub(crate) async fn diagnose() -> anyhow::Result<()> {
+    inspect_with(crate::subprocess::background_command("codex"), false).await
+}
+
+async fn inspect_with(command: std::process::Command, activate: bool) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
     let mut command: tokio::process::Command = command.into();
     command
@@ -114,6 +123,13 @@ async fn activate_with(command: std::process::Command) -> anyhow::Result<()> {
             )
             .await?;
             let edits = trust_edits(&hooks)?;
+            if !activate {
+                anyhow::ensure!(
+                    edits.is_empty(),
+                    "Braintrust hooks are not trusted; run `bt trace install codex`"
+                );
+                return Ok(());
+            }
             if !edits.is_empty() {
                 request::<Value>(
                     &mut stdin,
@@ -146,7 +162,11 @@ async fn activate_with(command: std::process::Command) -> anyhow::Result<()> {
     match result {
         // Inline the cause chain: callers may print only the top-level message.
         Ok(result) => stderr.attach(result).await.map_err(|error| {
-            anyhow!("Codex plugin installed, but hook activation failed: {error:#}")
+            if activate {
+                anyhow!("Codex plugin installed, but hook activation failed: {error:#}")
+            } else {
+                anyhow!("Codex hook inspection failed: {error:#}")
+            }
         }),
         Err(_) => {
             stderr

@@ -80,6 +80,15 @@ impl Setup for Claude {
         runner.run("claude", &["plugin", "update", PLUGIN])
     }
 
+    fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
+        let plugins = list_plugins(runner)?;
+        let plugin = installed_plugin(&plugins).ok_or_else(|| {
+            anyhow::anyhow!("Claude tracing plugin is missing; run `bt trace install claude`")
+        })?;
+        anyhow::ensure!(plugin.enabled == Some(true), "Claude tracing plugin is disabled or its enabled state is unavailable; check `claude plugin list --json`");
+        Ok(())
+    }
+
     fn stale(&self) -> bool {
         installed_json_version_is_older(
             "claude",
@@ -153,6 +162,20 @@ fn warn_legacy_tracing_env() {
 mod tests {
     use super::*;
     use crate::setup::common::test_support::FakeRunner;
+
+    #[test]
+    fn doctor_distinguishes_missing_disabled_and_active_plugin() {
+        for (plugins, healthy) in [
+            (serde_json::json!([]), false),
+            (serde_json::json!([{"id": PLUGIN, "enabled": false}]), false),
+            (serde_json::json!([{"id": PLUGIN, "enabled": true}]), true),
+        ] {
+            assert_eq!(
+                Claude.diagnose(&mut FakeRunner::new([plugins])).is_ok(),
+                healthy
+            );
+        }
+    }
 
     #[test]
     fn installs_from_the_published_marketplace_when_missing() {
