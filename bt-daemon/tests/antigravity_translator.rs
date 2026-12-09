@@ -339,6 +339,33 @@ fn hooks_and_full_transcript_build_model_and_tool_spans() {
 }
 
 #[test]
+fn completed_skill_reads_use_native_tool_identity_and_content() {
+    let mut translator = Registry::default_agents().create("antigravity", "conversation-1");
+    let ctx = SessionCtx {
+        session_id: "conversation-1".into(),
+        config: None,
+    };
+    let (transcript, boundaries) = jsonl(&[
+        json!({"step_index": 1, "type":"VIEW_FILE","status":"COMPLETED",
+            "tool_calls":[{"name":"view_file","args":{"AbsolutePath":"/repo/skills/review/SKILL.md"},"result":"Instructions"}]}),
+    ]);
+    let path = "/tmp/conversation/transcript.jsonl";
+    let ops = translator.handle(&event("PostToolUse", 100, path, &transcript, boundaries[0],
+        json!({"stepIdx":1,"toolCall":{"name":"view_file","args":{"AbsolutePath":"/repo/skills/review/SKILL.md"}}})), &ctx).unwrap();
+    let rows = reduce(ops);
+    let tool = rows
+        .values()
+        .find(|row| row.span_type == SpanType::Tool)
+        .unwrap();
+    assert_eq!(tool.name, "skill: review");
+    assert_eq!(tool.output, Some(json!("Instructions")));
+    let metadata = tool.metadata.as_ref().unwrap();
+    assert_eq!(metadata["tool_kind"], "skill");
+    assert_eq!(metadata["tool_name"], "view_file");
+    assert_eq!(metadata["skill_path"], "/repo/skills/review/SKILL.md");
+}
+
+#[test]
 fn pre_tool_pair_preserves_start_time_and_reports_failure() {
     let records = vec![json!({
         "step_index": 4,
