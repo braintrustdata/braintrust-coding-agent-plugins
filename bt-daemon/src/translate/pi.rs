@@ -39,6 +39,7 @@ impl TranslatorFactory for crate::agents::Pi {
             root_name: None,
             native_session_id: None,
             turn: None,
+            input_skill_request: None,
             turn_output: None,
             last_turn_output: None,
             turn_seq: 0,
@@ -101,6 +102,8 @@ struct PiTranslator {
     native_session_id: Option<String>,
     /// The open turn's span id and the skills its prompt explicitly requested.
     turn: Option<(String, Vec<String>)>,
+    #[serde(default)]
+    input_skill_request: Option<String>,
     turn_output: Option<Value>,
     last_turn_output: Option<Value>,
     turn_seq: u32,
@@ -151,6 +154,16 @@ impl AgentTranslator for PiTranslator {
                 if let Some(event) = decode::<SessionInfoChanged>(event) {
                     ops.extend(self.rename_root(event.name));
                 }
+            }
+            "input" => {
+                #[derive(Deserialize)]
+                struct InputEvent<'a> {
+                    text: &'a str,
+                }
+                self.input_skill_request = InputEvent::deserialize(event)
+                    .ok()
+                    .and_then(|input| explicit_skill(input.text))
+                    .map(str::to_owned);
             }
             "before_agent_start" => {
                 if let Some(event) = decode(event) {
@@ -473,7 +486,20 @@ impl PiTranslator {
         self.tools.clear();
         let id = ids::span_id(&self.session_id, &format!("turn:{}", self.turn_seq));
         let input = event.prompt.or(event.message).unwrap_or(Value::Null);
-        let skills = input.as_str().map(explicit_skills).unwrap_or_default();
+        let raw_request = self.input_skill_request.take();
+        let skill = input.as_str().and_then(|text| {
+            explicit_skill(text).or_else(|| {
+                let (name, rest) = text
+                    .strip_prefix("<skill name=\"")?
+                    .split_once("\" location=\"")?;
+                let (location, body) = rest.split_once("\">\n")?;
+                (!location.is_empty()
+                    && body.contains("\n</skill>")
+                    && raw_request.as_deref() == Some(name))
+                .then_some(name)
+            })
+        });
+        let skills = skill.map(str::to_owned).into_iter().collect::<Vec<_>>();
         let images = event.images.unwrap_or_default();
         let input = if images.is_empty() {
             input
@@ -726,7 +752,9 @@ impl PiTranslator {
         });
         self.total_tools += 1;
         let failed = event.is_error;
-        let skill = skill_from_read(&tracked.name, &tracked.args);
+        let skill = (!failed)
+            .then(|| skill_from_read(&tracked.name, &tracked.args))
+            .flatten();
         let name = skill
             .as_ref()
             .and_then(|skill| skill.name.as_ref())
@@ -1139,16 +1167,9 @@ fn skill_from_read(tool: &str, args: &Value) -> Option<SkillLoad> {
         .and_then(Value::as_str)?;
     skill_file_load(path)
 }
-fn explicit_skills(input: &str) -> Vec<String> {
-    input
-        .split_whitespace()
-        .filter_map(|s| s.strip_prefix("/skill:"))
-        .map(|s| {
-            s.trim_matches(|c: char| matches!(c, ',' | ')' | '.' | ';'))
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
+fn explicit_skill(input: &str) -> Option<&str> {
+    let word = input.strip_prefix("/skill:")?.split_whitespace().next()?;
+    super::tool::is_skill_name(word).then_some(word)
 }
 fn format_error(tool: &str, v: Option<&Value>) -> String {
     bash_status(tool, v).unwrap_or_else(|| error_text(v, "Tool execution failed"))
