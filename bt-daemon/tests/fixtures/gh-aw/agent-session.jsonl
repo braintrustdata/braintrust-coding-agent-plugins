@@ -1,0 +1,18 @@
+{"type":"session.init","timestamp":"2026-10-01T10:00:00.000Z","data":{"sourceEngine":"copilot","sessionId":"gha-copilot","agentVersion":"1.2.3","cwd":"/runner/work/demo","model":"example-model","provider":"example","apiKeySource":"ignored"}}
+{"type":"user.message","id":"user-1","timestamp":"2026-10-01T10:00:01Z","data":{"content":"Check the report.\n"}}
+{"type":"assistant.reasoning","timestamp":"2026-10-01T10:00:02Z","data":{"content":"Inspect the report first."}}
+{"type":"context.inference","timestamp":"2026-10-01T10:00:03Z","data":{"callId":"infer-1","agentId":"main","conversationId":"conv","purpose":"task","model":"example-model","provider":"example","status":"completed","durationMs":1000,"usage":{"inputTokens":8,"outputTokens":3,"cacheReadInputTokens":4,"inputTokensIncludeCache":true}}}
+{"type":"context.inference","timestamp":"2026-10-01T10:00:03Z","data":{"callId":"infer-1","agentId":"main","conversationId":"conv","purpose":"task","status":"completed","usage":{"inputTokens":8,"outputTokens":3}}}
+{"type":"tool.execution_start","id":"tool-start-1","timestamp":1790848804000,"data":{"toolCallId":"tool-1","toolName":"Read","input":null,"parameters":"ignored fallback"}}
+{"type":"tool.execution_complete","id":"tool-end-1","parentId":"tool-start-1","timestamp":"2026-10-01T10:00:05Z","data":{"toolCallId":"tool-1","success":true,"exitCode":1,"output":false,"result":"ignored fallback","structuredContent":{"lines":0},"error":{"message":"Report unavailable"}}}
+{"type":"tool.execution_complete","id":"tool-end-1","timestamp":"2026-10-01T10:00:05Z","data":{"toolCallId":"tool-1","success":true,"output":false}}
+{"type":"assistant.message","timestamp":"2026-10-01T10:00:06Z","data":{"content":"The report is unavailable."}}
+{"type":"user.message","id":"user-2","timestamp":"2026-10-01T10:00:07Z","data":{"content":"Check again, please."}}
+{"type":"tool.execution_complete","timestamp":"2026-10-01T10:00:07.500Z","data":{"parentToolCallId":"tool-1","toolCallId":"nested","toolName":"Child","success":true,"output":"late result"}}
+{"type":"tool.execution_complete","timestamp":"2026-10-01T10:00:08Z","data":{"toolCallId":"orphan","toolName":"Find","durationMs":200,"success":true,"output":0}}
+{"type":"tool.execution_start","timestamp":"2026-10-01T10:00:09Z","data":{"toolCallId":"dangling","toolName":"List","input":[]}}
+{"type":"assistant.message","data":{"content":"Found it.\n","messageMetadata":{"timestamp":1790848810000}}}
+{"type":"session.result","timestamp":"2026-10-01T10:00:11Z","data":{"numTurns":2,"status":"completed","totalCostUsd":0,"usage":{"input_tokens":10,"inputTokens":999,"output_tokens":4,"cache_read_input_tokens":4,"input_tokens_include_cache":true}}}
+{"type":"session.result","data":{"usage":{"outputTokens":5}}}
+{"type":"session.result","data":{"parentToolCallId":"tool-1","usage":{"outputTokens":9999},"status":"failed","errors":["child failure"]}}
+{"type":"vendor.future","data":{"secretish":"do not forward this unknown event"}}

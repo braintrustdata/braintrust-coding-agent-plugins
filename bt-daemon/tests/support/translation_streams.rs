@@ -99,6 +99,11 @@ pub fn native_streams() -> Vec<NativeStream> {
         event("grok", "Wake", 1600, json!({"cwd":"/repo","_bt_grok_transcript_mirrors":{"updates":{"mirror":updates,"through":offset},"events":{"mirror":events,"through":std::fs::metadata(&events).unwrap().len()}}}))
     }).collect();
     cases.push(("grok".to_owned(), stream, None));
+    let artifact = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/gh-aw/agent-session.jsonl");
+    let events = crate::transcript_import::transcript_envelopes(&artifact, crate::ImportSource::GhAw)
+        .unwrap();
+    cases.push(("gh-aw".into(), events, None));
     cases.push((
         "debug".into(),
         vec![

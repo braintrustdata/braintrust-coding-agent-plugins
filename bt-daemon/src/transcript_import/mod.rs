@@ -11,6 +11,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod cursor;
+mod gh_aw;
 pub(crate) mod muse;
 mod pipeline;
 
@@ -252,6 +253,9 @@ pub(crate) fn transcript_envelopes(
     path: &Path,
     source: ImportSource,
 ) -> anyhow::Result<Vec<Envelope>> {
+    if source == ImportSource::GhAw {
+        return gh_aw::envelopes(path);
+    }
     let mut records = IncrementalRecords::default();
     records.refresh_with_final_partial(path, true, false)?;
     importer(source).tail().envelopes(path, &records)

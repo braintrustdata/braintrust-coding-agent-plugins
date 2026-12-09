@@ -1300,3 +1300,167 @@ async fn repeating_a_claude_import_reuses_its_span_ids() {
     assert_eq!(inserted(&second, "task"), 3, "session and two turns");
     assert_eq!(identities(&second), identities(&first));
 }
+
+#[tokio::test]
+async fn importing_gh_aw_artifact_uses_the_public_command_and_production_translator() {
+    use bt_daemon::{run_import, ImportArgs};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        import: ImportArgs,
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let original = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/gh-aw/agent-session.jsonl");
+    let transcript = tmp.path().join("agent session.jsonl");
+    std::fs::copy(original, &transcript).unwrap();
+    let output = tmp.path().join("spans");
+    let mut target = import_daemon::target(&output, None).await;
+    target.route.tags.insert("ci".into());
+    target.route.additional_metadata = Some(json!({"repo":"owner/demo"}));
+    let args = Cli::parse_from([
+        "import",
+        "gh-aw",
+        transcript.to_str().unwrap(),
+        "--parent-span-id",
+        "test-parent",
+        "--parent-root-span-id",
+        "test-root",
+        "--parent-object-type",
+        "project_logs",
+        "--parent-object-id",
+        "test-project",
+    ])
+    .import;
+    let summaries = run_import(args.clone(), target.clone()).await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].session_id, "gha-copilot");
+    assert_eq!(summaries[0].root_span_id.as_deref(), Some("test-root"));
+    assert!(summaries[0].finalized);
+
+    let output_rows = rows(&output.join("gha-copilot.ndjson"));
+    assert_eq!(inserted(&output_rows, "task"), 3);
+    assert_eq!(inserted(&output_rows, "tool"), 4);
+    assert_eq!(inserted(&output_rows, "llm"), 1);
+    let inserts = output_rows
+        .iter()
+        .filter_map(|op| op.get("Insert"))
+        .collect::<Vec<_>>();
+    let root = inserts
+        .iter()
+        .find(|row| row["name"] == "GitHub Agentic Workflows session")
+        .unwrap();
+    assert_eq!(root["parent_span_ids"], json!(["test-parent"]));
+    assert_eq!(root["metadata"]["engine"], "copilot");
+    assert_eq!(root["metadata"]["agent_version"], "1.2.3");
+    assert_eq!(root["metadata"]["repo"], "owner/demo");
+    assert_eq!(root["tags"], json!(["ci"]));
+    assert_eq!(root["start_ms"], 1790848800000_i64);
+    assert!(root["metadata"].get("apiKeySource").is_none());
+
+    let root_end = output_rows
+        .iter()
+        .filter_map(|op| op.get("Merge"))
+        .find(|row| row["span_id"] == root["span_id"] && row.get("end_ms").is_some())
+        .unwrap();
+    assert_eq!(root_end["output"][0]["content"], "Found it.\n");
+    assert_eq!(
+        root_end["metrics"],
+        json!({
+            "prompt_tokens":10.0, "completion_tokens":5.0, "tokens":15.0,
+            "prompt_cached_tokens":4.0,
+        })
+    );
+    assert_eq!(root_end["metadata"]["total_cost_usd"], 0.0);
+    assert!(root_end.get("error").is_none());
+    let read = inserts.iter().find(|row| row["name"] == "Read").unwrap();
+    assert_eq!(read.get("input"), Some(&Value::Null));
+    assert_eq!(read["start_ms"], 1790848804000_i64);
+    assert_eq!(read["output"], false);
+    assert_eq!(read["error"], r#"{"message":"Report unavailable"}"#);
+    assert_eq!(read["metadata"]["structured_content"]["lines"], 0);
+    let first_turn = inserts
+        .iter()
+        .find(|row| row["input"] == "Check the report.\n")
+        .unwrap();
+    assert_eq!(read["parent_span_ids"], json!([first_turn["span_id"]]));
+    assert_eq!(read["metadata"]["turn_span_id"], first_turn["span_id"]);
+    let child = inserts.iter().find(|row| row["name"] == "Child").unwrap();
+    assert_eq!(child["parent_span_ids"], json!([read["span_id"]]));
+    assert_eq!(child["metadata"]["turn_span_id"], first_turn["span_id"]);
+    let find = inserts.iter().find(|row| row["name"] == "Find").unwrap();
+    assert_eq!(find["output"], 0);
+    assert_eq!(
+        find["end_ms"].as_i64().unwrap() - find["start_ms"].as_i64().unwrap(),
+        200
+    );
+    let dangling = inserts.iter().find(|row| row["name"] == "List").unwrap();
+    assert!(dangling.get("end_ms").is_none());
+    let llm = inserts
+        .iter()
+        .find(|row| row["span_type"] == "llm")
+        .unwrap();
+    assert_eq!(llm["metrics"]["tokens"], 11.0);
+    assert!(llm.get("input").is_none());
+
+    let second = run_import(args, target).await.unwrap();
+    assert_eq!(second[0].root_span_id, summaries[0].root_span_id);
+    let ids = |rows: &[Value]| -> Vec<Value> {
+        rows.iter()
+            .filter_map(|row| row.pointer("/Insert/span_id").cloned())
+            .collect()
+    };
+    let replay = rows(&output.join("gha-copilot.ndjson"));
+    assert_eq!(ids(&replay[output_rows.len()..]), ids(&output_rows));
+}
+
+#[tokio::test]
+async fn gh_aw_import_accepts_partial_sessions_and_reports_bad_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("agent-session.jsonl");
+    let output = tmp.path().join("spans");
+    let target = import_daemon::target(&output, None).await;
+    std::fs::write(
+        &file,
+        "\n{\"type\":\"assistant.message\",\"data\":{\"content\":\"partial\"}}\n{\"type\":",
+    )
+    .unwrap();
+    let error = import_transcript(&file, ImportSource::GhAw, target.clone(), false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("agent-session.jsonl line 3"));
+    assert!(!output.exists());
+
+    std::fs::write(&file, "\n").unwrap();
+    let error = import_transcript(&file, ImportSource::GhAw, target.clone(), false)
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("contains no supported gh-aw agent events"));
+
+    // Headerless artifacts can be untimed and may have no native session ID.
+    write_jsonl(
+        &file,
+        &[json!({"type":"assistant.refusal","data":{"reason":"content_filter","content":null}})],
+    );
+    let first = import_transcript(&file, ImportSource::GhAw, target.clone(), false)
+        .await
+        .unwrap();
+    let renamed = tmp.path().join("renamed.jsonl");
+    std::fs::rename(&file, &renamed).unwrap();
+    let second = import_transcript(&renamed, ImportSource::GhAw, target, false)
+        .await
+        .unwrap();
+    assert_eq!(first[0].session_id, second[0].session_id);
+    assert!(first[0].session_id.starts_with("artifact-"));
+    let rows = rows(&output.join(format!("{}.ndjson", first[0].session_id)));
+    assert_eq!(inserted(&rows, "llm"), 0);
+    assert!(rows
+        .iter()
+        .all(|row| row.pointer("/Insert/start_ms").is_none()
+            && row.pointer("/Merge/end_ms").is_none()));
+}

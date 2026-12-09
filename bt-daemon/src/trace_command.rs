@@ -45,7 +45,7 @@ pub enum TraceCommand {
     /// Gracefully stop the tracing daemon.
     #[command(hide = true)]
     Stop(StopArgs),
-    /// Import a past coding-agent session by its resume id.
+    /// Import a past coding-agent session by resume id or artifact path.
     Import(ImportArgs),
     /// Launch a coding agent with tracing enabled for this invocation.
     Run(RunArgs),

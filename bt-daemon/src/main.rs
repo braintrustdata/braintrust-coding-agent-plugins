@@ -110,7 +110,7 @@ enum Command {
     },
     /// Print daemon/session status.
     Status(StatusArgs),
-    /// Import a past Codex or Claude Code session by its resume id.
+    /// Import a past coding-agent session by resume id or artifact path.
     Import(ImportArgs),
     /// Launch a coding agent with live tracing hooks for this invocation.
     Run {
