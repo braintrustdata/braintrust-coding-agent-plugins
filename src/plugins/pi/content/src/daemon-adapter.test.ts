@@ -218,6 +218,7 @@ describe("Pi daemon adapter", () => {
 
     expect([...handlers.keys()]).toEqual([
       "session_start",
+      "session_info_changed",
       "input",
       "before_agent_start",
       "context",
@@ -473,5 +474,51 @@ describe("Pi daemon adapter", () => {
     });
     expect(mockState.legacyContinuationFor).toHaveBeenCalledTimes(1);
     expect(mockState.legacyContinuationFor).toHaveBeenCalledWith("/tmp/session.jsonl");
+  });
+
+  it("forwards session names at startup and on every rename", async () => {
+    let name: string | undefined = "Find and Reduce Memory Use";
+    const ctx = fakeContext();
+    const named = {
+      ...ctx,
+      sessionManager: { ...ctx.sessionManager, getSessionName: () => name },
+    };
+    const handlers = await loadExtension();
+
+    await handlers.get("session_start")?.({ reason: "resume" }, named);
+    name = undefined;
+    await handlers.get("session_info_changed")?.(
+      { type: "session_info_changed", name: undefined },
+      named,
+    );
+    await handlers.get("session_info_changed")?.(
+      { type: "session_info_changed", name: "Renamed" },
+      named,
+    );
+    await handlers.get("session_shutdown")?.({ reason: "quit" }, named);
+
+    expect(mockState.logs.map((log) => log.event)).toEqual([
+      "session_start",
+      "session_info_changed",
+      "session_info_changed",
+      "session_shutdown",
+    ]);
+    expect(mockState.logs[0]?.payload).toMatchObject({
+      session_name: "Find and Reduce Memory Use",
+    });
+    expect(mockState.logs[1]?.payload).toMatchObject({
+      event: { type: "session_info_changed" },
+    });
+    expect(mockState.logs[1]?.payload).not.toHaveProperty("session_name");
+    expect(mockState.logs[2]?.payload).toMatchObject({
+      event: { type: "session_info_changed", name: "Renamed" },
+    });
+  });
+
+  it("reports an unnamed session at startup, including on hosts without names", async () => {
+    const handlers = await loadExtension();
+    await handlers.get("session_start")?.({ reason: "new" }, fakeContext());
+    await handlers.get("session_shutdown")?.({ reason: "quit" }, fakeContext());
+    expect(mockState.logs[0]?.payload).toMatchObject({ session_name: null });
   });
 });

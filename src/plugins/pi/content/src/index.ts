@@ -85,6 +85,22 @@ function streamingUpdateKind(value: unknown): string | undefined {
     : undefined;
 }
 
+/**
+ * The session's current display name, or null when it has none. Pi writes a
+ * `--name` flag and earlier `/name` commands into the session file before
+ * `session_start`, so a resumed or pre-named session reports it here.
+ */
+function sessionName(ctx: ExtensionContext): string | null {
+  try {
+    const manager = ctx.sessionManager as Partial<
+      Pick<typeof ctx.sessionManager, "getSessionName">
+    >;
+    return typeof manager.getSessionName === "function" ? (manager.getSessionName() ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
 function sessionDescriptor(ctx: ExtensionContext): {
   sessionId: string;
   sessionFile?: string;
@@ -207,6 +223,7 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
     ctx?: ExtensionContext,
     updateUi = false,
     timestamp = Date.now(),
+    extra: JsonObject = {},
   ): Promise<void> => {
     const descriptor = ctx ? await updateSession(ctx) : undefined;
     if (!sessionId) return;
@@ -225,6 +242,7 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
         legacy_resume: legacyContinuation,
         cwd: ctx?.cwd,
         model: nativePayload(ctx?.model),
+        ...extra,
       },
       route: config.route,
     });
@@ -236,10 +254,11 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
     event: unknown,
     ctx?: ExtensionContext,
     updateUi = false,
+    extra?: JsonObject,
   ): Promise<void> => {
     const timestamp = Date.now();
     forwarding = forwarding
-      .then(() => forward(name, event, ctx, updateUi, timestamp))
+      .then(() => forward(name, event, ctx, updateUi, timestamp, extra))
       .catch((error) => {
         if (lastContext?.hasUI && config.showUi) {
           lastContext.ui.setStatus(STATUS_KEY, `Braintrust tracing unavailable: ${String(error)}`);
@@ -249,7 +268,13 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", (event, ctx) => {
-    void enqueueForward("session_start", event, ctx).then(() => refreshUi(ctx));
+    void enqueueForward("session_start", event, ctx, false, {
+      session_name: sessionName(ctx),
+    }).then(() => refreshUi(ctx));
+  });
+  // `/name`, `pi.setSessionName()`, and RPC clients report renames here.
+  pi.on("session_info_changed", (event, ctx) => {
+    void enqueueForward("session_info_changed", event, ctx);
   });
   pi.on("input", (event) => void enqueueForward("input", event));
   pi.on("before_agent_start", (event, ctx) => {

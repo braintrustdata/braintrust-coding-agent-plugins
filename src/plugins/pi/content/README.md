@@ -8,7 +8,7 @@ and uploads traces. Pi keeps running if tracing fails.
 
 ## What gets traced
 
-- **Session spans**: one root span per Pi session with at least one turn
+- **Session spans**: one root span per Pi session with at least one turn, named after the session. The root is called `Pi: <session id>`, using Pi's session UUID, until the session has a name; a `--name` flag, `/name`, or `pi.setSessionName()` renames it, and the latest name wins. Clearing the name restores `Pi: <session id>`
 - **Turn spans**: one span per user prompt / agent run
 - **LLM spans**: one span per model response inside a turn, with token usage, cache usage, reasoning tokens, estimated cost, time to first token, and the tool definitions available to that request. With a virtual model, the span names the physical model and thinking level that answered and records the selected virtual model as `selected_model`
 - **Tool spans**: one span per tool execution, including dynamically loaded tools. Tool calls that another tool makes, such as a codemode script's `tools.<name>()` calls, are nested under the calling tool's span

@@ -36,6 +36,8 @@ impl TranslatorFactory for crate::agents::Pi {
             legacy_root_adopted: false,
             root_model: None,
             root_cwd: None,
+            root_name: None,
+            native_session_id: None,
             turn: None,
             turn_output: None,
             last_turn_output: None,
@@ -54,6 +56,10 @@ impl TranslatorFactory for crate::agents::Pi {
         })
     }
 }
+
+/// Prefix of the root span's name until Pi names the session. The native
+/// session id follows it so unnamed sessions stay distinguishable.
+const DEFAULT_ROOT_NAME: &str = "Pi";
 
 fn decode<T: DeserializeOwned>(value: &Value) -> Option<T> {
     serde_json::from_value(value.clone()).ok()
@@ -86,6 +92,13 @@ struct PiTranslator {
     legacy_root_adopted: bool,
     root_model: Option<String>,
     root_cwd: Option<String>,
+    /// The session name last applied to the root span; `None` while it keeps
+    /// the default name.
+    #[serde(default)]
+    root_name: Option<String>,
+    /// Pi's own session id, shown in the default root name.
+    #[serde(default)]
+    native_session_id: Option<String>,
     /// The open turn's span id and the skills its prompt explicitly requested.
     turn: Option<(String, Vec<String>)>,
     turn_output: Option<Value>,
@@ -112,11 +125,33 @@ impl AgentTranslator for PiTranslator {
     fn handle(&mut self, envelope: &Envelope, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
         self.last_ts = self.last_ts.max(envelope.ts_ms);
         let event = envelope.payload.get("event").unwrap_or(&envelope.payload);
+        // Record the id before opening the root: an adopted legacy root
+        // returns early but still restores this default when a name clears.
+        if let Some(id) = SessionIdentity::deserialize(&envelope.payload)
+            .ok()
+            .and_then(|identity| identity.native_session_id)
+            .filter(|id| !id.is_empty())
+        {
+            self.native_session_id = Some(id);
+        }
         let mut ops = self.ensure_root(envelope, ctx);
         if let Some(cwd) = envelope.payload.get("cwd").and_then(Value::as_str) {
             self.root_cwd = Some(cwd.to_string());
         }
         match envelope.event.as_str() {
+            "session_start" => {
+                if let Some(StartPayload {
+                    session_name: Some(name),
+                }) = decode(&envelope.payload)
+                {
+                    ops.extend(self.rename_root(name));
+                }
+            }
+            "session_info_changed" => {
+                if let Some(event) = decode::<SessionInfoChanged>(event) {
+                    ops.extend(self.rename_root(event.name));
+                }
+            }
             "before_agent_start" => {
                 if let Some(event) = decode(event) {
                     ops.extend(self.start_turn(event, envelope.ts_ms));
@@ -367,13 +402,43 @@ impl PiTranslator {
             span_id: self.root_span_id.clone(),
             root_span_id: self.effective_root_span_id.clone(),
             parent_span_ids: self.external_parent.clone().into_iter().collect(),
-            name: "Pi".into(),
+            name: self.root_display_name(),
             span_type: SpanType::Task,
             start_ms: Some(envelope.ts_ms),
             metadata: Some(Value::Object(metadata)),
             tags: None,
             ..Default::default()
         })]
+    }
+
+    /// The session's name, or `Pi: <native session id>` while it has none.
+    fn root_display_name(&self) -> String {
+        match (&self.root_name, &self.native_session_id) {
+            (Some(name), _) => name.clone(),
+            (None, Some(id)) => format!("{DEFAULT_ROOT_NAME}: {id}"),
+            (None, None) => DEFAULT_ROOT_NAME.into(),
+        }
+    }
+
+    /// Applies the session's current name to the root span. Every source (a
+    /// startup name, `/name`, `pi.setSessionName()`, an RPC client) reports
+    /// the same current name, so the latest one wins; clearing it restores the
+    /// default root name.
+    fn rename_root(&mut self, name: Option<String>) -> Option<SpanOp> {
+        let name = name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        if name == self.root_name {
+            return None;
+        }
+        self.root_name = name;
+        Some(SpanOp::Merge(SpanRow {
+            span_id: self.root_span_id.clone(),
+            root_span_id: self.effective_root_span_id.clone(),
+            parent_span_ids: self.external_parent.clone().into_iter().collect(),
+            name: self.root_display_name(),
+            ..Default::default()
+        }))
     }
 
     fn root_context_update(&self) -> Option<SpanOp> {
@@ -800,6 +865,29 @@ struct LegacyContinuation {
     parent_span_id: Option<String>,
     total_turns: u32,
     total_tool_calls: u32,
+}
+
+/// The native session id the extension adds to every event.
+#[derive(Deserialize)]
+struct SessionIdentity {
+    #[serde(default)]
+    native_session_id: Option<String>,
+}
+
+/// Envelope fields the extension adds to `session_start`.
+#[derive(Deserialize)]
+struct StartPayload {
+    /// The session's name at startup: `Some(None)` when it has none, `None`
+    /// from extensions that predate session names.
+    #[serde(default, deserialize_with = "present")]
+    session_name: Option<Option<String>>,
+}
+
+/// Distinguishes an explicit `null` from an absent field.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 fn legacy_continuation(payload: &Value) -> Option<LegacyContinuation> {

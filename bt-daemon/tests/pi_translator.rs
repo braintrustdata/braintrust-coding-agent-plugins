@@ -1505,3 +1505,219 @@ fn pi_restores_state_saved_before_retirement_tracking() {
     assert!(ops.iter().all(|op| !op.row().clear_error));
     assert!(ops.iter().any(|op| op.row().end_ms == Some(40)));
 }
+
+fn root_renames(ops: &[SpanOp]) -> Vec<String> {
+    let root = ops
+        .iter()
+        .find_map(|op| match op {
+            SpanOp::Insert(row) if row.parent_span_ids.is_empty() => Some(row.span_id.clone()),
+            _ => None,
+        })
+        .expect("root insert");
+    ops.iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row) if row.span_id == root && !row.name.is_empty() => {
+                Some(row.name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn renamed(ts_ms: i64, name: Option<&str>) -> Envelope {
+    event(
+        "session_info_changed",
+        ts_ms,
+        json!({"type":"session_info_changed","name":name}),
+    )
+}
+
+#[test]
+fn pi_renames_the_root_with_the_last_session_name() {
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "pi-session");
+    let mut ops = Vec::new();
+    feed(
+        &mut translator,
+        vec![
+            event("session_start", 1, json!({"reason":"new"})),
+            renamed(2, Some("Find and Reduce Memory Use")),
+            // A duplicate report emits nothing.
+            renamed(3, Some("Find and Reduce Memory Use")),
+            renamed(4, Some("Profile the allocator")),
+        ],
+        &mut ops,
+    );
+    assert_eq!(
+        root_renames(&ops),
+        ["Find and Reduce Memory Use", "Profile the allocator"]
+    );
+    let rows = reduce(ops.clone());
+    let root = rows.values().find(|row| row.parent_span_ids.is_empty());
+    assert_eq!(root.unwrap().name, "Profile the allocator");
+    // A rename leaves the root's other fields to their own updates.
+    let rename = ops
+        .iter()
+        .find(|op| matches!(op, SpanOp::Merge(row) if row.name == "Profile the allocator"))
+        .unwrap()
+        .row();
+    assert!(rename.input.is_none() && rename.metadata.is_none() && rename.end_ms.is_none());
+}
+
+#[test]
+fn pi_restores_the_default_root_name_when_the_session_name_is_cleared() {
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "pi-session");
+    let mut ops = Vec::new();
+    feed(
+        &mut translator,
+        vec![
+            event("session_start", 1, json!({"reason":"new"})),
+            // Clearing an unnamed session is not a change.
+            renamed(2, None),
+            renamed(3, Some("Named")),
+            renamed(4, None),
+            renamed(5, Some("  ")),
+        ],
+        &mut ops,
+    );
+    assert_eq!(root_renames(&ops), ["Named", "Pi"]);
+}
+
+#[test]
+fn pi_names_the_root_from_the_session_name_at_startup() {
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "pi-session");
+    let mut start = event("session_start", 1, json!({"reason":"resume"}));
+    start.payload["session_name"] = json!("Find and Reduce Memory Use");
+    let mut ops = Vec::new();
+    feed(
+        &mut translator,
+        vec![start, renamed(2, Some("Find and Reduce Memory Use"))],
+        &mut ops,
+    );
+    assert_eq!(root_renames(&ops), ["Find and Reduce Memory Use"]);
+}
+
+#[test]
+fn pi_reopened_sessions_keep_their_name_and_honor_a_cleared_startup_name() {
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "pi-session");
+    let mut ops = Vec::new();
+    // `None` omits the field, as extensions without session names do.
+    let reopen = |ts_ms, name: Option<serde_json::Value>| {
+        let mut start = event("session_start", ts_ms, json!({"reason":"resume"}));
+        if let Some(name) = name {
+            start.payload["session_name"] = name;
+        }
+        start
+    };
+    feed(
+        &mut translator,
+        vec![
+            event("session_start", 1, json!({"reason":"new"})),
+            renamed(2, Some("Named")),
+            event("session_shutdown", 3, json!({"reason":"quit"})),
+        ],
+        &mut ops,
+    );
+    let state = translator.save_state().unwrap();
+    let mut translator = registry.create("pi", "pi-session");
+    translator.restore_state(&state).unwrap();
+    // An extension without session names reports none; the root keeps its
+    // name, including in the reopened root insert.
+    let reopened = translator.handle(&reopen(10, None), &pi_ctx()).unwrap();
+    assert!(reopened
+        .iter()
+        .any(|op| matches!(op, SpanOp::Insert(row) if row.parent_span_ids.is_empty() && row.name == "Named")));
+    assert!(reopened
+        .iter()
+        .all(|op| !matches!(op, SpanOp::Merge(row) if !row.name.is_empty())));
+    let unchanged = translator
+        .handle(&reopen(20, Some(json!("Named"))), &pi_ctx())
+        .unwrap();
+    assert!(unchanged.iter().all(|op| op.row().name.is_empty()));
+    let cleared = translator
+        .handle(&reopen(30, Some(json!(null))), &pi_ctx())
+        .unwrap();
+    assert!(cleared
+        .iter()
+        .any(|op| matches!(op, SpanOp::Merge(row) if row.name == "Pi")));
+}
+
+#[test]
+fn pi_default_root_name_includes_the_native_session_id() {
+    let native = "01a25705-081e-776c-a5d6-681f7860b0d4";
+    let with_id = |mut envelope: Envelope| {
+        envelope.payload["native_session_id"] = json!(native);
+        envelope
+    };
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "pi-session");
+    let mut ops = Vec::new();
+    feed(
+        &mut translator,
+        vec![
+            with_id(event("session_start", 1, json!({"reason":"new"}))),
+            with_id(renamed(2, Some("Named"))),
+            with_id(renamed(3, None)),
+        ],
+        &mut ops,
+    );
+    let default = format!("Pi: {native}");
+    assert!(ops
+        .iter()
+        .any(|op| matches!(op, SpanOp::Insert(row) if row.parent_span_ids.is_empty() && row.name == default)));
+    // Clearing the name restores the same distinguishable default.
+    assert_eq!(root_renames(&ops), ["Named", default.as_str()]);
+
+    // The id survives retirement, so a later clear still restores it.
+    let state = translator.save_state().unwrap();
+    let mut translator = registry.create("pi", "pi-session");
+    translator.restore_state(&state).unwrap();
+    let mut later = Vec::new();
+    feed(
+        &mut translator,
+        vec![renamed(4, Some("Again")), renamed(5, None)],
+        &mut later,
+    );
+    let names: Vec<_> = later
+        .iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row) if !row.name.is_empty() => Some(row.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["Again", default.as_str()]);
+}
+
+#[test]
+fn pi_adopted_legacy_root_restores_the_session_id_default_when_cleared() {
+    let native = "01a25705-081e-776c-a5d6-681f7860b0d4";
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("pi", "daemon-session");
+    let mut start = event("session_start", 1, json!({"reason":"resume"}));
+    start.payload["native_session_id"] = json!(native);
+    start.payload["legacy_resume"] = json!({
+        "span":"legacy-root",
+        "trace":"legacy-trace-root",
+        "turns":3,
+        "tools":7,
+    });
+    let mut ops = Vec::new();
+    feed(
+        &mut translator,
+        vec![start, renamed(2, Some("Named")), renamed(3, None)],
+        &mut ops,
+    );
+    let names: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row) if row.span_id == "legacy-root" && !row.name.is_empty() => {
+                Some(row.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["Named".to_string(), format!("Pi: {native}")]);
+}
