@@ -40,6 +40,9 @@ fn reduce(ops: Vec<SpanOp>) -> HashMap<String, SpanRow> {
             }
             SpanOp::Merge(update) => {
                 let row: &mut SpanRow = rows.entry(update.span_id.clone()).or_default();
+                if !update.name.is_empty() {
+                    row.name = update.name;
+                }
                 if update.end_ms.is_some() {
                     row.end_ms = update.end_ms;
                 }
