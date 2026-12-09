@@ -12,26 +12,18 @@ struct SkillTool {
 
 impl SkillTool {
     fn from_call(tool: &ToolStarted) -> Option<Self> {
-        #[derive(Default, Deserialize)]
-        struct Args<'a> {
-            name: Option<&'a str>,
-            path: Option<&'a str>,
+        #[derive(Deserialize)]
+        struct ReadArgs<'a> {
+            path: &'a str,
         }
+
         let raw_name = tool.tool_name.as_deref()?;
-        let args = tool
-            .tool_input
-            .as_ref()
-            .and_then(|value| Args::deserialize(&value.0).ok())
-            .unwrap_or_default();
         let load = match raw_name {
-            "read_skill" | "muse.read_skill" => SkillLoad {
-                name: args
-                    .name
-                    .filter(|name| super::super::tool::is_skill_name(name))
-                    .map(str::to_owned),
-                path: None,
-            },
-            "read_file" | "muse.read_file" => skill_file_load(args.path?)?,
+            "read_skill" | "muse.read_skill" => SkillLoad::default(),
+            "read_file" | "muse.read_file" => {
+                let args = ReadArgs::deserialize(&tool.tool_input.as_ref()?.0).ok()?;
+                skill_file_load(args.path)?
+            }
             _ => return None,
         };
         Some(Self {
@@ -44,22 +36,8 @@ impl SkillTool {
         if !matches!(self.raw_name.as_str(), "read_skill" | "muse.read_skill") {
             return Some(self);
         }
-        #[derive(Deserialize)]
-        struct TextResult<'a> {
-            text: &'a str,
-        }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum ResultBody<'a> {
-            Text(&'a str),
-            #[serde(borrow)]
-            Parts(Vec<TextResult<'a>>),
-        }
-
-        let text = match ResultBody::deserialize(output?).ok()? {
-            ResultBody::Text(text) => text,
-            ResultBody::Parts(parts) => parts.into_iter().next()?.text,
-        };
+        // Live hooks and imported batches both carry the same tagged text.
+        let text = output?.as_str()?;
         let (header, body) = text.split_once(">\n<metadata>\n")?;
         let name = header
             .strip_prefix("<read-skill-result name=\"")?
