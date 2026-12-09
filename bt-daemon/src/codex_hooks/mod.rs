@@ -126,7 +126,7 @@ async fn inspect_with(command: std::process::Command, activate: bool) -> anyhow:
             if !activate {
                 anyhow::ensure!(
                     edits.is_empty(),
-                    "Braintrust hooks are not trusted; run `bt trace install codex`"
+                    "Braintrust hooks are not activated; run `bt trace install codex`"
                 );
                 return Ok(());
             }
