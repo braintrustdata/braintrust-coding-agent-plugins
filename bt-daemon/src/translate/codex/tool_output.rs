@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 pub(super) struct ToolOutcome {
     pub error: Option<String>,
     pub metadata: Map<String, Value>,
+    pub command_unsuccessful: bool,
     commands: Vec<Value>,
 }
 
@@ -68,6 +69,7 @@ impl ToolOutcome {
         } else {
             "running"
         };
+        self.command_unsuccessful |= status != "success";
         let mut fields = Map::new();
         fields.insert("outcome".into(), json!(status));
         if let Some(code) = code {
@@ -96,6 +98,7 @@ impl ToolOutcome {
                 }
                 if status == Some("rejected") {
                     // allSettled reports a failed promise, not a process exit.
+                    self.command_unsuccessful = true;
                     self.commands.push(json!({"outcome":"rejected"}));
                     return;
                 }

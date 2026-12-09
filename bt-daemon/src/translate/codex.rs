@@ -1275,19 +1275,9 @@ impl CodexTranslator {
             .unwrap_or_default();
         add_tool_approval(&mut outcome.metadata, Some(ToolApproval::Approved));
         let mut name = String::new();
-        let command_incomplete = outcome
-            .metadata
-            .get("command_outcomes")
-            .and_then(Value::as_array)
-            .is_some_and(|commands| {
-                commands
-                    .iter()
-                    .any(|command| command["outcome"] != "success")
-            });
-        if let Some(skill) = tool
-            .skill
-            .filter(|_| output.is_some() && outcome.error.is_none() && !command_incomplete)
-        {
+        if let Some(skill) = tool.skill.filter(|_| {
+            output.is_some() && outcome.error.is_none() && !outcome.command_unsuccessful
+        }) {
             name = skill.display_name();
             skill.insert_metadata(&mut outcome.metadata, &[]);
             if tool.explicit_skill {
