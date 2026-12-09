@@ -1344,7 +1344,7 @@ async fn importing_gh_aw_artifact_uses_the_public_command_and_production_transla
     let output_rows = rows(&output.join("gha-copilot.ndjson"));
     assert_eq!(inserted(&output_rows, "task"), 3);
     assert_eq!(inserted(&output_rows, "tool"), 7);
-    assert_eq!(inserted(&output_rows, "llm"), 1);
+    assert_eq!(inserted(&output_rows, "llm"), 2);
     let inserts = output_rows
         .iter()
         .filter_map(|op| op.get("Insert"))
@@ -1400,6 +1400,16 @@ async fn importing_gh_aw_artifact_uses_the_public_command_and_production_transla
         grandchild["metadata"]["turn_span_id"],
         first_turn["span_id"]
     );
+    let nested_model = inserts
+        .iter()
+        .find(|row| row["name"] == "child-model")
+        .unwrap();
+    assert_eq!(nested_model["span_type"], "llm");
+    assert_eq!(nested_model["parent_span_ids"], json!([child["span_id"]]));
+    assert_eq!(
+        nested_model["metadata"]["turn_span_id"],
+        first_turn["span_id"]
+    );
     let second_turn = inserts
         .iter()
         .find(|row| row["input"] == "Check again, please.")
@@ -1440,6 +1450,48 @@ async fn importing_gh_aw_artifact_uses_the_public_command_and_production_transla
     };
     let replay = rows(&output.join("gha-copilot.ndjson"));
     assert_eq!(ids(&replay[output_rows.len()..]), ids(&output_rows));
+}
+
+#[tokio::test]
+async fn gh_aw_import_preserves_claude_final_answers_without_duplicates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("agent-session.jsonl");
+    let output = tmp.path().join("spans");
+    write_jsonl(
+        &file,
+        &[
+            json!({"type":"session.init","data":{"sourceEngine":"claude","sessionId":"gha-claude"}}),
+            json!({"type":"user.message","data":{"content":"First question"}}),
+            json!({"type":"assistant.message","data":{"content":"An answer already in the transcript."}}),
+            json!({"type":"session.result","data":{"result":"An answer already in the transcript."}}),
+            json!({"type":"user.message","data":{"content":"Second question"}}),
+            json!({"type":"assistant.message","data":{"content":"I'll check."}}),
+            json!({"type":"session.result","data":{"result":"The final answer."}}),
+            json!({"type":"session.result","data":{"result":"The final answer."}}),
+        ],
+    );
+    import_transcript(
+        &file,
+        ImportSource::GhAw,
+        import_daemon::target(&output, None).await,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let output_rows = rows(&output.join("gha-claude.ndjson"));
+    let outputs = output_rows
+        .iter()
+        .filter_map(|row| row.pointer("/Merge/output"))
+        .collect::<Vec<_>>();
+    let first_answer =
+        json!([{"role":"assistant","content":"An answer already in the transcript."}]);
+    let final_answer = json!([
+        {"role":"assistant","content":"I'll check."},
+        {"role":"assistant","content":"The final answer."},
+    ]);
+    // The outputs are the first turn, second turn, and session.
+    assert_eq!(outputs, vec![&first_answer, &final_answer, &final_answer]);
 }
 
 #[tokio::test]

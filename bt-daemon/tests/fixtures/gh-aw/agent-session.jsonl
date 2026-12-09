@@ -11,6 +11,7 @@
 {"type":"user.message","id":"user-2","timestamp":"2026-10-01T10:00:07Z","data":{"content":"Check again, please."}}
 {"type":"tool.execution_complete","timestamp":"2026-10-01T10:00:07.500Z","data":{"parentToolCallId":"tool-1","toolCallId":"nested","toolName":"Child","success":true,"output":"late result"}}
 {"type":"tool.execution_complete","timestamp":"2026-10-01T10:00:07.750Z","data":{"parentToolUseId":"nested","toolCallId":"grandchild","toolName":"Grandchild","success":true,"output":"nested result"}}
+{"type":"context.inference","timestamp":"2026-10-01T10:00:07.900Z","data":{"parentToolCallId":"nested","callId":"infer-nested","agentId":"nested-agent","conversationId":"conv","purpose":"task","model":"child-model","status":"completed","usage":{"inputTokens":4,"outputTokens":2}}}
 {"type":"tool.execution_complete","timestamp":"2026-10-01T10:00:08Z","data":{"toolCallId":"orphan","toolName":"Find","durationMs":200,"success":true,"output":0}}
 {"type":"tool.execution_complete","timestamp":"2026-10-01T10:00:08.250Z","data":{"toolCallId":"nested","toolName":"Reused call ID","success":true}}
 {"type":"tool.execution_complete","timestamp":"2026-10-01T10:00:08.500Z","data":{"parentToolCallId":"nested","toolCallId":"ambiguous-parent","toolName":"Ambiguous launcher","success":true}}

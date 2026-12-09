@@ -503,14 +503,14 @@ impl GhAwTranslator {
                 .flatten()
                 .filter_map(nonempty_error),
         );
-        if !self
-            .output
-            .iter()
-            .any(|message| matches!(message.role, Role::Assistant))
-        {
-            if let Some(result) = result.result {
+        if let Some(result) = result.result {
+            let already_present = self.output.iter().any(|message| {
+                matches!(message.role, Role::Assistant)
+                    && message.content.as_ref().and_then(Value::as_str) == Some(result.as_str())
+            });
+            if !already_present {
                 self.output
-                    .push(Response::message(Role::Assistant, json!(result)));
+                    .push(Response::message(Role::Assistant, Value::String(result)));
             }
         }
     }
