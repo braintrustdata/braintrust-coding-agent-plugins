@@ -1,6 +1,6 @@
 //! Pi: the Braintrust extension installed from npm by Pi's package manager.
 
-use super::common::CommandRunner;
+use super::common::{doctor_capture, CommandRunner};
 use crate::agents::Pi;
 use crate::setup::Setup;
 
@@ -9,6 +9,16 @@ const PACKAGE: &str = "@braintrust/pi-extension";
 /// The `pi install` spec for the published extension.
 pub(crate) fn plugin_spec() -> String {
     format!("npm:{PACKAGE}")
+}
+
+fn pi_list_has_extension(output: &str) -> bool {
+    let expected = plugin_spec();
+    output.lines().map(str::trim).any(|line| {
+        line == expected
+            || line
+                .strip_prefix(&expected)
+                .is_some_and(|suffix| suffix.starts_with('@'))
+    })
 }
 
 impl Setup for Pi {
@@ -24,16 +34,22 @@ impl Setup for Pi {
         runner.run("pi", &["update", &plugin_spec()])
     }
 
+    fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
+        let output = runner.text("pi", &["list"])?;
+        let output = std::str::from_utf8(&output)?;
+        anyhow::ensure!(
+            pi_list_has_extension(output),
+            "Braintrust tracing extension is not installed; run `bt trace install pi`"
+        );
+        Ok(())
+    }
+
     /// Whether `pi list` reports a pinned version of the extension.
     fn stale(&self) -> bool {
-        let output = crate::subprocess::background_command("pi")
-            .arg("list")
-            .output();
-        let Ok(output) = output else { return false };
-        if !output.status.success() {
+        let Ok(output) = doctor_capture("pi", &["list"], None) else {
             return false;
-        }
-        let installed = String::from_utf8_lossy(&output.stdout);
+        };
+        let installed = String::from_utf8_lossy(&output);
         let expected = plugin_spec();
         installed.lines().any(|line| {
             let plugin = line.trim();
@@ -46,6 +62,17 @@ impl Setup for Pi {
 mod tests {
     use super::*;
     use crate::setup::common::test_support::FakeRunner;
+
+    #[test]
+    fn doctor_matches_only_the_braintrust_extension() {
+        assert!(pi_list_has_extension(
+            "  npm:@braintrust/pi-extension@1.2.3\n"
+        ));
+        assert!(pi_list_has_extension("npm:@braintrust/pi-extension\n"));
+        assert!(!pi_list_has_extension(
+            "npm:@braintrust/pi-extension-other\n"
+        ));
+    }
 
     #[test]
     fn installs_the_latest_published_extension() {

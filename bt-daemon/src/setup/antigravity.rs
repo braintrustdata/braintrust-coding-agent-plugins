@@ -100,6 +100,34 @@ impl Setup for Antigravity {
     fn update(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
         update_at(runner, &paths::antigravity_config_dir())
     }
+
+    fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Plugin {
+            name: Option<String>,
+            enabled: Option<bool>,
+        }
+        let config = paths::antigravity_config_dir();
+        let list: Vec<Plugin> = serde_json::from_value(runner.json_in_home(
+            "agy",
+            &["plugin", "list", "--json"],
+            home(&config)?,
+        )?)?;
+        let plugin = list
+            .iter()
+            .find(|plugin| plugin.name.as_deref() == Some(PLUGIN))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Braintrust tracing plugin is not installed; run `bt trace install antigravity`"
+                )
+            })?;
+        match plugin.enabled {
+            Some(true) => {}
+            Some(false) => anyhow::bail!("Braintrust tracing plugin is not activated; run `agy plugin enable {PLUGIN}`"),
+            None => anyhow::bail!("Braintrust tracing plugin activation could not be verified; check `agy plugin list --json`"),
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +152,29 @@ mod tests {
 
         fn run_in_home(&mut self, program: &str, _: &[&str], _: &Path) -> anyhow::Result<()> {
             anyhow::bail!("failed to run `{program}`; install {program} and ensure it is on PATH")
+        }
+    }
+
+    #[test]
+    fn doctor_reports_missing_disabled_and_active_plugin() {
+        for (plugins, healthy) in [
+            (serde_json::json!([]), false),
+            (
+                serde_json::json!([{"name": PLUGIN, "enabled": false}]),
+                false,
+            ),
+            (serde_json::json!([{"name": PLUGIN, "enabled": true}]), true),
+            (
+                serde_json::json!([{}, {"name": null}, {"name": PLUGIN, "enabled": true}]),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                Antigravity
+                    .diagnose(&mut FakeRunner::new([plugins]))
+                    .is_ok(),
+                healthy
+            );
         }
     }
 

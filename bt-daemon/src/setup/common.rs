@@ -21,6 +21,9 @@ pub(super) use plugin_source;
 
 /// Runs agent CLIs. Tests substitute a recording fake.
 pub(crate) trait CommandRunner {
+    fn text(&mut self, _program: &str, _args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        bail!("text output is not supported by this command runner")
+    }
     fn json(&mut self, program: &str, args: &[&str]) -> anyhow::Result<Value>;
     fn json_in_home(&mut self, program: &str, args: &[&str], home: &Path) -> anyhow::Result<Value>;
     fn run(&mut self, program: &str, args: &[&str]) -> anyhow::Result<()>;
@@ -56,6 +59,9 @@ impl SystemCommandRunner {
 }
 
 impl CommandRunner for SystemCommandRunner {
+    fn text(&mut self, program: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        Self::capture(program, args, None)
+    }
     fn json(&mut self, program: &str, args: &[&str]) -> anyhow::Result<Value> {
         Self::capture_json(program, args, None)
     }
@@ -80,6 +86,63 @@ impl CommandRunner for SystemCommandRunner {
 
     fn run_in_home(&mut self, program: &str, args: &[&str], home: &Path) -> anyhow::Result<()> {
         Self::capture(program, args, Some(home)).map(drop)
+    }
+}
+
+/// Read-only doctor probes run on a blocking worker. Bound each child and
+/// terminate it on timeout so a hung agent cannot hold up the report.
+pub(super) struct DoctorCommandRunner;
+
+pub(super) fn doctor_capture(
+    program: &str,
+    args: &[&str],
+    home: Option<&Path>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut command = crate::subprocess::background_command(program);
+    command.args(args);
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    let mut command: tokio::process::Command = command.into();
+    command.kill_on_drop(true);
+    let output = tokio::runtime::Handle::current()
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await
+        })
+        .map_err(|_| {
+            anyhow::anyhow!("`{program} {}` timed out after 5 seconds", args.join(" "))
+        })??;
+    if !output.status.success() {
+        bail!(
+            "`{program} {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+impl CommandRunner for DoctorCommandRunner {
+    fn text(&mut self, program: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        doctor_capture(program, args, None)
+    }
+    fn json(&mut self, program: &str, args: &[&str]) -> anyhow::Result<Value> {
+        Ok(serde_json::from_slice(&doctor_capture(
+            program, args, None,
+        )?)?)
+    }
+    fn json_in_home(&mut self, program: &str, args: &[&str], home: &Path) -> anyhow::Result<Value> {
+        Ok(serde_json::from_slice(&doctor_capture(
+            program,
+            args,
+            Some(home),
+        )?)?)
+    }
+    fn run(&mut self, _program: &str, _args: &[&str]) -> anyhow::Result<()> {
+        bail!("doctor cannot modify agent configuration")
+    }
+    fn run_in_home(&mut self, _program: &str, _args: &[&str], _home: &Path) -> anyhow::Result<()> {
+        bail!("doctor cannot modify agent configuration")
     }
 }
 
@@ -213,16 +276,10 @@ pub(super) fn installed_json_version_is_older<List: serde::de::DeserializeOwned>
     let Ok(expected) = package_version(manifest) else {
         return false;
     };
-    let Ok(output) = crate::subprocess::background_command(program)
-        .args(args)
-        .output()
-    else {
+    let Ok(output) = doctor_capture(program, args, None) else {
         return false;
     };
-    if !output.status.success() {
-        return false;
-    }
-    serde_json::from_slice::<List>(&output.stdout)
+    serde_json::from_slice::<List>(&output)
         .ok()
         .and_then(|value| find_version(&value).map(str::to_owned))
         .is_some_and(|installed| version_is_older(&installed, &expected))
@@ -431,5 +488,22 @@ pub(super) mod test_support {
             self.record(program, args, Some(home));
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod doctor_probe_tests {
+    use super::doctor_capture;
+
+    #[tokio::test]
+    async fn stalled_agent_probe_times_out_and_returns_an_error() {
+        let started = std::time::Instant::now();
+        let error = tokio::task::spawn_blocking(|| {
+            doctor_capture("sh", &["-c", "exec sleep 30"], None).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(error.to_string().contains("timed out"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
     }
 }

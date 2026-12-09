@@ -18,14 +18,20 @@ impl OpenCodePlugin {
 }
 
 impl OpenCodePlugin {
+    /// Match either native form without discarding caller-owned options.
+    pub fn references_package(&self, package: &str) -> bool {
+        let name = match self {
+            Self::Package(name) | Self::Configured((name, _)) => name,
+        };
+        name == package
+            || name
+                .strip_prefix(package)
+                .is_some_and(|suffix| suffix.starts_with('@'))
+    }
+
     /// Match a plain package entry, including a version suffix. Configured
     /// tuples carry caller-owned options and are deliberately not replaced.
     pub fn matches_package(&self, package: &str) -> bool {
-        self.package().is_some_and(|entry| {
-            entry == package
-                || entry
-                    .strip_prefix(package)
-                    .is_some_and(|suffix| suffix.starts_with('@'))
-        })
+        matches!(self, Self::Package(_)) && self.references_package(package)
     }
 }

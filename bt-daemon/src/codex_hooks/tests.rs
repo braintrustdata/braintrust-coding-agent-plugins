@@ -132,5 +132,15 @@ async fn activation_succeeds_against_real_codex() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    let before = inspect_with(codex(), false).await;
+    assert!(
+        before.is_err(),
+        "untrusted hooks must not be reported as active"
+    );
+    assert!(
+        inspect_with(codex(), false).await.is_err(),
+        "doctor must not change trust"
+    );
     activate_with(codex()).await.unwrap();
+    inspect_with(codex(), false).await.unwrap();
 }

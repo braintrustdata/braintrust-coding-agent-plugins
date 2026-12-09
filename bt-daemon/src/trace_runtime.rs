@@ -557,11 +557,40 @@ async fn doctor_output_at(
             "tracing is disabled; run `bt trace enable {source}`"
         ));
     }
+    if enabled {
+        match tokio::task::spawn_blocking(move || crate::setup::capture_diagnostic(source)).await {
+            Ok(Some(warning)) => warnings.push(warning),
+            Ok(None) => {}
+            Err(error) => warnings.push(format!("{source} capture inspection failed: {error}")),
+        }
+    }
+    if enabled
+        && matches!(
+            args.agent,
+            DoctorAgent::Claude
+                | DoctorAgent::OpenCode
+                | DoctorAgent::Pi
+                | DoctorAgent::Antigravity
+                | DoctorAgent::Grok
+        )
+    {
+        warnings.push(
+            "Braintrust tracing plugin activation in a running agent session cannot be verified"
+                .into(),
+        );
+    }
+    if enabled && args.agent == DoctorAgent::Codex {
+        if let Err(error) = crate::codex_hooks::diagnose().await {
+            warnings.push(format!("{error:#}"));
+        }
+    }
     if let Some(warning) = plugin_activation_warning(args.agent, enabled) {
         warnings.push(warning.into());
     }
-    if let Some(warning) = crate::setup::update_warning(source) {
-        warnings.push(warning);
+    match tokio::task::spawn_blocking(move || crate::setup::update_warning(source)).await {
+        Ok(Some(warning)) => warnings.push(warning),
+        Ok(None) => {}
+        Err(error) => warnings.push(format!("{source} version inspection failed: {error}")),
     }
     if args.agent == DoctorAgent::Muse {
         warnings.extend(crate::setup::muse::muse_doctor_warnings(

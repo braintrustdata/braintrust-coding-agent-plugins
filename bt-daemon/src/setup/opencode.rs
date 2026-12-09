@@ -72,6 +72,23 @@ fn disable_at(path: &Path) -> anyhow::Result<()> {
     )
 }
 
+fn diagnose_at(path: &Path) -> anyhow::Result<()> {
+    let raw = std::fs::read(path).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot read {}: {error}; run `bt trace install opencode`",
+            path.display()
+        )
+    })?;
+    let config: OpenCodeConfig = serde_json::from_slice(&raw)?;
+    anyhow::ensure!(
+        config
+            .find_plugin(|plugin| plugin.references_package(PACKAGE))
+            .is_some(),
+        "Braintrust tracing plugin is not installed; run `bt trace install opencode`"
+    );
+    Ok(())
+}
+
 impl Setup for OpenCode {
     fn enable(&self, _runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
         enable_at(&config_path())
@@ -83,6 +100,10 @@ impl Setup for OpenCode {
 
     fn update(&self, _runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
         update_at(&config_path())
+    }
+
+    fn diagnose(&self, _runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
+        diagnose_at(&config_path())
     }
 
     /// Whether `opencode.json` pins a version other than the bundled one.
@@ -104,6 +125,31 @@ impl Setup for OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_reports_missing_invalid_and_installed_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opencode.json");
+        assert!(diagnose_at(&path).is_err());
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(diagnose_at(&path).is_err());
+        std::fs::write(&path, r#"{"plugin":["other"]}"#).unwrap();
+        assert!(diagnose_at(&path).is_err());
+        std::fs::write(
+            &path,
+            r#"{"plugin":[["@braintrust/trace-opencode@^1",{"custom":true}]]}"#,
+        )
+        .unwrap();
+        assert!(diagnose_at(&path).is_ok());
+        std::fs::write(
+            &path,
+            r#"{"plugin":[["@braintrust/trace-opencode-extra",{}]]}"#,
+        )
+        .unwrap();
+        assert!(diagnose_at(&path).is_err());
+        enable_at(&path).unwrap();
+        assert!(diagnose_at(&path).is_ok());
+    }
 
     #[test]
     fn reconciles_the_published_plugin_and_preserves_config() {
