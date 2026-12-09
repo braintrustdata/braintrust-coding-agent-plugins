@@ -46,10 +46,17 @@ pub(super) struct Step {
     #[serde(default, deserialize_with = "text_message")]
     pub(super) message: Option<String>,
     pub(super) model_name: Option<String>,
+    pub(super) extra: Option<StepExtra>,
     pub(super) metrics: Option<Usage>,
     pub(super) observation: Option<Observation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct StepExtra {
+    pub(super) generation_model: Option<String>,
+    pub(super) committed_acu_cost: Option<f64>,
 }
 
 fn text_message<'de, D: serde::Deserializer<'de>>(

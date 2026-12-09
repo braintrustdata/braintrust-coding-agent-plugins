@@ -425,6 +425,23 @@ impl AgentTranslator for DevinTranslator {
     }
 }
 
+fn model_provider<'a>(
+    provider: Option<&'a str>,
+    model: Option<&str>,
+    billed_in_acu: bool,
+) -> Option<&'a str> {
+    // The spec identifies the billing provider. The SWE family is Cognition's,
+    // and its ACU usage identifies Cognition billing even for routed models.
+    provider.filter(|name| !name.is_empty()).or_else(|| {
+        (billed_in_acu
+            || model.is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                name.starts_with("swe-") || name.starts_with("swe ")
+            }))
+        .then_some("cognition")
+    })
+}
+
 fn add_metadata(row: &mut SpanRow, key: &str, value: Value) {
     let metadata = row.metadata.get_or_insert_with(|| json!({}));
     metadata[key] = value;

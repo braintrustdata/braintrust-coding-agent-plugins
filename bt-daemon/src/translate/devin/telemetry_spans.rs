@@ -151,11 +151,7 @@ impl DevinTranslator {
             if let Some(content) = prompt.and_then(|record| record.prompt.as_ref()) {
                 row.input = Some(json!([{"role":"user","content":content}]));
             }
-            if let Some(response) = records.iter().rev().find_map(|record| {
-                (record.kind == Kind::AssistantResponse && record.agent_id.is_none())
-                    .then_some(record.response.as_ref())
-                    .flatten()
-            }) {
+            if let Some(response) = final_reply(&records) {
                 row.output = Some(json!([{"role":"assistant","content":response}]));
             }
             // A hook Stop is authoritative for a turn's final reply and end.
@@ -166,11 +162,24 @@ impl DevinTranslator {
                 row.is_turn = true;
                 add_metadata(&mut row, "turn_number", json!(self.turn_count));
                 ops.push(SpanOp::Insert(row));
-            } else if let Some(ts) = row.start_ms {
-                let mut row = self.turn(turn.clone());
-                row.start_ms = Some(ts);
-                add_metadata(&mut row, "timing_source", json!("devin_otel"));
-                ops.push(SpanOp::Merge(row));
+            } else {
+                if (self.open.contains_key(&turn) || self.incomplete.contains(&turn))
+                    && row.output.is_some()
+                    && row.end_ms.is_some()
+                {
+                    self.record_completion(&mut row);
+                } else {
+                    row.output = None;
+                    row.end_ms = None;
+                }
+                if row.start_ms.is_some() {
+                    add_metadata(&mut row, "timing_source", json!("devin_otel"));
+                }
+                if row.start_ms.is_some() || row.end_ms.is_some() {
+                    // The hook already captured the user input.
+                    row.input = None;
+                    ops.push(SpanOp::Merge(row));
+                }
             }
 
             if let (Some(export), Some(ts)) =
@@ -368,9 +377,15 @@ impl DevinTranslator {
             match record.kind {
                 Kind::ApiRequest | Kind::ApiError => {
                     let id = self.model_id(invocation, record);
+                    let model = match record.model.as_deref() {
+                        None | Some("subagent-default") => {
+                            record.usage_model.as_ref().or(record.model.as_ref())
+                        }
+                        Some(_) => record.model.as_ref(),
+                    };
                     let mut row = self.child(
                         id.clone(),
-                        record.model.clone().unwrap_or_else(|| "Devin model".into()),
+                        model.cloned().unwrap_or_else(|| "Devin model".into()),
                         Some(turn),
                     );
                     self.under_agent(&mut row, invocation, turn, agent);
@@ -380,7 +395,15 @@ impl DevinTranslator {
                     let metrics = record.metrics();
                     row.metrics = (!metrics.is_empty()).then_some(Value::Object(metrics));
                     for (key, value) in [
-                        ("model", json!(record.model)),
+                        ("model", json!(model)),
+                        (
+                            "provider",
+                            json!(super::model_provider(
+                                record.provider.as_deref(),
+                                model.map(String::as_str),
+                                record.acu.is_some()
+                            )),
+                        ),
                         ("request_id", json!(record.request_id)),
                         ("devin_acu", json!(record.acu)),
                         ("devin_agent_messages", json!(record.agent_messages)),
@@ -519,6 +542,25 @@ impl DevinTranslator {
             },
         );
     }
+}
+
+fn final_reply<'a>(records: &[&'a Record]) -> Option<&'a str> {
+    let last_root_activity = records.iter().rev().find(|record| {
+        record.agent_id.as_deref().is_none_or(|id| id == "root")
+            && matches!(
+                record.kind,
+                Kind::AssistantResponse
+                    | Kind::ApiRequest
+                    | Kind::ApiError
+                    | Kind::ToolDecision
+                    | Kind::ToolResult
+            )
+    })?;
+    // An assistant message followed by another root tool or model request
+    // was part of the turn, but cannot stand in for its final reply.
+    (last_root_activity.kind == Kind::AssistantResponse)
+        .then_some(last_root_activity.response.as_deref())
+        .flatten()
 }
 
 fn prompt_record<'a>(records: &[&'a Record]) -> Option<&'a Record> {

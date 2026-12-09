@@ -66,8 +66,9 @@ turns where the records can be matched reliably.
 Managed runs route Devin's local OpenTelemetry logs to a private loopback
 listener for the invocation. They use the local, in-process CLI and manage the
 export path. For model calls without a verified match to the ATIF export,
-Braintrust shows the usage supplied by telemetry. Devin ACUs appear as metadata
-and are kept separate from dollar cost and token counts.
+Braintrust shows the usage supplied by telemetry. Model spans identify the
+billing provider when Devin reports it or the usage identifies Cognition.
+ACUs appear as metadata, separate from dollar cost and token counts.
 
 ## Model data from direct Devin launches
 

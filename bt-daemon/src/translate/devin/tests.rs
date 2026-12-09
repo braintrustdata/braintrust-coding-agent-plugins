@@ -394,7 +394,7 @@ fn managed_capture_combines_native_timing_with_atif_usage_and_reparents_hook_too
     let snapshot = json!({"invocation":"invocation","records":[
         {"event.name":"user_prompt","event.sequence":1,"session.id":"account:devin-fixture","user.id":"account","prompt.id":"native-prompt","timestamp_ms":1000},
         {"event.name":"api_request","event.sequence":2,"session.id":"devin-fixture","prompt.id":"native-prompt","request_id":"request-main","model":"swe","timestamp_ms":1300,"duration_ms":299,"usage.acu":0.25},
-        {"event.name":"api_request","event.sequence":3,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","request_id":"request-child","model":"child-model","timestamp_ms":1400,"duration_ms":50,"output_tokens":2},
+        {"event.name":"api_request","event.sequence":3,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","request_id":"request-child","model":"subagent-default","usage_model":"Resolved child model","provider":"test-provider","timestamp_ms":1400,"duration_ms":50,"output_tokens":2},
         {"event.name":"tool_decision","event.sequence":4,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","tool_name":"read","tool_use_id":"child-read","decision":"accept","source":"config","timestamp_ms":1405},
         {"event.name":"tool_result","event.sequence":5,"session.id":"devin-fixture","prompt.id":"native-prompt","devin.agent_id":"child","devin.parent_agent_id":"root","tool_name":"read","tool_use_id":"child-read","success":true,"timestamp_ms":1450,"duration_ms":40,"tool_output":"contents"},
         {"event.name":"tool_result","event.sequence":6,"session.id":"devin-fixture","prompt.id":"native-prompt","tool_name":"run_subagent","tool_use_id":"spawn","timestamp_ms":1460,"tool_input":"{\"task\":\"Read a.txt\"}","tool_output":"Subagent agent_id=child completed successfully:\n\nreport"}
@@ -426,6 +426,10 @@ fn managed_capture_combines_native_timing_with_atif_usage_and_reparents_hook_too
     assert_eq!(root_model.start_ms, Some(1001));
     assert_eq!(root_model.end_ms, Some(1300));
     assert_eq!(root_model.metadata.as_ref().unwrap()["devin_acu"], 0.25);
+    assert_eq!(
+        root_model.metadata.as_ref().unwrap()["provider"],
+        "cognition"
+    );
     assert!(models.iter().any(|row| row.span_id == root_model.span_id
         && row
             .metrics
@@ -441,7 +445,10 @@ fn managed_capture_combines_native_timing_with_atif_usage_and_reparents_hook_too
     assert!(models
         .iter()
         .any(|row| row.parent_span_ids == [child.span_id.as_str()]
-            && row.input == Some(json!([{"role":"user","content":"Read a.txt"}]))));
+            && row.input == Some(json!([{"role":"user","content":"Read a.txt"}]))
+            && row.metadata.as_ref().is_some_and(
+                |m| m["provider"] == "test-provider" && m["model"] == "Resolved child model"
+            )));
     let first_tool_op = ops
         .iter()
         .find(|op| op.row().span_type == SpanType::Tool && op.row().name == "read")
@@ -572,4 +579,121 @@ fn managed_recovery_uses_the_completed_export_when_both_live_feeds_miss_a_turn()
     let mut restored = Registry::default_agents().create("devin", "devin-fixture");
     restored.restore_state(&saved).unwrap();
     assert!(send(&mut *restored, super::telemetry::EVENT, 2_300, snapshot).is_empty());
+}
+
+#[test]
+fn telemetry_recovers_a_missing_stop_and_preserves_an_observed_stop() {
+    for lifecycle in [None, Some("SessionEnd"), Some("Stop")] {
+        let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+        let turn = send_with_invocation(
+            &mut *translator,
+            "UserPromptSubmit",
+            1010,
+            json!({"prompt_id":"hook","prompt":"Hello"}),
+            Some("current"),
+        )[1]
+        .row()
+        .span_id
+        .clone();
+        if let Some(event) = lifecycle {
+            send_with_invocation(
+                &mut *translator,
+                event,
+                1200,
+                json!({"prompt_id":"hook","last_assistant_message":"From Stop"}),
+                Some("current"),
+            );
+        }
+
+        let ops = send(
+            &mut *translator,
+            super::telemetry::EVENT,
+            1300,
+            json!({
+                "invocation":"current", "records":[
+                    {"event.name":"user_prompt","event.sequence":1,"session.id":"devin-fixture","prompt.id":"native","timestamp_ms":1000,"prompt":"Hello"},
+                    {"event.name":"assistant_response","event.sequence":2,"session.id":"devin-fixture","prompt.id":"native","timestamp_ms":1100,"response":"From telemetry"}
+                ]
+            }),
+        );
+        let row = ops
+            .iter()
+            .map(SpanOp::row)
+            .find(|row| row.span_id == turn)
+            .unwrap();
+        assert!(row.input.is_none());
+        if lifecycle == Some("Stop") {
+            assert!(row.output.is_none());
+            assert!(row.end_ms.is_none());
+        } else {
+            assert_eq!(
+                row.output,
+                Some(json!([{"role":"assistant","content":"From telemetry"}]))
+            );
+            assert_eq!(row.end_ms, Some(1100));
+            if lifecycle == Some("SessionEnd") {
+                assert_eq!(row.metadata.as_ref().unwrap()["incomplete"], false);
+            }
+        }
+        assert!(translator
+            .finalize(&SessionCtx {
+                session_id: "devin-fixture".into(),
+                config: None,
+            })
+            .unwrap()
+            .iter()
+            .all(|op| op.row().span_id != turn));
+    }
+}
+
+#[test]
+fn atif_recovers_tool_output_and_shutdown_closes_the_missing_end() {
+    let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+    send(
+        &mut *translator,
+        "UserPromptSubmit",
+        10,
+        json!({"prompt_id":"p","prompt":"Read"}),
+    );
+    let mut tool = json!({"prompt_id":"p","tool_name":"read","tool_use_id":"read:1"});
+    let pre = send(&mut *translator, "PreToolUse", 20, tool.clone());
+    let id = &pre[0].row().span_id;
+    let ops = send(
+        &mut *translator,
+        "SessionEnd",
+        30,
+        json!({
+            "braintrust_atif":{
+                "schema_version":"ATIF-v1.7","session_id":"devin-fixture","agent":{},"steps":[
+                    {"step_id":1,"source":"user","message":"Read"},
+                    {"step_id":2,"source":"agent","model_name":"swe-2-high","tool_calls":[
+                        {"tool_call_id":"read:1","function_name":"read","arguments":{}}
+                    ],"observation":{"results":[{"source_call_id":"read:1","content":"recovered"}]}}
+                ]
+            }
+        }),
+    );
+    let rows: Vec<_> = ops
+        .iter()
+        .map(SpanOp::row)
+        .filter(|row| row.span_id == *id)
+        .collect();
+    assert!(rows
+        .iter()
+        .any(|row| row.output == Some(json!("recovered"))));
+    assert!(rows
+        .iter()
+        .any(|row| row.end_ms == Some(30) && row.metadata.as_ref().unwrap()["incomplete"] == true));
+    assert!(ops
+        .iter()
+        .map(SpanOp::row)
+        .any(|row| row.span_type == SpanType::Llm
+            && row.metadata.as_ref().unwrap()["provider"] == "cognition"));
+
+    tool["tool_response"] = json!({"output":"from hook"});
+    let late = send(&mut *translator, "PostToolUse", 35, tool);
+    let completed = late.last().unwrap().row();
+    assert_eq!(completed.span_id, *id);
+    assert_eq!(completed.end_ms, Some(35));
+    assert_eq!(completed.metadata.as_ref().unwrap()["incomplete"], false);
 }

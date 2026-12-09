@@ -31,6 +31,8 @@ pub(crate) struct Record {
     pub parent_agent_id: Option<String>,
     pub timestamp_ms: Option<i64>,
     pub model: Option<String>,
+    pub usage_model: Option<String>,
+    pub provider: Option<String>,
     pub request_id: Option<String>,
     pub duration_ms: Option<i64>,
     pub input_tokens: Option<u64>,

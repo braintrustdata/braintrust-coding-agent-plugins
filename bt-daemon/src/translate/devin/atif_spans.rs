@@ -244,10 +244,12 @@ impl DevinTranslator {
             }
             if let Some(span_id) = &llm_span_id {
                 let new_step = self.started_spans.insert(span_id.clone());
-                let name = step
-                    .model_name
-                    .clone()
-                    .unwrap_or_else(|| "Devin model".into());
+                let model = step
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.generation_model.as_ref())
+                    .or(step.model_name.as_ref());
+                let name = model.cloned().unwrap_or_else(|| "Devin model".into());
                 let mut row = self.child(span_id.clone(), name, Some(turn));
                 row.span_type = SpanType::Llm;
                 row.metrics = metrics;
@@ -271,8 +273,17 @@ impl DevinTranslator {
                 ] {
                     add_metadata(&mut row, key, value);
                 }
-                if let Some(model) = &step.model_name {
+                if let Some(model) = model {
                     add_metadata(&mut row, "model", json!(model));
+                }
+                let acu = step
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.committed_acu_cost);
+                if let Some(provider) =
+                    super::model_provider(None, model.map(String::as_str), acu.is_some())
+                {
+                    add_metadata(&mut row, "provider", json!(provider));
                 }
                 row.output = Some(json!([message]));
                 if new_step {
@@ -326,7 +337,8 @@ impl DevinTranslator {
                         })
                     }) {
                         tool.output = Some(json!(output));
-                        self.record_completion(&mut tool);
+                        // ATIF supplies the result but no tool completion time.
+                        // Keep the span eligible for native completion or finalization.
                     }
                     add_metadata(&mut tool, "recovered_from_atif", json!(true));
                 }
@@ -336,6 +348,7 @@ impl DevinTranslator {
                     {
                         SpanOp::Merge(tool)
                     } else {
+                        self.track_open(&tool);
                         SpanOp::Insert(tool)
                     },
                 );

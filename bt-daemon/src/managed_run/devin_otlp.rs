@@ -123,6 +123,8 @@ fn decode_record(log: LogRecord) -> Option<Record> {
         agent_id: take_text("devin.agent_id"),
         parent_agent_id: take_text("devin.parent_agent_id"),
         model: take_text("model"),
+        usage_model: take_text("usage.model"),
+        provider: take_text("gen_ai.provider.name").or_else(|| take_text("provider")),
         request_id: take_text("request_id"),
         tool_use_id: take_text("tool_use_id"),
         tool_name: take_text("tool_name"),
@@ -227,6 +229,11 @@ mod tests {
                                 attr("duration_ms", Value::IntValue(7046)),
                                 attr("usage.agent_messages", Value::DoubleValue(1.0)),
                                 attr("usage.acu", Value::DoubleValue(0.0014)),
+                                attr("usage.model", Value::StringValue("SWE-2 Medium".into())),
+                                attr(
+                                    "gen_ai.provider.name",
+                                    Value::StringValue("cognition".into()),
+                                ),
                             ],
                             ..LogRecord::default()
                         },
@@ -268,6 +275,8 @@ mod tests {
         assert_eq!(records[0].local_session_id(), "session");
         assert_eq!(records[0].duration_ms, Some(7046));
         assert_eq!(records[0].agent_messages, Some(1.0));
+        assert_eq!(records[0].usage_model.as_deref(), Some("SWE-2 Medium"));
+        assert_eq!(records[0].provider.as_deref(), Some("cognition"));
         assert_eq!(records[1].success, Some(true));
     }
 }
