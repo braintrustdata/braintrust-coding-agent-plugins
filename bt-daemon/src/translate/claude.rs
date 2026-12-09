@@ -82,6 +82,9 @@ struct Turn {
     parent_id: String,
     user_turn_id: Option<String>,
     effort: Option<String>,
+    /// Accepted report arguments for a turn that stops without reply text.
+    #[serde(default)]
+    structured_output: Option<Value>,
     /// Retirement saved this open turn before its defensive finalize marked
     /// it incomplete. A native completion must clear those markers.
     #[serde(default)]
@@ -516,6 +519,7 @@ impl ClaudeTranslator {
             parent_id,
             user_turn_id,
             effort: self.effort.clone(),
+            structured_output: None,
             retired_before_completion: false,
         });
     }
@@ -791,6 +795,25 @@ impl ClaudeTranslator {
             failure.tool_error()
         };
         let output = failure.into_output(failure_hook, denied);
+        let pending = self.pending_tools.remove(&call_id);
+        if tool_name == "StructuredOutput"
+            && event.event == "PostToolUse"
+            && approval == ToolApproval::Approved
+            && error.is_none()
+            && decode::<SubagentHook>(&event.payload).is_none()
+            && !self.emitted_tools.contains(&call_id)
+        {
+            let report = raw_tool_input(&event.payload)
+                .or_else(|| pending.as_ref().map(|tool| &tool.input))
+                .filter(|input| !input.is_null());
+            let turn = self
+                .turn
+                .as_mut()
+                .filter(|turn| pending.as_ref().is_none_or(|tool| tool.parent_id == turn.id));
+            if let (Some(turn), Some(report)) = (turn, report) {
+                turn.structured_output = Some(report.clone());
+            }
+        }
         if approval == ToolApproval::Approved && error.is_none() && tool_name == "SubagentHandback"
         {
             if let (Some(agent_id), Some(message)) = (
@@ -816,7 +839,7 @@ impl ClaudeTranslator {
         if let Some(interrupted) = event.payload.get("is_interrupt").and_then(Value::as_bool) {
             metadata["is_interrupt"] = json!(interrupted);
         }
-        if let Some(pending) = self.pending_tools.remove(&call_id) {
+        if let Some(pending) = pending {
             // A PreToolUse hook may rewrite the call via `updatedInput`, so the
             // terminal hook's `tool_input` is what the call ran (or was denied)
             // with. Resend it only when it differs from the proposed input.
@@ -1374,11 +1397,21 @@ impl ClaudeTranslator {
         );
         let Some(turn) = self.turn.take() else { return };
         let end_ms = self.execution_end(&turn, event.ts_ms, ops);
-        let output = event
+        let native_output = event
             .payload
             .get("last_assistant_message")
-            .cloned()
-            .or_else(|| event.payload.get("output").cloned());
+            .or_else(|| event.payload.get("output"));
+        let output = match turn.structured_output {
+            Some(report) if outcome == "completed" => ["last_assistant_message", "output"]
+                .into_iter()
+                .filter_map(|field| event.payload.get(field))
+                .find(|value| {
+                    !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty())
+                })
+                .cloned()
+                .or(Some(report)),
+            _ => native_output.cloned(),
+        };
         if output.as_ref().is_some_and(|output| !output.is_null()) {
             self.last_turn_output = output.clone();
         }
