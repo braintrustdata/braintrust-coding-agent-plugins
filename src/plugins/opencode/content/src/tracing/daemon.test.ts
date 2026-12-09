@@ -7,6 +7,8 @@ const mockState = vi.hoisted(() => ({
   flushes: [] as string[],
   closed: 0,
   logGate: undefined as Promise<void> | undefined,
+  // Whether the daemon accepts each logged event.
+  accept: true,
 }));
 
 vi.mock("../runtime/daemon-client", () => ({
@@ -14,7 +16,7 @@ vi.mock("../runtime/daemon-client", () => ({
     async log(envelope: Record<string, unknown>): Promise<boolean> {
       mockState.logs.push(envelope);
       await mockState.logGate;
-      return true;
+      return mockState.accept;
     }
     async flush(sessionId: string): Promise<boolean> {
       mockState.flushes.push(sessionId);
@@ -34,6 +36,7 @@ describe("OpenCode daemon adapter", () => {
     mockState.flushes.length = 0;
     mockState.closed = 0;
     mockState.logGate = undefined;
+    mockState.accept = true;
   });
 
   it("awaits journal acknowledgement but leaves lifecycle delivery flushing to the daemon", async () => {
@@ -205,5 +208,72 @@ describe("OpenCode daemon adapter", () => {
     });
     await updated({ id: "root", title: "Fix login flow" });
     expect(mockState.logs.at(-1)).toMatchObject({ event: "session.updated", session_id: "root" });
+  });
+
+  it("forwards a title again when the daemon did not accept it", async () => {
+    const input = { directory: "/tmp/project", worktree: "/tmp/project" } as PluginInput;
+    const config = {
+      projectName: "agents",
+      route: { destination: { type: "project_logs", project_name: "agents" } },
+    } as Parameters<typeof createDaemonTracingHooks>[1];
+    const hooks = createDaemonTracingHooks(input, config, () => {});
+    const handleEvent = hooks.event as (input: { event: Event }) => Promise<void>;
+    const updated = (title: string) =>
+      handleEvent({
+        event: {
+          type: "session.updated",
+          properties: { sessionID: "root", info: { id: "root", title } },
+        } as unknown as Event,
+      });
+
+    mockState.accept = false;
+    await updated("Fix login");
+    mockState.accept = true;
+    await updated("Fix login");
+    await updated("Fix login");
+
+    // The rejected title and its accepted retry; the repeat is filtered.
+    expect(mockState.logs.filter((log) => log.event === "session.updated")).toHaveLength(2);
+  });
+
+  it("routes a nested child's title to its root after a restart", async () => {
+    const parents: Record<string, string | undefined> = { child: "root", root: undefined };
+    const lookups: string[] = [];
+    const input = {
+      directory: "/tmp/project",
+      worktree: "/tmp/project",
+      client: {
+        session: {
+          get: async ({ path }: { path: { id: string } }) => {
+            lookups.push(path.id);
+            return { data: { id: path.id, parentID: parents[path.id] } };
+          },
+        },
+      },
+    } as unknown as PluginInput;
+    const config = {
+      projectName: "agents",
+      route: { destination: { type: "project_logs", project_name: "agents" } },
+    } as Parameters<typeof createDaemonTracingHooks>[1];
+    const hooks = createDaemonTracingHooks(input, config, () => {});
+    const handleEvent = hooks.event as (input: { event: Event }) => Promise<void>;
+    const updated = (info: Record<string, unknown>) =>
+      handleEvent({
+        event: {
+          type: "session.updated",
+          properties: { sessionID: info.id, info },
+        } as unknown as Event,
+      });
+
+    await updated({ id: "grandchild", parentID: "child", title: "Read docs (@explore subagent)" });
+    await updated({ id: "sibling", parentID: "child", title: "Run tests (@build subagent)" });
+    await handleEvent({
+      event: { type: "session.idle", properties: { sessionID: "grandchild" } } as Event,
+    });
+
+    expect(lookups).toEqual(["child", "root"]);
+    expect(
+      mockState.logs.filter((log) => log.event !== "session_start").map((log) => log.session_id),
+    ).toEqual(["root", "root", "root"]);
   });
 });

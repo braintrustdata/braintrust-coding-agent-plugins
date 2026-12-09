@@ -59,6 +59,15 @@ function nativeSessionId(event: string, payload: Record<string, unknown>): strin
   );
 }
 
+/** Deeper session chains than this are treated as rooted where the walk stops. */
+const MAX_SESSION_DEPTH = 32;
+
+interface SessionTitleUpdate {
+  id: string;
+  title: string;
+  properties: Record<string, unknown>;
+}
+
 /**
  * The part of a native `session.updated` event the translator reads, or
  * undefined when the session's title has not changed. OpenCode republishes the
@@ -68,14 +77,17 @@ function nativeSessionId(event: string, payload: Record<string, unknown>): strin
 function sessionTitleUpdate(
   properties: unknown,
   titles: Map<string, string>,
-): Record<string, unknown> | undefined {
+): SessionTitleUpdate | undefined {
   const info = record(record(properties).info);
   const id = nonemptyString(info.id);
   const title = typeof info.title === "string" ? info.title : undefined;
   if (!id || title === undefined || titles.get(id) === title) return undefined;
-  titles.set(id, title);
   const parentID = nonemptyString(info.parentID);
-  return { sessionID: id, info: { id, title, ...(parentID ? { parentID } : {}) } };
+  return {
+    id,
+    title,
+    properties: { sessionID: id, info: { id, title, ...(parentID ? { parentID } : {}) } },
+  };
 }
 
 function permissionId(payload: Record<string, unknown>): string | undefined {
@@ -101,22 +113,49 @@ export function createDaemonTracingHooks(
   const roots = new Map<string, string>();
   const permissionRoots = new Map<string, string>();
   const started = new Set<string>();
-  // The last title forwarded for each native session.
+  // The last title the daemon accepted for each native session.
   const titles = new Map<string, string>();
-  const queues = new Map<string, Promise<void>>();
+  const queues = new Map<string, Promise<unknown>>();
   const daemon = new DaemonClient({
     source: "opencode",
     pluginVersion: PLUGIN_VERSION,
     warn: (message) => log("Braintrust tracing unavailable", { message }),
   });
 
-  const forward = async (event: string, payload: unknown, sessionId?: string) => {
+  // The top-level session above `session`. OpenCode is asked about sessions
+  // this process has not seen, such as the parent of a child renamed after a
+  // restart, so nested children still reach their root's stream.
+  const rootFor = async (session: string): Promise<string> => {
+    const path: string[] = [];
+    let current = session;
+    while (!roots.has(current) && !path.includes(current) && path.length < MAX_SESSION_DEPTH) {
+      path.push(current);
+      let parentId: string | undefined;
+      try {
+        const { data } = await input.client.session.get({ path: { id: current } });
+        if (!data) return current;
+        parentId = nonemptyString(data.parentID);
+      } catch {
+        // Unresolved chains are not cached, so a later event can retry.
+        return current;
+      }
+      if (!parentId) break;
+      current = parentId;
+    }
+    const root = roots.get(current) ?? current;
+    for (const id of path) roots.set(id, root);
+    return root;
+  };
+
+  /** Journals one event, resolving whether the daemon accepted it. */
+  const forward = async (event: string, payload: unknown, sessionId?: string): Promise<boolean> => {
     const nativePayload = record(payload);
     const nativeId = nativeSessionId(event, nativePayload);
     if ((event === "session.created" || event === "session.updated") && nativeId) {
       const info = record(record(nativePayload.properties).info);
       const parentId = nonemptyString(info.parentID);
-      roots.set(nativeId, parentId ? (roots.get(parentId) ?? parentId) : nativeId);
+      // Known parents resolve synchronously, keeping events in arrival order.
+      roots.set(nativeId, parentId ? (roots.get(parentId) ?? (await rootFor(parentId))) : nativeId);
     }
     const requestId = event.startsWith("permission.") ? permissionId(nativePayload) : undefined;
     const daemonSessionId =
@@ -153,17 +192,19 @@ export function createDaemonTracingHooks(
         if (first && event !== "session.created" && event !== "server.instance.disposed") {
           await daemon.log(envelope("session_start"));
         }
-        await daemon.log(envelope(event));
+        return daemon.log(envelope(event));
       });
     queues.set(daemonSessionId, next);
+    let accepted: boolean;
     try {
-      await next;
+      accepted = await next;
     } finally {
       if (queues.get(daemonSessionId) === next) queues.delete(daemonSessionId);
     }
     if (event === "permission.replied" && requestId) {
       permissionRoots.delete(requestId);
     }
+    return accepted;
   };
 
   return {
@@ -180,8 +221,11 @@ export function createDaemonTracingHooks(
         return;
       }
       if (event.type === "session.updated") {
-        const properties = sessionTitleUpdate(event.properties, titles);
-        if (properties) await forward(event.type, { properties });
+        const update = sessionTitleUpdate(event.properties, titles);
+        // A title the daemon did not accept is forwarded again when republished.
+        if (update && (await forward(event.type, { properties: update.properties }))) {
+          titles.set(update.id, update.title);
+        }
         return;
       }
       if (event.type === "session.deleted") {
@@ -191,16 +235,20 @@ export function createDaemonTracingHooks(
       if (!FORWARDED_NATIVE_EVENTS.has(event.type)) return;
       await forward(event.type, { properties: event.properties });
     },
-    "chat.message": async (hookInput, hookOutput) =>
-      forward("chat.message", { input: hookInput, output: hookOutput }),
-    "experimental.chat.system.transform": async (hookInput, hookOutput) =>
-      forward("experimental.chat.system.transform", {
+    "chat.message": async (hookInput, hookOutput) => {
+      await forward("chat.message", { input: hookInput, output: hookOutput });
+    },
+    "experimental.chat.system.transform": async (hookInput, hookOutput) => {
+      await forward("experimental.chat.system.transform", {
         input: hookInput,
         output: hookOutput,
-      }),
-    "tool.execute.before": async (hookInput, hookOutput) =>
-      forward("tool.execute.before", { input: hookInput, output: hookOutput }),
-    "tool.execute.after": async (hookInput, hookOutput) =>
-      forward("tool.execute.after", { input: hookInput, result: hookOutput }),
+      });
+    },
+    "tool.execute.before": async (hookInput, hookOutput) => {
+      await forward("tool.execute.before", { input: hookInput, output: hookOutput });
+    },
+    "tool.execute.after": async (hookInput, hookOutput) => {
+      await forward("tool.execute.after", { input: hookInput, result: hookOutput });
+    },
   };
 }

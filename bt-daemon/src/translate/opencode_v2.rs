@@ -404,11 +404,19 @@ impl AgentTranslator for OpenCodeV2Translator {
                 data.title.as_deref(),
                 ts,
             ),
-            NativeEvent::Renamed(data) => self
-                .names
-                .rename(&data.session_id, &data.title)
-                .into_iter()
-                .collect(),
+            NativeEvent::Renamed(data) => {
+                // A child session shares its parent's trace root.
+                let existing = self.sessions.get(&data.session_id).map(|s| SessionSpan {
+                    span_id: s.root.clone(),
+                    root_span_id: s.trace_root.clone(),
+                    parent_span_ids: s.parents.clone(),
+                    child: s.trace_root != s.root || !s.parents.is_empty(),
+                });
+                self.names
+                    .rename(&data.session_id, &data.title, existing)
+                    .into_iter()
+                    .collect()
+            }
             NativeEvent::Enqueued(data) => {
                 if let InboxItem::User { payload } = data.item {
                     self.pending_inputs

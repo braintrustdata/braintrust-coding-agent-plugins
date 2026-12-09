@@ -76,9 +76,36 @@ impl SessionNames {
     /// Applies a native session title. Returns the rename for an open span,
     /// or `None` for a placeholder, an unchanged name, or a session whose
     /// span has not opened yet (its title then names the span when it opens).
-    pub(in crate::translate) fn rename(&mut self, session_id: &str, title: &str) -> Option<SpanOp> {
+    ///
+    /// `existing` is the translator's span for the session, if it has one.
+    /// It covers spans this tracker does not know: state saved before titles
+    /// were tracked, or an entry the bounded map evicted.
+    pub(in crate::translate) fn rename(
+        &mut self,
+        session_id: &str,
+        title: &str,
+        existing: Option<SessionSpan>,
+    ) -> Option<SpanOp> {
         if !is_applied_title(title) {
             return None;
+        }
+        if !matches!(
+            self.sessions.get(session_id),
+            Some(SessionName::Open { .. })
+        ) {
+            if let Some(span) = existing {
+                // The span's current name is unknown, so the title applies.
+                self.sessions.insert(
+                    session_id.to_owned(),
+                    SessionName::Open {
+                        span_id: span.span_id,
+                        root_span_id: span.root_span_id,
+                        parent_span_ids: span.parent_span_ids,
+                        child: span.child,
+                        name: String::new(),
+                    },
+                );
+            }
         }
         if let Some(SessionName::Open {
             span_id,
@@ -113,16 +140,20 @@ impl SessionNames {
 }
 
 /// The span name for a session title. OpenCode 1.x titles subagent sessions
-/// `description (@agent subagent)`; that shape becomes `agent: description`.
+/// `description (@agent subagent)`; only that whole shape becomes
+/// `agent: description`, so other titles a user gives a child stay intact.
 pub(in crate::translate) fn span_name(title: &str, child: bool) -> String {
     if !child {
         return title.to_owned();
     }
-    let Some((description, tail)) = title.split_once(" (@") else {
-        return title.to_owned();
-    };
-    let agent = tail.strip_suffix(" subagent)").unwrap_or(tail);
-    format!("{agent}: {description}")
+    title
+        .strip_suffix(" subagent)")
+        .and_then(|rest| rest.rsplit_once(" (@"))
+        .filter(|(description, agent)| !description.is_empty() && !agent.is_empty())
+        .map_or_else(
+            || title.to_owned(),
+            |(description, agent)| format!("{agent}: {description}"),
+        )
 }
 
 /// Whether OpenCode applied `title`, as opposed to the placeholder it assigns
@@ -176,6 +207,15 @@ mod tests {
             "explore: Find tests"
         );
         assert_eq!(span_name("Find tests", true), "Find tests");
+        // Only the whole subagent shape is reformatted.
+        assert_eq!(
+            span_name("Check login (@alice)", true),
+            "Check login (@alice)"
+        );
+        assert_eq!(
+            span_name(" (@explore subagent)", true),
+            " (@explore subagent)"
+        );
         assert_eq!(
             span_name("Find tests (@explore subagent)", false),
             "Find tests (@explore subagent)"

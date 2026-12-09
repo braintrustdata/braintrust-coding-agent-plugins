@@ -2908,22 +2908,63 @@ fn opencode_session_names_survive_translator_state_restore() {
         renames,
         [
             (parent.clone(), "Fix login".to_string()),
-            (parent, "Login bug".to_string()),
+            (parent.clone(), "Login bug".to_string()),
         ]
     );
 
-    // State saved before session titles were translated still restores.
-    let mut legacy: serde_json::Value = serde_json::from_str(state.get()).unwrap();
-    for version in ["v1", "v2"] {
-        legacy[version]
-            .as_object_mut()
+    // A session open before session titles were translated can still be renamed.
+    let rename_after_upgrade = |state: &serde_json::value::RawValue, event: &Envelope| {
+        let mut legacy: serde_json::Value = serde_json::from_str(state.get()).unwrap();
+        for version in ["v1", "v2"] {
+            legacy[version]
+                .as_object_mut()
+                .unwrap()
+                .remove("names")
+                .unwrap();
+        }
+        let legacy = serde_json::value::to_raw_value(&legacy).unwrap();
+        let mut restored = registry.create("opencode", "root-session");
+        restored.restore_state(&legacy).unwrap();
+        restored
+            .handle(event, &ctx)
             .unwrap()
-            .remove("names")
-            .unwrap();
+            .into_iter()
+            .filter_map(|op| match op {
+                SpanOp::Merge(row) if !row.name.is_empty() => Some((row.span_id, row.name)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rename_after_upgrade(&state, &rename(5, "Legacy rename")),
+        [(parent, "Legacy rename".to_string())]
+    );
+
+    let mut classic = registry.create("opencode", "root-session");
+    let mut classic_ops = Vec::new();
+    for e in [
+        event(
+            "session.created",
+            1,
+            json!({"properties":{"info":{"id":"classic","title":"New session - 2026-12-09T10:00:00.000Z"}}}),
+        ),
+        event(
+            "chat.message",
+            2,
+            json!({"input":{"sessionID":"classic"},"output":{"parts":[{"type":"text","text":"hi"}]}}),
+        ),
+    ] {
+        classic_ops.extend(classic.handle(&e, &ctx).unwrap());
     }
-    let legacy = serde_json::value::to_raw_value(&legacy).unwrap();
-    registry
-        .create("opencode", "root-session")
-        .restore_state(&legacy)
-        .unwrap();
+    let (classic_span, _, _) = session_names(&classic_ops, "classic");
+    let classic_state = classic.save_state().unwrap();
+    let classic_rename = event(
+        "session.updated",
+        3,
+        json!({"properties":{"sessionID":"classic","info":{"id":"classic","title":"Classic rename"}}}),
+    );
+    assert_eq!(
+        rename_after_upgrade(&classic_state, &classic_rename),
+        [(classic_span, "Classic rename".to_string())]
+    );
 }

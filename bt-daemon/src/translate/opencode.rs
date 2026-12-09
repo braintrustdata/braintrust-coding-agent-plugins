@@ -508,7 +508,16 @@ impl AgentTranslator for OpenCodeTranslator {
         let mut ops = match event.event.as_str() {
             "session.created" => self.session_created(event, ctx),
             "session.updated" => properties::<SessionInfo>(&event.payload, "info")
-                .and_then(|info| self.names.rename(&info.id, info.title.as_deref()?))
+                .and_then(|info| {
+                    let existing = self.sessions.get(&info.id).map(|session| SessionSpan {
+                        span_id: session.root_span_id.clone(),
+                        root_span_id: session.effective_root_span_id.clone(),
+                        parent_span_ids: session.parent_span_ids.clone(),
+                        child: session.parent_session_id.is_some(),
+                    });
+                    self.names
+                        .rename(&info.id, info.title.as_deref()?, existing)
+                })
                 .into_iter()
                 .collect(),
             "chat.message" => self.chat_message(event, ctx),
