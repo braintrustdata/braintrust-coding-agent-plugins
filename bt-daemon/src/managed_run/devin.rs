@@ -151,10 +151,12 @@ impl LocalCapture {
         }
         match atif::read(&self.export_path()).await {
             Ok(Some(export)) => {
-                let capture = sessions
-                    .entry(export.session_id.clone())
-                    .or_insert_with(new_capture);
-                capture.atif = Some(export);
+                if let Some(session_id) = export.session_id() {
+                    let capture = sessions
+                        .entry(session_id.to_owned())
+                        .or_insert_with(new_capture);
+                    capture.atif = Some(export);
+                }
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "could not recover Devin's ATIF export"),

@@ -11,19 +11,28 @@ const MAX_EXPORT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Atif {
-    schema_version: String,
-    pub(crate) session_id: String,
-    pub(super) agent: Agent,
+    schema_version: Option<String>,
+    session_id: Option<String>,
+    agent: Option<Agent>,
+    #[serde(default, deserialize_with = "optional_items")]
     pub(super) steps: Vec<Step>,
 }
 
 impl Atif {
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    pub(super) fn agent_version(&self) -> Option<&str> {
+        self.agent.as_ref()?.version.as_deref()
+    }
+
     pub(super) fn discard_prior_turns(&mut self, started_ms: i64) {
         // Devin's export includes the entire conversation even after resume.
         // Restrict recovery to the invocation that supplied this snapshot.
         let mut current = false;
         self.steps.retain(|step| {
-            if step.source == Source::User {
+            if step.source == Some(Source::User) {
                 current = step
                     .timestamp
                     .is_none_or(|ts| ts.timestamp_millis() >= started_ms);
@@ -40,8 +49,8 @@ pub(super) struct Agent {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Step {
-    pub(super) source: Source,
-    pub(super) step_id: u64,
+    pub(super) source: Option<Source>,
+    pub(super) step_id: Option<u64>,
     pub(super) timestamp: Option<DateTime<FixedOffset>>,
     #[serde(default, deserialize_with = "text_message")]
     pub(super) message: Option<String>,
@@ -49,7 +58,11 @@ pub(super) struct Step {
     pub(super) extra: Option<StepExtra>,
     pub(super) metrics: Option<Usage>,
     pub(super) observation: Option<Observation>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "optional_items",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub(super) tool_calls: Vec<ToolCall>,
 }
 
@@ -85,28 +98,50 @@ pub(super) enum Source {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct ToolCall {
-    pub(super) tool_call_id: String,
-    pub(super) function_name: String,
+    tool_call_id: Option<String>,
+    function_name: Option<String>,
     // Each tool defines its own argument schema.
-    pub(super) arguments: Value,
+    pub(super) arguments: Option<Value>,
 }
 
 impl ToolCall {
-    pub(super) fn as_message_call(&self) -> Value {
-        json!({
-            "id": self.tool_call_id,
+    pub(super) fn identity(&self) -> Option<(&str, &str)> {
+        Some((
+            self.tool_call_id.as_deref().filter(|id| !id.is_empty())?,
+            self.function_name
+                .as_deref()
+                .filter(|name| !name.is_empty())?,
+        ))
+    }
+
+    pub(super) fn as_message_call(&self) -> Option<Value> {
+        let (id, name) = self.identity()?;
+        Some(json!({
+            "id": id,
             "type": "function",
             "function": {
-                "name": self.function_name,
-                "arguments": self.arguments.to_string(),
+                "name": name,
+                "arguments": self.arguments.as_ref()?.to_string(),
             },
-        })
+        }))
     }
+}
+
+fn optional_items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<Option<T>>>::deserialize(deserializer)?
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Observation {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_items")]
     pub(super) results: Vec<ObservationResult>,
 }
 
@@ -148,7 +183,7 @@ pub(crate) async fn snapshot(path: &Path, session_id: &str) -> anyhow::Result<Op
     let Some(export) = read(path).await? else {
         return Ok(None);
     };
-    Ok((export.session_id == session_id)
+    Ok((export.session_id() == Some(session_id))
         .then(|| serde_json::to_value(export))
         .transpose()?)
 }
@@ -172,18 +207,47 @@ pub(crate) async fn read(path: &Path) -> anyhow::Result<Option<Atif>> {
         "ATIF export exceeds capture limit"
     );
     let mut export: Atif = serde_json::from_slice(&bytes).context("invalid Devin ATIF export")?;
-    if export.schema_version != "ATIF-v1.7" {
+    if export.schema_version.as_deref() != Some("ATIF-v1.7") || export.session_id().is_none() {
         return Ok(None);
     }
     // System prompts, tool schemas, reasoning, and vendor-specific extras are
     // outside this projection and must never enter the hook journal.
-    export.steps.retain(|step| step.source != Source::Other);
+    export
+        .steps
+        .retain(|step| matches!(step.source, Some(Source::User | Source::Agent)));
     Ok(Some(export))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accepts_missing_and_null_optional_fields_in_partial_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trajectory.json");
+        tokio::fs::write(&path, br#"{
+            "schema_version":"ATIF-v1.7","session_id":"partial","agent":null,"steps":[
+                null, {"source":null,"step_id":1},
+                {"source":"user","step_id":null,"message":"Read"},
+                {"source":"agent","step_id":3,"model_name":"swe","tool_calls":null,"observation":{"results":null}},
+                {"source":"agent","step_id":4,"model_name":"swe","tool_calls":[
+                    {"tool_call_id":null,"function_name":"read"},
+                    {"tool_call_id":"read:1","function_name":"read","arguments":{}}
+                ]}
+            ]
+        }"#).await.unwrap();
+        let export = read(&path).await.unwrap().unwrap();
+        assert_eq!(export.session_id(), Some("partial"));
+        assert!(export.agent_version().is_none());
+        assert_eq!(export.steps.len(), 3);
+        assert_eq!(export.steps[0].step_id, None);
+        assert!(export.steps[1].tool_calls.is_empty());
+        assert_eq!(
+            export.steps[2].tool_calls[1].identity(),
+            Some(("read:1", "read"))
+        );
+    }
 
     #[tokio::test]
     async fn snapshot_validates_session_and_omits_unneeded_export_data() {

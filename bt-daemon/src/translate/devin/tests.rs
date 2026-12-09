@@ -461,9 +461,11 @@ fn managed_capture_combines_native_timing_with_atif_usage_and_reparents_hook_too
         .metadata
         .as_ref()
         .is_some_and(|m| m["decision"] == "accept" && m["decision_source"] == "config")));
-    assert!(rows
-        .iter()
-        .any(|row| row.name == "run_subagent" && row.output == Some(json!("report"))));
+    assert!(rows.iter().any(|row| row.name == "run_subagent"
+        && row.output
+            == Some(json!(
+                "Subagent agent_id=child completed successfully:\n\nreport"
+            ))));
 }
 
 #[test]
@@ -696,4 +698,88 @@ fn atif_recovers_tool_output_and_shutdown_closes_the_missing_end() {
     assert_eq!(completed.span_id, *id);
     assert_eq!(completed.end_ms, Some(35));
     assert_eq!(completed.metadata.as_ref().unwrap()["incomplete"], false);
+}
+
+#[test]
+fn a_turn_created_by_a_tool_recovers_its_prompt_from_telemetry_or_atif() {
+    for telemetry in [false, true] {
+        let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+        let start = send(
+            &mut *translator,
+            "PreToolUse",
+            1010,
+            json!({"prompt_id":"hook","tool_name":"read","tool_use_id":"read:1"}),
+        );
+        let turn = start.iter().find(|op| op.row().is_turn).unwrap().row();
+        assert!(turn.input.is_none());
+
+        let atif = json!({"session_id":"devin-fixture","schema_version":"ATIF-v1.7","steps":[
+            {"source":"user","step_id":1,"message":"Prompt from ATIF"},
+            {"source":"agent","step_id":2,"tool_calls":[{"tool_call_id":"read:1","function_name":"read","arguments":{}}]}
+        ]});
+        let ops = if telemetry {
+            send(
+                &mut *translator,
+                super::telemetry::EVENT,
+                1300,
+                json!({
+                    "invocation":"current","atif":atif,"records":[
+                        {"event.name":"user_prompt","event.sequence":1,"session.id":"devin-fixture","prompt.id":"native","timestamp_ms":1000,"prompt":"Prompt from telemetry"},
+                        {"event.name":"tool_result","event.sequence":2,"session.id":"devin-fixture","prompt.id":"native","timestamp_ms":1100,"tool_name":"read","tool_use_id":"read:1"}
+                    ]
+                }),
+            )
+        } else {
+            send(
+                &mut *translator,
+                "SessionEnd",
+                1300,
+                json!({"braintrust_atif":atif}),
+            )
+        };
+        let inputs: Vec<_> = ops
+            .iter()
+            .map(SpanOp::row)
+            .filter(|row| row.span_id == turn.span_id)
+            .filter_map(|row| row.input.as_ref())
+            .collect();
+        let expected = if telemetry {
+            "Prompt from telemetry"
+        } else {
+            "Prompt from ATIF"
+        };
+        assert_eq!(inputs, [&json!([{"role":"user","content":expected}])]);
+    }
+}
+
+#[test]
+fn native_only_tool_is_created_with_its_parent_and_atif_enrichment() {
+    let mut translator = Registry::default_agents().create("devin", "devin-fixture");
+    let ops = send(
+        &mut *translator,
+        super::telemetry::EVENT,
+        1300,
+        json!({
+            "invocation":"current","records":[
+                {"event.name":"user_prompt","event.sequence":1,"session.id":"devin-fixture","prompt.id":"native","timestamp_ms":1000,"prompt":"Read"},
+                {"event.name":"tool_result","event.sequence":2,"session.id":"devin-fixture","prompt.id":"native","timestamp_ms":1100,"tool_name":"read","tool_use_id":"read:1","tool_output":"native output"}
+            ],"atif":{"schema_version":"ATIF-v1.7","session_id":"devin-fixture","steps":[
+                {"step_id":1,"source":"user","timestamp":"1970-01-01T00:00:01Z","message":"Read"},
+                {"step_id":2,"source":"agent","model_name":"swe-2-high","tool_calls":[
+                    {"tool_call_id":"read:1","function_name":"read","arguments":{"file_path":"a.txt"}}
+                ],"observation":{"results":[{"source_call_id":"read:1","content":"ATIF output"}]}}
+            ]}
+        }),
+    );
+    let turn = ops.iter().find(|op| op.row().is_turn).unwrap().row();
+    let tools: Vec<_> = ops
+        .iter()
+        .filter(|op| op.row().span_type == SpanType::Tool)
+        .collect();
+    assert!(matches!(tools.as_slice(), [SpanOp::Insert(_)]));
+    let tool = tools[0].row();
+    assert_eq!(tool.parent_span_ids, [turn.span_id.as_str()]);
+    assert_eq!(tool.input, Some(json!({"file_path":"a.txt"})));
+    assert_eq!(tool.output, Some(json!("native output")));
+    assert!(tool.metadata.as_ref().unwrap()["llm_span_id"].is_string());
 }

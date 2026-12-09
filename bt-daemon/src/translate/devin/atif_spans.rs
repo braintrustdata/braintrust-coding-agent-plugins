@@ -36,7 +36,7 @@ impl DevinTranslator {
         for user in export
             .steps
             .iter()
-            .filter(|step| step.source == Source::User)
+            .filter(|step| step.source == Some(Source::User))
         {
             if let Some(prompt) = user.message.as_deref() {
                 *counts.entry(prompt).or_insert(0usize) += 1;
@@ -45,12 +45,19 @@ impl DevinTranslator {
 
         let mut steps = export.steps.iter().peekable();
         while let Some(user) = steps.next() {
-            if user.source != Source::User {
+            if user.source != Some(Source::User) {
                 continue;
             }
             let mut replies = Vec::new();
-            while steps.peek().is_some_and(|step| step.source != Source::User) {
-                replies.extend(steps.next().filter(|step| step.source == Source::Agent));
+            while steps
+                .peek()
+                .is_some_and(|step| step.source != Some(Source::User))
+            {
+                replies.extend(
+                    steps
+                        .next()
+                        .filter(|step| step.source == Some(Source::Agent)),
+                );
             }
             let Some(prompt) = user.message.as_deref() else {
                 continue;
@@ -71,7 +78,7 @@ impl DevinTranslator {
                     .steps
                     .iter()
                     .filter(|step| {
-                        step.source == Source::User
+                        step.source == Some(Source::User)
                             && step.message.as_deref() == Some(prompt)
                             && step.timestamp.is_some_and(|ts| {
                                 super::telemetry_spans::near_hook(
@@ -83,14 +90,19 @@ impl DevinTranslator {
                     .count();
                 (same_window == 1).then(|| turn.clone())
             };
-            if let Some(turn) = turns
-                .get(&user.step_id)
+            if let Some(turn) = user
+                .step_id
+                .and_then(|step_id| turns.get(&step_id))
                 .cloned()
                 .or_else(|| self.export_turn(prompt, unique_prompt, &replies))
                 .or_else(timed_turn)
             {
+                let mut row = self.turn(turn.clone());
+                if self.turns.get(&turn) == Some(&false) {
+                    row.input = Some(json!([{"role":"user","content":prompt}]));
+                    self.turns.insert(turn.clone(), true);
+                }
                 if let Some(at) = user.timestamp {
-                    let mut row = self.turn(turn.clone());
                     row.start_ms = Some(at.timestamp_millis());
                     if self.open.contains_key(&turn) || self.incomplete.contains(&turn) {
                         if let Some(reply) = replies.last() {
@@ -105,6 +117,8 @@ impl DevinTranslator {
                         }
                     }
                     add_metadata(&mut row, "timing_source", json!("atif_user_step_timestamp"));
+                }
+                if row.input.is_some() || row.start_ms.is_some() {
                     ops.push(SpanOp::Merge(row));
                 }
                 self.emit_atif_replies(
@@ -128,20 +142,28 @@ impl DevinTranslator {
     ) {
         let mut steps = export.steps.iter().peekable();
         while let Some(user) = steps.next() {
-            if user.source != Source::User {
+            if user.source != Some(Source::User) {
                 continue;
             }
             let mut replies = Vec::new();
-            while steps.peek().is_some_and(|step| step.source != Source::User) {
-                replies.extend(steps.next().filter(|step| step.source == Source::Agent));
+            while steps
+                .peek()
+                .is_some_and(|step| step.source != Some(Source::User))
+            {
+                replies.extend(
+                    steps
+                        .next()
+                        .filter(|step| step.source == Some(Source::Agent)),
+                );
             }
-            let (Some(at), Some(prompt)) = (
+            let (Some(at), Some(prompt), Some(step_id)) = (
                 user.timestamp.map(|ts| ts.timestamp_millis()),
                 user.message.as_deref(),
+                user.step_id,
             ) else {
                 continue;
             };
-            if at < started_ms || turns.contains_key(&user.step_id) {
+            if at < started_ms || turns.contains_key(&step_id) {
                 continue;
             }
             let key = self.prompt_key(prompt);
@@ -154,8 +176,8 @@ impl DevinTranslator {
             {
                 continue;
             }
-            let id = ids::span_id(&self.namespace, &format!("atif-turn:{}:{at}", user.step_id));
-            turns.insert(user.step_id, id.clone());
+            let id = ids::span_id(&self.namespace, &format!("atif-turn:{step_id}:{at}"));
+            turns.insert(step_id, id.clone());
             if self.turns.get(&id).is_some() {
                 continue;
             }
@@ -183,7 +205,7 @@ impl DevinTranslator {
         let mut call_turns = replies
             .iter()
             .flat_map(|reply| &reply.tool_calls)
-            .filter_map(|call| self.tool_turns.get(&call.tool_call_id));
+            .filter_map(|call| self.tool_turns.get(call.identity()?.0));
         if let Some(first) = call_turns.next() {
             return call_turns.all(|turn| turn == first).then(|| first.clone());
         }
@@ -222,10 +244,13 @@ impl DevinTranslator {
         let mut input_truncated = push(json!({"role":"user","content":prompt}), &mut history);
         for (index, step) in replies.into_iter().enumerate() {
             let metrics = step.metrics.as_ref().and_then(|usage| usage.span_metrics());
-            let native_id = models.get(&step.step_id);
+            let native_id = step.step_id.and_then(|id| models.get(&id));
             let llm_span_id = if let Some(id) = native_id {
                 Some(id.clone())
-            } else if !has_native_models && (step.model_name.is_some() || metrics.is_some()) {
+            } else if !has_native_models
+                && step.step_id.is_some()
+                && (step.model_name.is_some() || metrics.is_some())
+            {
                 Some(ids::span_id(
                     &self.namespace,
                     &format!("atif-model:{turn}:{index}"),
@@ -238,7 +263,7 @@ impl DevinTranslator {
                 let calls: Vec<Value> = step
                     .tool_calls
                     .iter()
-                    .map(|call| call.as_message_call())
+                    .filter_map(|call| call.as_message_call())
                     .collect();
                 message["tool_calls"] = json!(calls);
             }
@@ -303,35 +328,34 @@ impl DevinTranslator {
             }
 
             for call in &step.tool_calls {
+                let Some((call_id, name)) = call.identity() else {
+                    continue;
+                };
                 if self
                     .tool_turns
-                    .get(&call.tool_call_id)
+                    .get(call_id)
                     .is_some_and(|owner| owner != turn)
                 {
                     continue;
                 }
-                if call.tool_call_id.is_empty() {
-                    continue;
-                }
-                self.tool_turns
-                    .insert(call.tool_call_id.clone(), turn.to_owned());
-                let tool_id = ids::span_id(&self.namespace, &format!("tool:{}", call.tool_call_id));
-                let mut tool = self.child(tool_id, call.function_name.clone(), Some(turn));
+                self.tool_turns.insert(call_id.to_owned(), turn.to_owned());
+                let tool_id = ids::span_id(&self.namespace, &format!("tool:{call_id}"));
+                let mut tool = self.child(tool_id, name.to_owned(), Some(turn));
                 if self.started_spans.contains(&tool.span_id)
                     || self.finished_tools.contains(&tool.span_id)
                 {
                     tool.parent_span_ids.clear();
                 }
                 tool.span_type = SpanType::Tool;
-                add_metadata(&mut tool, "tool_call_id", json!(call.tool_call_id));
+                add_metadata(&mut tool, "tool_call_id", json!(call_id));
                 if let Some(id) = &llm_span_id {
                     add_metadata(&mut tool, "llm_span_id", json!(id));
                 }
                 if !self.finished_tools.contains(&tool.span_id) {
-                    tool.input = Some(call.arguments.clone());
+                    tool.input = call.arguments.clone();
                     if let Some(output) = step.observation.as_ref().and_then(|observation| {
                         observation.results.iter().find_map(|result| {
-                            (result.source_call_id.as_deref() == Some(&call.tool_call_id))
+                            (result.source_call_id.as_deref() == Some(call_id))
                                 .then_some(result.content.as_ref())
                                 .flatten()
                         })

@@ -27,7 +27,7 @@ impl DevinTranslator {
         }
         capture.atif = capture
             .atif
-            .filter(|export| export.session_id == ctx.session_id);
+            .filter(|export| export.session_id() == Some(ctx.session_id.as_str()));
         if let Some((export, started_ms)) = capture.atif.as_mut().zip(capture.started_ms) {
             export.discard_prior_turns(started_ms);
         }
@@ -156,7 +156,7 @@ impl DevinTranslator {
             }
             // A hook Stop is authoritative for a turn's final reply and end.
             if self.turns.get(&turn).is_none() {
-                self.turns.insert(turn.clone(), prompt.is_some());
+                self.turns.insert(turn.clone(), row.input.is_some());
                 self.turn_count += 1;
                 row.name = format!("Turn {}", self.turn_count);
                 row.is_turn = true;
@@ -175,9 +175,12 @@ impl DevinTranslator {
                 if row.start_ms.is_some() {
                     add_metadata(&mut row, "timing_source", json!("devin_otel"));
                 }
-                if row.start_ms.is_some() || row.end_ms.is_some() {
-                    // The hook already captured the user input.
+                if self.turns.get(&turn) == Some(&false) && row.input.is_some() {
+                    self.turns.insert(turn.clone(), true);
+                } else {
                     row.input = None;
+                }
+                if row.start_ms.is_some() || row.end_ms.is_some() || row.input.is_some() {
                     ops.push(SpanOp::Merge(row));
                 }
             }
@@ -213,8 +216,9 @@ impl DevinTranslator {
         if let Some(tools) = self.managed_tools.remove(&capture.invocation) {
             tools.release(self, &native_ops, &mut ops);
         }
+        let atif_start = ops.len();
         if let Some(export) = capture.atif {
-            if let Some(version) = &export.agent.version {
+            if let Some(version) = export.agent_version() {
                 let mut root = self.row(self.root.clone(), String::new());
                 add_metadata(&mut root, "devin_version", json!(version));
                 ops.push(SpanOp::Merge(root));
@@ -230,12 +234,37 @@ impl DevinTranslator {
                 &mut ops,
             );
         }
+        // A tool created by telemetry needs its native parent on the first
+        // write. Fold ATIF enrichment into the insert when it precedes it.
+        let mut atif_tools = BTreeMap::new();
+        for (index, op) in ops.iter().enumerate().skip(atif_start) {
+            if let SpanOp::Merge(row) = op {
+                if row.span_type == SpanType::Tool {
+                    atif_tools.entry(row.span_id.clone()).or_insert(index);
+                }
+            }
+        }
         let enriched: BTreeSet<_> = atif_models.values().collect();
         for op in native_ops {
             if op.row().span_type == SpanType::Llm && enriched.contains(&op.row().span_id) {
                 // Preserve the structured ATIF output (including tool calls).
                 if let SpanOp::Insert(row) = op {
                     ops.push(SpanOp::Merge(row));
+                }
+            } else if let SpanOp::Insert(mut row) = op {
+                if let Some(index) = atif_tools.remove(&row.span_id) {
+                    let atif = ops[index].row_mut();
+                    row.input = row.input.or_else(|| atif.input.take());
+                    row.output = row.output.or_else(|| atif.output.take());
+                    if let Some(mut metadata) = atif.metadata.take() {
+                        if let Some(native) = row.metadata.take() {
+                            crate::settings::merge_json(&mut metadata, native);
+                        }
+                        row.metadata = Some(metadata);
+                    }
+                    ops[index] = SpanOp::Insert(row);
+                } else {
+                    ops.push(SpanOp::Insert(row));
                 }
             } else {
                 ops.push(op);
@@ -586,7 +615,7 @@ fn match_export(
     invocation: &str,
 ) {
     let mut matches = export.steps.iter().enumerate().filter(|(_, step)| {
-        step.source == Source::User
+        step.source == Some(Source::User)
             && step
                 .timestamp
                 .is_some_and(|ts| ts.timestamp_millis() == timestamp)
@@ -597,7 +626,9 @@ fn match_export(
     if matches.next().is_some() {
         return;
     }
-    turns.insert(user.step_id, turn.to_owned());
+    if let Some(step_id) = user.step_id {
+        turns.insert(step_id, turn.to_owned());
+    }
 
     // ATIF uses the inference start clock. Only combine usage when each
     // completed root request fits its corresponding same-model step window.
@@ -605,8 +636,8 @@ fn match_export(
         .steps
         .iter()
         .skip(index + 1)
-        .take_while(|step| step.source != Source::User)
-        .filter(|step| step.source == Source::Agent && step.model_name.is_some())
+        .take_while(|step| step.source != Some(Source::User))
+        .filter(|step| step.source == Some(Source::Agent) && step.model_name.is_some())
         .collect();
     let requests: Vec<_> = records
         .iter()
@@ -637,6 +668,8 @@ fn match_export(
         }
     }
     for (reply, request) in replies.into_iter().zip(requests) {
-        models.insert(reply.step_id, translator.model_id(invocation, request));
+        if let Some(step_id) = reply.step_id {
+            models.insert(step_id, translator.model_id(invocation, request));
+        }
     }
 }

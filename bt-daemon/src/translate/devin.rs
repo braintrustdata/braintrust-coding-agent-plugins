@@ -368,10 +368,10 @@ impl AgentTranslator for DevinTranslator {
             } => {
                 let end = self.last_ts_ms.unwrap_or(ts);
                 let mut row = self.extend_root(end);
-                if let Some(export) =
-                    braintrust_atif.filter(|export| export.session_id == ctx.session_id)
+                if let Some(export) = braintrust_atif
+                    .filter(|export| export.session_id() == Some(ctx.session_id.as_str()))
                 {
-                    if let Some(version) = &export.agent.version {
+                    if let Some(version) = export.agent_version() {
                         add_metadata(&mut row, "devin_version", json!(version));
                     }
                     self.enrich_from_atif(&export, &mut ops);
