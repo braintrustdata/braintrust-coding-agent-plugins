@@ -140,10 +140,13 @@ impl<'a> BenchmarkSync<'a> {
             .filter(move |(_, config, _)| config.name == configuration)
     }
 
-    fn relative<'p>(&self, path: &'p Path) -> std::borrow::Cow<'p, str> {
+    /// A run directory relative to the iteration, with `/` separators so
+    /// metadata reads the same whichever platform synced it.
+    fn relative(&self, path: &Path) -> String {
         path.strip_prefix(&self.workspace.dir)
             .unwrap_or(path)
             .to_string_lossy()
+            .replace('\\', "/")
     }
 }
 
@@ -489,7 +492,7 @@ struct RunMetadata<'a> {
     eval_dir: &'a str,
     configuration: &'a str,
     run_number: u32,
-    run_dir: std::borrow::Cow<'a, str>,
+    run_dir: String,
     graded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<&'a super::workspace::GradingSummary>,
