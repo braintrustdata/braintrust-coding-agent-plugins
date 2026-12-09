@@ -2,7 +2,9 @@
 //! this module owns span construction, correlation, and recovery.
 
 mod permission;
+pub(super) mod session_name;
 use permission::{PermissionProperties, PermissionRequest};
+use session_name::{SessionNames, SessionSpan};
 
 use super::git::GitMetadataCache;
 use super::recent::{RecentMap, RecentSet};
@@ -37,6 +39,7 @@ pub(super) fn new_translator(session_id: &str) -> Box<dyn AgentTranslator> {
         daemon_session_id: session_id.to_string(),
         sessions: HashMap::new(),
         permission_requests: HashMap::new(),
+        names: SessionNames::default(),
         git: GitMetadataCache::shared(),
         last_ts_ms: 0,
     })
@@ -323,6 +326,13 @@ fn properties<T: DeserializeOwned>(payload: &Value, field: &str) -> Option<T> {
         .and_then(decode)
 }
 
+/// The fields of a native `Session.Info` that name its span.
+#[derive(Deserialize)]
+struct SessionInfo {
+    id: String,
+    title: Option<String>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct NativeSession {
     root_span_id: String,
@@ -484,6 +494,9 @@ struct OpenCodeTranslator {
     daemon_session_id: String,
     sessions: HashMap<String, NativeSession>,
     permission_requests: HashMap<String, PermissionRequest>,
+    /// Absent from state saved before session titles were translated.
+    #[serde(default)]
+    names: SessionNames,
     #[serde(skip, default = "GitMetadataCache::shared")]
     git: Arc<GitMetadataCache>,
     last_ts_ms: i64,
@@ -494,6 +507,19 @@ impl AgentTranslator for OpenCodeTranslator {
         self.last_ts_ms = self.last_ts_ms.max(event.ts_ms);
         let mut ops = match event.event.as_str() {
             "session.created" => self.session_created(event, ctx),
+            "session.updated" => properties::<SessionInfo>(&event.payload, "info")
+                .and_then(|info| {
+                    let existing = self.sessions.get(&info.id).map(|session| SessionSpan {
+                        span_id: session.root_span_id.clone(),
+                        root_span_id: session.effective_root_span_id.clone(),
+                        parent_span_ids: session.parent_span_ids.clone(),
+                        child: session.parent_session_id.is_some(),
+                    });
+                    self.names
+                        .rename(&info.id, info.title.as_deref()?, existing)
+                })
+                .into_iter()
+                .collect(),
             "chat.message" => self.chat_message(event, ctx),
             "experimental.chat.system.transform" => self.system_prompt(event),
             "message.part.updated" => properties::<PartEvent>(&event.payload, "part")
@@ -586,23 +612,33 @@ impl OpenCodeTranslator {
             return Vec::new();
         }
         let root_span_id = ids::span_id(&self.daemon_session_id, &format!("session:{native_id}"));
-        let (effective_root_span_id, parent_span_ids, name) = if let Some(parent_id) = parent_id {
-            if let Some(parent) = self.sessions.get(parent_id) {
-                let title = info
-                    .and_then(|v| v.get("title"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Subagent");
-                (
-                    parent.effective_root_span_id.clone(),
-                    parent.current_turn_span_id.clone().into_iter().collect(),
-                    subagent_name(title),
-                )
-            } else {
-                (root_span_id.clone(), Vec::new(), "Subagent".to_string())
-            }
-        } else {
-            (root_span_id.clone(), Vec::new(), "OpenCode".to_string())
+        let parent = parent_id.and_then(|parent| self.sessions.get(parent));
+        let (effective_root_span_id, parent_span_ids) = match parent {
+            Some(parent) => (
+                parent.effective_root_span_id.clone(),
+                parent.current_turn_span_id.clone().into_iter().collect(),
+            ),
+            None => (root_span_id.clone(), Vec::<String>::new()),
         };
+        let title = info
+            .and_then(decode::<SessionInfo>)
+            .and_then(|info| info.title);
+        let default_name = if parent_id.is_some() {
+            "Subagent"
+        } else {
+            "OpenCode"
+        };
+        let name = self.names.open(
+            native_id,
+            SessionSpan {
+                span_id: root_span_id.clone(),
+                root_span_id: effective_root_span_id.clone(),
+                parent_span_ids: parent_span_ids.clone(),
+                child: parent_id.is_some(),
+            },
+            title.as_deref(),
+            default_name,
+        );
         let mut metadata = serde_json::Map::new();
         metadata.insert("session_id".into(), Value::String(native_id.to_string()));
         metadata.insert("source".into(), Value::String("opencode".into()));
@@ -1387,13 +1423,6 @@ fn format_error(v: Option<&Value>) -> String {
         .map(|value| error_text(Some(value), name))
         .unwrap_or_else(|| error_text(Some(v), name));
     format!("{msg}\n\ntype: {name}")
-}
-fn subagent_name(title: &str) -> String {
-    let Some((description, tail)) = title.split_once(" (@") else {
-        return title.into();
-    };
-    let agent = tail.strip_suffix(" subagent)").unwrap_or(tail);
-    format!("{agent}: {description}")
 }
 /// Skills an OpenCode prompt requests: `/skills:name` mentions and `SKILL.md`
 /// paths named in the prompt.

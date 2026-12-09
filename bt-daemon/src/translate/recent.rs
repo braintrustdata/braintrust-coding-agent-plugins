@@ -94,6 +94,14 @@ impl<K: Eq + Hash + Clone, V> RecentMap<K, V> {
         self.values.get(key)
     }
 
+    /// Mutable access that, unlike [`Self::insert`], keeps the entry's age.
+    pub(super) fn get_mut<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        self.values.get_mut(key)
+    }
+
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.order.retain(|candidate| candidate != &key);
         self.order.push_back(key.clone());

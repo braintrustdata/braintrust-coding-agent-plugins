@@ -3,7 +3,8 @@
 Trace [OpenCode](https://opencode.ai) sessions in Braintrust. OpenCode keeps
 running if tracing fails.
 
-- **Session spans**: Root span for each OpenCode session with metadata (workspace, hostname, etc.)
+- **Session spans**: Root span for each OpenCode session with metadata (workspace, hostname, etc.),
+  named after the session's title and renamed whenever OpenCode or you rename the session
 - **Turn spans**: Captures each user-assistant interaction
 - **LLM spans**: Records completed model messages with available inputs, outputs, and usage
 - **Tool spans**: Records individual tool executions with inputs and outputs

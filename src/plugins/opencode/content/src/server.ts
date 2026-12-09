@@ -45,6 +45,7 @@ interface Context {
 
 const forwarded = new Set([
   "session.created",
+  "session.renamed",
   "session.inbox.enqueued",
   "session.inbox.delivered",
   "session.inbox.cancelled",

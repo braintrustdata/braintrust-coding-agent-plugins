@@ -277,9 +277,13 @@ impl CorrelationRegistry {
                 continue;
             }
             if let Some(span) = state.session_spans.get_mut(key) {
-                if row.span_id == span.components.span_id.as_deref().unwrap_or_default() {
+                if row.span_id == span.components.span_id.as_deref().unwrap_or_default()
+                    && !(matches!(op, SpanOp::Merge(_)) && is_rename_only(row))
+                {
                     // Terminal root merges close the session as a possible
                     // parent. A later root update on resume can reopen it.
+                    // A rename alone says nothing about activity: a title
+                    // arriving after the session ended must not reopen it.
                     let active = row.end_ms.is_none();
                     if span.active != active {
                         span.active = active;
@@ -675,6 +679,21 @@ fn span_components(config: &SessionConfig, row: &SpanRow) -> SpanComponents {
     }
 }
 
+/// Whether a merge only renames its span, as session-title updates do.
+fn is_rename_only(row: &SpanRow) -> bool {
+    !row.name.is_empty()
+        && row.start_ms.is_none()
+        && row.end_ms.is_none()
+        && row.input.is_none()
+        && row.output.is_none()
+        && row.metadata.is_none()
+        && row.metrics.is_none()
+        && row.error.is_none()
+        && !row.clear_error
+        && row.tags.is_none()
+        && row.attachments.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,6 +920,43 @@ mod tests {
             )),
             Resolution::Standalone
         ));
+    }
+
+    #[test]
+    fn a_rename_does_not_reopen_an_ended_session() {
+        let registry = parent_registry();
+        registry.observe_session("other", "pi", Some(&capture(&[20])), true);
+        open_span(&registry, "other", "other-session", SpanType::Task);
+        open_span(&registry, "parent", "tool", SpanType::Tool);
+        close_span(&registry, "other", "other-session");
+        let lineage = capture(&[10, 20]);
+        let resolve = || {
+            registry.resolve(None, Some(&lineage), Some(&process(10)), |route| {
+                Some(route.clone())
+            })
+        };
+        assert_eq!(parent_id(resolve()), "tool");
+
+        // A title that arrives after the session ended only renames it.
+        let rename = SpanOp::Merge(SpanRow {
+            span_id: "other-session".into(),
+            root_span_id: "trace-root".into(),
+            name: "Late title".into(),
+            span_type: SpanType::Task,
+            ..Default::default()
+        });
+        registry.observe_ops("other", &SessionRoute::default(), &config(), &[rename]);
+        assert_eq!(parent_id(resolve()), "tool");
+
+        // Any other root update without an end still means a resume.
+        let resume = SpanOp::Merge(SpanRow {
+            span_id: "other-session".into(),
+            root_span_id: "trace-root".into(),
+            metadata: Some(serde_json::json!({"resumed": true})),
+            ..Default::default()
+        });
+        registry.observe_ops("other", &SessionRoute::default(), &config(), &[resume]);
+        assert!(matches!(resolve(), Resolution::Standalone));
     }
 
     #[test]

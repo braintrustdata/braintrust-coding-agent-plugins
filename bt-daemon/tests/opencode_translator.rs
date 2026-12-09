@@ -2690,3 +2690,281 @@ fn opencode_v2_marks_prompt_skills_explicit() {
     assert_eq!(read["skill_path"], "/home/u/.agents/skills/deploy/SKILL.md");
     assert!(read.get("skill_load_trigger").is_none());
 }
+
+/// The session span inserted for `session_id`, and every rename merge in `ops`.
+fn session_names(ops: &[SpanOp], session_id: &str) -> (String, String, Vec<(String, String)>) {
+    let insert = ops
+        .iter()
+        .find_map(|op| match op {
+            SpanOp::Insert(row)
+                if !row.is_turn
+                    && row.metadata.as_ref().map(|m| &m["session_id"])
+                        == Some(&json!(session_id)) =>
+            {
+                Some(row)
+            }
+            _ => None,
+        })
+        .expect("no span for the session");
+    let renames = ops
+        .iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row) if !row.name.is_empty() => {
+                Some((row.span_id.clone(), row.name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    (insert.span_id.clone(), insert.name.clone(), renames)
+}
+
+#[test]
+fn opencode_session_titles_rename_session_spans_and_the_last_title_wins() {
+    let mut translator = Registry::default_agents().create("opencode", "root-session");
+    let ctx = SessionCtx {
+        session_id: "root-session".into(),
+        config: None,
+    };
+    let updated = |ts, info: serde_json::Value| {
+        event(
+            "session.updated",
+            ts,
+            json!({"properties":{"sessionID":info["id"].clone(),"info":info}}),
+        )
+    };
+    let mut ops = Vec::new();
+    for e in [
+        event(
+            "session.created",
+            1,
+            json!({"properties":{"info":{"id":"parent","title":"New session - 2026-12-09T10:00:00.000Z"}}}),
+        ),
+        event(
+            "chat.message",
+            2,
+            json!({"input":{"sessionID":"parent"},"output":{"parts":[{"type":"text","text":"fix login"}]}}),
+        ),
+        // The placeholder republished by an unrelated patch is not a name.
+        updated(
+            3,
+            json!({"id":"parent","title":"New session - 2026-12-09T10:00:00.000Z"}),
+        ),
+        // The automatic title, then the same title from an unrelated patch.
+        updated(4, json!({"id":"parent","title":"Fix login"})),
+        updated(
+            5,
+            json!({"id":"parent","title":"Fix login","time":{"updated":5}}),
+        ),
+        // A user rename after the automatic title replaces it.
+        updated(6, json!({"id":"parent","title":"Login redirect bug"})),
+        event(
+            "session.created",
+            7,
+            json!({"properties":{"info":{"id":"child","parentID":"parent","title":"find docs (@research subagent)"}}}),
+        ),
+        updated(
+            8,
+            json!({"id":"child","parentID":"parent","title":"find docs (@research subagent)"}),
+        ),
+        updated(
+            9,
+            json!({"id":"child","parentID":"parent","title":"find auth docs (@research subagent)"}),
+        ),
+        // A title seen before its session opens names the span when it does.
+        updated(10, json!({"id":"resumed","title":"Earlier work"})),
+        event(
+            "chat.message",
+            11,
+            json!({"input":{"sessionID":"resumed"},"output":{"parts":[{"type":"text","text":"continue"}]}}),
+        ),
+        event(
+            "session.idle",
+            12,
+            json!({"properties":{"sessionID":"parent"}}),
+        ),
+        // An idle session can still be renamed.
+        updated(13, json!({"id":"parent","title":"Login redirect fix"})),
+    ] {
+        ops.extend(translator.handle(&e, &ctx).unwrap());
+    }
+    assert_merges_preserve_insert_identity(&ops);
+    let (parent, parent_name, renames) = session_names(&ops, "parent");
+    let (child, child_name, _) = session_names(&ops, "child");
+    let (_, resumed_name, _) = session_names(&ops, "resumed");
+    assert_eq!(parent_name, "OpenCode");
+    assert_eq!(child_name, "research: find docs");
+    assert_eq!(resumed_name, "Earlier work");
+    assert_eq!(
+        renames,
+        [
+            (parent.clone(), "Fix login".to_string()),
+            (parent.clone(), "Login redirect bug".to_string()),
+            (child, "research: find auth docs".to_string()),
+            (parent, "Login redirect fix".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn opencode_v2_session_renames_rename_session_spans_and_the_last_title_wins() {
+    let mut translator = Registry::default_agents().create("opencode", "root-session");
+    let ctx = SessionCtx {
+        session_id: "root-session".into(),
+        config: None,
+    };
+    let renamed = |ts, session: &str, title: &str| {
+        v2_event(
+            "session.renamed",
+            ts,
+            json!({"sessionID":session,"title":title}),
+        )
+    };
+    let mut ops = Vec::new();
+    for e in [
+        v2_event("session.created", 1, json!({"sessionID":"parent"})),
+        renamed(2, "parent", "New session - 2026-12-09T10:00:00.000Z"),
+        // The automatic title, then a regeneration that kept it.
+        renamed(3, "parent", "Fix login"),
+        renamed(4, "parent", "Fix login"),
+        // A user rename after the automatic title replaces it.
+        renamed(5, "parent", "Login redirect bug"),
+        v2_event(
+            "session.created",
+            6,
+            json!({"sessionID":"child","parentID":"parent","title":"find docs"}),
+        ),
+        renamed(7, "child", "find docs"),
+        renamed(8, "child", "find auth docs"),
+        // A title seen before its session opens names the span when it does.
+        renamed(9, "resumed", "Earlier work"),
+        v2_event("session.created", 10, json!({"sessionID":"resumed"})),
+        v2_event(
+            "session.execution.succeeded",
+            11,
+            json!({"sessionID":"parent"}),
+        ),
+        // An idle session can still be renamed.
+        renamed(12, "parent", "Login redirect fix"),
+    ] {
+        ops.extend(translator.handle(&e, &ctx).unwrap());
+    }
+    // A replayed native event does not rename again.
+    ops.extend(
+        translator
+            .handle(&renamed(8, "child", "find auth docs"), &ctx)
+            .unwrap(),
+    );
+    assert_merges_preserve_insert_identity(&ops);
+    let (parent, parent_name, renames) = session_names(&ops, "parent");
+    let (child, child_name, _) = session_names(&ops, "child");
+    let (_, resumed_name, _) = session_names(&ops, "resumed");
+    assert_eq!(parent_name, "OpenCode");
+    assert_eq!(child_name, "find docs");
+    assert_eq!(resumed_name, "Earlier work");
+    assert_eq!(
+        renames,
+        [
+            (parent.clone(), "Fix login".to_string()),
+            (parent.clone(), "Login redirect bug".to_string()),
+            (child, "find auth docs".to_string()),
+            (parent, "Login redirect fix".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn opencode_session_names_survive_translator_state_restore() {
+    let registry = Registry::default_agents();
+    let ctx = SessionCtx {
+        session_id: "root-session".into(),
+        config: None,
+    };
+    let rename = |ts, title: &str| {
+        v2_event(
+            "session.renamed",
+            ts,
+            json!({"sessionID":"parent","title":title}),
+        )
+    };
+    let mut translator = registry.create("opencode", "root-session");
+    let mut ops = translator
+        .handle(
+            &v2_event("session.created", 1, json!({"sessionID":"parent"})),
+            &ctx,
+        )
+        .unwrap();
+    ops.extend(translator.handle(&rename(2, "Fix login"), &ctx).unwrap());
+    let state = translator.save_state().unwrap();
+
+    let mut restored = registry.create("opencode", "root-session");
+    restored.restore_state(&state).unwrap();
+    assert!(restored
+        .handle(&rename(3, "Fix login"), &ctx)
+        .unwrap()
+        .is_empty());
+    ops.extend(restored.handle(&rename(4, "Login bug"), &ctx).unwrap());
+    let (parent, _, renames) = session_names(&ops, "parent");
+    assert_eq!(
+        renames,
+        [
+            (parent.clone(), "Fix login".to_string()),
+            (parent.clone(), "Login bug".to_string()),
+        ]
+    );
+
+    // A session open before session titles were translated can still be renamed.
+    let rename_after_upgrade = |state: &serde_json::value::RawValue, event: &Envelope| {
+        let mut legacy: serde_json::Value = serde_json::from_str(state.get()).unwrap();
+        for version in ["v1", "v2"] {
+            legacy[version]
+                .as_object_mut()
+                .unwrap()
+                .remove("names")
+                .unwrap();
+        }
+        let legacy = serde_json::value::to_raw_value(&legacy).unwrap();
+        let mut restored = registry.create("opencode", "root-session");
+        restored.restore_state(&legacy).unwrap();
+        restored
+            .handle(event, &ctx)
+            .unwrap()
+            .into_iter()
+            .filter_map(|op| match op {
+                SpanOp::Merge(row) if !row.name.is_empty() => Some((row.span_id, row.name)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rename_after_upgrade(&state, &rename(5, "Legacy rename")),
+        [(parent, "Legacy rename".to_string())]
+    );
+
+    let mut classic = registry.create("opencode", "root-session");
+    let mut classic_ops = Vec::new();
+    for e in [
+        event(
+            "session.created",
+            1,
+            json!({"properties":{"info":{"id":"classic","title":"New session - 2026-12-09T10:00:00.000Z"}}}),
+        ),
+        event(
+            "chat.message",
+            2,
+            json!({"input":{"sessionID":"classic"},"output":{"parts":[{"type":"text","text":"hi"}]}}),
+        ),
+    ] {
+        classic_ops.extend(classic.handle(&e, &ctx).unwrap());
+    }
+    let (classic_span, _, _) = session_names(&classic_ops, "classic");
+    let classic_state = classic.save_state().unwrap();
+    let classic_rename = event(
+        "session.updated",
+        3,
+        json!({"properties":{"sessionID":"classic","info":{"id":"classic","title":"Classic rename"}}}),
+    );
+    assert_eq!(
+        rename_after_upgrade(&classic_state, &classic_rename),
+        [(classic_span, "Classic rename".to_string())]
+    );
+}

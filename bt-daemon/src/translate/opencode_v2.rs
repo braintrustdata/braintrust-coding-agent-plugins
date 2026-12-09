@@ -9,6 +9,7 @@ use self::span::*;
 use super::{
     git::GitMetadataCache,
     local_username,
+    opencode::session_name::{SessionNames, SessionSpan},
     opencode::{requested_skills, skill_load},
     recent::RecentSet,
     tool::{push_unique, SkillLoad, ToolApproval},
@@ -132,6 +133,9 @@ pub(super) struct OpenCodeV2Translator {
     permissions: HashMap<String, Permission>,
     compactions: HashMap<String, Compaction>,
     seen: RecentSet<String>,
+    /// Absent from state saved before session titles were translated.
+    #[serde(default)]
+    names: SessionNames,
     last_ts_ms: i64,
     #[serde(skip, default = "GitMetadataCache::shared")]
     git: Arc<GitMetadataCache>,
@@ -149,6 +153,7 @@ impl OpenCodeV2Translator {
             permissions: HashMap::new(),
             compactions: HashMap::new(),
             seen: RecentSet::default(),
+            names: SessionNames::default(),
             last_ts_ms: 0,
             git: GitMetadataCache::shared(),
         }
@@ -173,19 +178,21 @@ impl OpenCodeV2Translator {
             .into_iter()
             .collect::<Vec<_>>();
         let owner = parent.and_then(|p| p.owner_turn.clone().or_else(|| p.turn.clone()));
-        let name = if parent_id.is_some() {
-            let title = title.unwrap_or("Subagent");
-            if let Some((description, agent)) = title.split_once(" (@") {
-                format!(
-                    "{}: {description}",
-                    agent.strip_suffix(" subagent)").unwrap_or(agent)
-                )
+        let name = self.names.open(
+            sid,
+            SessionSpan {
+                span_id: root.clone(),
+                root_span_id: trace_root.clone(),
+                parent_span_ids: parents.clone(),
+                child: parent_id.is_some(),
+            },
+            title,
+            if parent_id.is_some() {
+                "Subagent"
             } else {
-                title.to_owned()
-            }
-        } else {
-            "OpenCode".into()
-        };
+                "OpenCode"
+            },
+        );
         let metadata = RootMetadata {
             session_id: sid,
             source: "opencode",
@@ -397,6 +404,19 @@ impl AgentTranslator for OpenCodeV2Translator {
                 data.title.as_deref(),
                 ts,
             ),
+            NativeEvent::Renamed(data) => {
+                // A child session shares its parent's trace root.
+                let existing = self.sessions.get(&data.session_id).map(|s| SessionSpan {
+                    span_id: s.root.clone(),
+                    root_span_id: s.trace_root.clone(),
+                    parent_span_ids: s.parents.clone(),
+                    child: s.trace_root != s.root || !s.parents.is_empty(),
+                });
+                self.names
+                    .rename(&data.session_id, &data.title, existing)
+                    .into_iter()
+                    .collect()
+            }
             NativeEvent::Enqueued(data) => {
                 if let InboxItem::User { payload } = data.item {
                     self.pending_inputs

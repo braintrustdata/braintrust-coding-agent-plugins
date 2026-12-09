@@ -75,9 +75,13 @@ pub(crate) fn should_flush_ingress_event(env: &wire::Envelope) -> bool {
                 }
                 _ => false,
             },
+            // Renames usually land after the turn that prompted them, so
+            // deliver them now instead of with the next turn.
             "opencode" => matches!(
                 env.event.as_str(),
-                "session.idle"
+                "session.updated"
+                    | "session.renamed"
+                    | "session.idle"
                     | "session.deleted"
                     | "session.error"
                     | "server.instance.disposed"
@@ -875,6 +879,8 @@ mod tests {
             "session.deleted",
             "session.error",
             "server.instance.disposed",
+            "session.updated",
+            "session.renamed",
         ] {
             env.event = event.into();
             assert!(should_flush_ingress_event(&env));
