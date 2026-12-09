@@ -546,12 +546,48 @@ async fn hydrate_grok_transcript_references(data_dir: &std::path::Path, env: &mu
         }
     }
 
-    if !mirrors.is_empty() {
-        if let Some(payload) = env.payload.as_object_mut() {
+    // Read after the terminal passes so a SessionEnd freezes the final title.
+    let title = capture_grok_session_title(session_dir, &env.session_id).await;
+    if let Some(payload) = env.payload.as_object_mut() {
+        if !mirrors.is_empty() {
             payload.insert(
                 "_bt_grok_transcript_mirrors".to_string(),
                 serde_json::json!(mirrors),
             );
+        }
+        if let Some(title) = title {
+            payload.insert(
+                "_bt_grok_session_title".to_string(),
+                serde_json::Value::String(title),
+            );
+        }
+    }
+}
+
+/// Grok sends title changes to its client only and rewrites `summary.json`
+/// in place; `updates.jsonl` never records them. Freeze the current title with
+/// the hook so replay does not depend on the mutable file. A missing,
+/// oversized, or undecodable summary records no title.
+async fn capture_grok_session_title(
+    session_dir: &std::path::Path,
+    session_id: &str,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+    let limit = crate::agents::grok::MAX_SESSION_SUMMARY_BYTES;
+    let file = tokio::fs::File::open(session_dir.join("summary.json"))
+        .await
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).await.ok()?;
+    if bytes.len() as u64 > limit {
+        tracing::debug!(%session_id, "Grok session summary too large");
+        return None;
+    }
+    match crate::agents::grok::SessionSummary::decode(&bytes) {
+        Ok(summary) => summary.title().map(str::to_owned),
+        Err(error) => {
+            tracing::debug!(%session_id, %error, "Grok session summary unreadable");
+            None
         }
     }
 }
@@ -757,6 +793,95 @@ mod tests {
             let path = mirrors[name]["mirror"].as_str().unwrap();
             assert!(std::path::Path::new(path).is_file());
             assert!(mirrors[name]["through"].as_u64().unwrap() > 0);
+        }
+    }
+
+    fn grok_hook(session: &std::path::Path) -> Envelope {
+        Envelope {
+            source: "grok".into(),
+            source_version: None,
+            plugin_version: None,
+            session_id: "session-1".into(),
+            event: "stop".into(),
+            ts_ms: 1,
+            managed_run_id: None,
+            capture: None,
+            payload: serde_json::json!({
+                "transcriptPath": session.join("chat_history.jsonl")
+            }),
+            route: None,
+            config: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn grok_hydration_freezes_the_current_session_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("native-session");
+        tokio::fs::create_dir(&session).await.unwrap();
+        tokio::fs::write(session.join("updates.jsonl"), b"{\"update\":1}\n")
+            .await
+            .unwrap();
+        let summary = session.join("summary.json");
+        tokio::fs::write(
+            &summary,
+            br#"{"session_summary":"first prompt","generated_title":" Fix the parser ","title_is_manual":false}"#,
+        )
+        .await
+        .unwrap();
+
+        let mut env = grok_hook(&session);
+        hydrate_transcript_reference(tmp.path(), &mut env).await;
+        assert_eq!(env.payload["_bt_grok_session_title"], "Fix the parser");
+        assert!(env.payload["_bt_grok_transcript_mirrors"]["updates"].is_object());
+        let fields = crate::agents::grok::HookTranscript::decode(&env.payload).unwrap();
+        assert_eq!(fields.session_title.as_deref(), Some("Fix the parser"));
+
+        // A later `/rename` is captured by the next hook.
+        tokio::fs::write(
+            &summary,
+            br#"{"generated_title":"Renamed","title_is_manual":true}"#,
+        )
+        .await
+        .unwrap();
+        let mut next = grok_hook(&session);
+        hydrate_transcript_reference(tmp.path(), &mut next).await;
+        assert_eq!(next.payload["_bt_grok_session_title"], "Renamed");
+    }
+
+    #[tokio::test]
+    async fn grok_hydration_without_a_usable_summary_records_no_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("native-session");
+        tokio::fs::create_dir(&session).await.unwrap();
+        tokio::fs::write(session.join("updates.jsonl"), b"{\"update\":1}\n")
+            .await
+            .unwrap();
+        let summary = session.join("summary.json");
+        let oversized = format!(
+            r#"{{"generated_title":"{}"}}"#,
+            "x".repeat(crate::agents::grok::MAX_SESSION_SUMMARY_BYTES as usize)
+        );
+        for contents in [
+            None,
+            Some(b"{not json".to_vec()),
+            Some(br#"{"generated_title":["not","text"]}"#.to_vec()),
+            Some(br#"{"generated_title":"  "}"#.to_vec()),
+            Some(br#"{"session_summary":"first prompt"}"#.to_vec()),
+            Some(oversized.into_bytes()),
+        ] {
+            if let Some(bytes) = &contents {
+                tokio::fs::write(&summary, bytes).await.unwrap();
+            }
+            let mut env = grok_hook(&session);
+            hydrate_transcript_reference(tmp.path(), &mut env).await;
+            assert!(
+                env.payload.get("_bt_grok_session_title").is_none(),
+                "{:?}",
+                contents.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            );
+            // Transcript capture is unaffected.
+            assert!(env.payload["_bt_grok_transcript_mirrors"]["updates"].is_object());
         }
     }
 

@@ -40,7 +40,8 @@ call boundaries or usage metrics.
 
 Legacy Grok reconstructs traces from its stream transcripts. Each traced session includes:
 
-- a root span for the Grok session;
+- a root span for the Grok session, named after the session's title once Grok
+  generates one. A later automatic title or a `/rename` renames the span again;
 - a turn span for each user request and visible assistant response;
 - reconstructed LLM spans with available model output and reasoning;
 - tool spans with observable inputs, outputs, duration, outcome, and errors;
@@ -66,7 +67,12 @@ native boundaries for every model call. As a result:
 - LLM boundaries are reconstructed from Grok stream timing and may not match
   provider-side spans exactly;
 - permission, compaction, and subagent activity do not receive dedicated span
-  hierarchies, and web or MCP operations may appear as generic tools.
+  hierarchies, and web or MCP operations may appear as generic tools;
+- the session title is read when a hook fires, so a rename appears on the next
+  hook (usually the next prompt or tool call, or session end).
+
+The TUI integration does not rename its root span: its title storage is not yet
+documented.
 
 Managed runs and historical imports are unavailable for the TUI integration.
 

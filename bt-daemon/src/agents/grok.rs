@@ -2,7 +2,9 @@ use super::{Agent, Identity, Register, Registrar};
 use std::sync::Arc;
 
 mod hook_transcript;
+mod session_summary;
 pub(crate) use hook_transcript::HookTranscript;
+pub(crate) use session_summary::{SessionSummary, MAX_SESSION_SUMMARY_BYTES};
 
 pub(crate) struct Grok;
 

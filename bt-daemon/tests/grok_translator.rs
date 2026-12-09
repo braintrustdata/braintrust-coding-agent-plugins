@@ -1582,3 +1582,128 @@ fn turn_one_metadata(ops: &[SpanOp]) -> serde_json::Map<String, serde_json::Valu
     }
     metadata
 }
+
+const TITLE_TURN_START: &str = "{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"text\":\"go\"}},\"_meta\":{\"promptIndex\":0,\"agentTimestampMs\":1000}}}\n";
+
+/// A hook whose capture froze `title` from `summary.json`, or no title when
+/// the file was missing or unreadable.
+fn titled_hook(updates: &Path, events: &Path, title: Option<&str>) -> Envelope {
+    let mut event = envelope(0, 0);
+    point_at(&mut event, updates, events);
+    if let Some(title) = title {
+        event.payload["_bt_grok_session_title"] = json!(title);
+    }
+    event
+}
+
+/// Names merged onto the session root, in emission order. Rename merges carry
+/// only the name; every other root field is left to the rows that own it.
+fn root_renames(ops: &[SpanOp]) -> Vec<String> {
+    ops.iter()
+        .filter_map(|op| match op {
+            SpanOp::Merge(row) if is_root(row) && !row.name.is_empty() => {
+                assert!(row.input.is_none() && row.output.is_none());
+                assert!(row.metadata.is_none() && row.metrics.is_none());
+                assert!(row.start_ms.is_none() && row.end_ms.is_none());
+                Some(row.name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_root(row: &bt_daemon::SpanRow) -> bool {
+    row.span_id == row.root_span_id && row.parent_span_ids.is_empty()
+}
+
+#[test]
+fn grok_session_titles_rename_the_root_and_the_last_title_wins() {
+    let temp = tempfile::tempdir().unwrap();
+    let updates = temp.path().join("updates.jsonl");
+    let events = temp.path().join("events.jsonl");
+    std::fs::write(&events, "").unwrap();
+    std::fs::write(&updates, "").unwrap();
+    let registry = Registry::default_agents();
+    let mut translator = registry.create("grok", "grok-session");
+    let mut all = Vec::new();
+    let mut step = |title: Option<&str>| {
+        let ops = handle(translator.as_mut(), &titled_hook(&updates, &events, title));
+        all.extend(ops.clone());
+        root_renames(&ops)
+    };
+
+    // A title captured before the root exists waits for the root insert.
+    assert!(step(Some("Early title")).is_empty());
+    std::fs::write(&updates, TITLE_TURN_START).unwrap();
+    assert_eq!(step(None), ["Early title"]);
+    // The same title on later hooks is not merged again.
+    assert!(step(Some("Early title")).is_empty());
+    // Grok regenerates its automatic title a few times.
+    assert_eq!(step(Some("Regenerated title")), ["Regenerated title"]);
+    // A missing or blank title leaves the current name in place.
+    assert!(step(None).is_empty());
+    assert!(step(Some("   ")).is_empty());
+    // `/rename` replaces it, and `/rename --auto` lets a new automatic title
+    // replace the manual one; neither source outranks the other.
+    assert_eq!(step(Some("My manual name")), ["My manual name"]);
+    assert_eq!(step(Some("Auto again")), ["Auto again"]);
+    // Returning to an earlier title is still a change from the last name.
+    assert_eq!(step(Some("Regenerated title")), ["Regenerated title"]);
+
+    let insert = all
+        .iter()
+        .position(|op| matches!(op, SpanOp::Insert(row) if row.name == "Grok"))
+        .expect("root insert");
+    let first_rename = all
+        .iter()
+        .position(|op| matches!(op, SpanOp::Merge(row) if row.name == "Early title"))
+        .unwrap();
+    assert!(insert < first_rename);
+    assert_merges_preserve_insert_identity(&all);
+}
+
+#[test]
+fn grok_session_name_survives_retirement_and_session_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let updates = temp.path().join("updates.jsonl");
+    let events = temp.path().join("events.jsonl");
+    std::fs::write(&events, "").unwrap();
+    std::fs::write(&updates, TITLE_TURN_START).unwrap();
+    let registry = Registry::default_agents();
+
+    let mut translator = registry.create("grok", "grok-session");
+    let ops = handle(
+        translator.as_mut(),
+        &titled_hook(&updates, &events, Some("Fix parser")),
+    );
+    assert_eq!(root_renames(&ops), ["Fix parser"]);
+    let state = translator.save_state().unwrap();
+
+    let mut restored = registry.create("grok", "grok-session");
+    restored.restore_state(&state).unwrap();
+    let hook = titled_hook(&updates, &events, Some("Fix parser"));
+    assert!(root_renames(&handle(restored.as_mut(), &hook)).is_empty());
+
+    // A rename captured by SessionEnd lands before the root closes, and a
+    // later title still renames the closed root.
+    let mut end = titled_hook(&updates, &events, Some("Fix parser v2"));
+    end.event = "SessionEnd".into();
+    let ops = handle(restored.as_mut(), &end);
+    assert_eq!(root_renames(&ops), ["Fix parser v2"]);
+    let root_merge = |named: bool| {
+        ops.iter().position(
+            |op| matches!(op, SpanOp::Merge(row) if is_root(row) && row.name.is_empty() != named),
+        )
+    };
+    let (rename, close) = (root_merge(true).unwrap(), root_merge(false).unwrap());
+    assert!(rename < close);
+    let SpanOp::Merge(close) = &ops[close] else {
+        unreachable!()
+    };
+    assert!(close.end_ms.is_some());
+    let late = handle(
+        restored.as_mut(),
+        &titled_hook(&updates, &events, Some("Renamed after exit")),
+    );
+    assert_eq!(root_renames(&late), ["Renamed after exit"]);
+}
