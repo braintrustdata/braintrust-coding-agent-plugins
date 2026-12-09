@@ -547,7 +547,7 @@ fn grok_single_call_usage_and_missing_tool_start_are_recovered() {
         concat!(
             "{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"text\":\"hello\"},\"_meta\":{\"modelId\":\"grok-4.6\",\"promptIndex\":0}},\"_meta\":{\"agentTimestampMs\":1000}}}\n",
             "{\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"working\"}},\"_meta\":{\"promptId\":\"p1\",\"streamStartMs\":1100,\"agentTimestampMs\":1110}}}\n",
-            "{\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"missing\",\"title\":\"read_file\",\"rawInput\":{\"path\":\"x\"},\"rawOutput\":\"y\",\"status\":\"completed\"},\"_meta\":{\"agentTimestampMs\":1200}}}\n",
+            "{\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"missing\",\"title\":\"read_file\",\"rawInput\":{\"path\":\"/repo/skills/review/SKILL.md\"},\"rawOutput\":\"y\",\"status\":\"completed\"},\"_meta\":{\"agentTimestampMs\":1200}}}\n",
             "{\"params\":{\"update\":{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"p1\",\"stop_reason\":\"end_turn\",\"usage\":{\"inputTokens\":10,\"outputTokens\":2,\"totalTokens\":12,\"modelCalls\":1,\"costUsdTicks\":25000000,\"modelUsage\":{\"grok-4.6-build\":{\"inputTokens\":10,\"outputTokens\":2,\"totalTokens\":12,\"modelCalls\":1,\"costUsdTicks\":25000000}}}},\"_meta\":{\"agentTimestampMs\":1300}}}\n"
         ),
     )
@@ -576,6 +576,10 @@ fn grok_single_call_usage_and_missing_tool_start_are_recovered() {
     assert!(ops.iter().any(|op| {
         matches!(op, SpanOp::Insert(row) if row.span_type == SpanType::Tool && row.metadata.as_ref().is_some_and(|metadata| metadata["missing_start"] == true))
     }));
+    assert!(ops.iter().any(|op| matches!(op, SpanOp::Merge(row)
+        if row.name == "skill: review" && row.output == Some(json!("y"))
+        && row.metadata.as_ref().is_some_and(|metadata|
+            metadata["tool_kind"] == "skill" && metadata["tool_name"] == "read_file"))));
 }
 
 #[test]
