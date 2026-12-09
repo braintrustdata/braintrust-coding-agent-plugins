@@ -42,6 +42,10 @@ struct GhAwTranslator {
     errors: Vec<String>,
     tools: BTreeMap<String, ToolState>,
     tool_events: BTreeMap<String, String>,
+    // Parent references carry a call ID without the launcher's caller scope.
+    // A call ID seen in multiple scopes cannot identify a launcher by itself.
+    #[serde(default)]
+    tool_launchers: BTreeMap<String, Option<String>>,
     calls: BTreeSet<String>,
 }
 
@@ -288,11 +292,11 @@ impl GhAwTranslator {
     fn parent(&self, scope: &Scope) -> SpanParent {
         if let Some(id) = scope
             .parent_tool()
-            .and_then(|tool| self.tool_events.get(&tool_key(None, tool)))
+            .and_then(|call| self.launcher_span_id(call))
         {
             if let Some(tool) = self.tools.get(id) {
                 return SpanParent {
-                    span_id: id.clone(),
+                    span_id: id.to_owned(),
                     turn_span_id: tool.parent.turn_span_id.clone(),
                 };
             }
@@ -306,6 +310,34 @@ impl GhAwTranslator {
                 span_id: self.root.clone(),
                 turn_span_id: None,
             },
+        }
+    }
+
+    fn launcher_span_id(&self, call: &str) -> Option<&str> {
+        match self.tool_launchers.get(call) {
+            Some(launcher) => launcher.as_deref(),
+            // Checkpoints from before the launcher index used scoped aliases.
+            None => self
+                .tool_events
+                .get(&tool_key(None, call))
+                .map(String::as_str),
+        }
+    }
+
+    fn remember_tool_call(&mut self, call: &str, key: String, span_id: &str) {
+        self.tool_events.insert(key, span_id.to_owned());
+        match self.tool_launchers.entry(call.to_owned()) {
+            Entry::Vacant(entry) => {
+                let unique = self
+                    .tool_events
+                    .get(&tool_key(None, call))
+                    .is_none_or(|root| root == span_id);
+                entry.insert(unique.then(|| span_id.to_owned()));
+            }
+            Entry::Occupied(mut entry) if entry.get().as_deref() != Some(span_id) => {
+                entry.insert(None);
+            }
+            Entry::Occupied(_) => {}
         }
     }
 
@@ -333,14 +365,14 @@ impl GhAwTranslator {
         {
             return;
         }
-        if let Some(key) = key {
-            self.tool_events.insert(key, id.clone());
+        let parent = self.parent(&fields.scope);
+        if let Some((call, key)) = start.tool_call_id.as_deref().zip(key) {
+            self.remember_tool_call(call, key, &id);
         }
         if let Some(native_id) = &fields.id {
             self.tool_events
                 .insert(event_key(&fields.scope, native_id), id.clone());
         }
-        let parent = self.parent(&fields.scope);
         self.tools.entry(id).or_insert_with(|| {
             let parameters = start.parameters.take();
             start.input = start.input.or(parameters);
@@ -397,8 +429,8 @@ impl GhAwTranslator {
                 (fallback_parent, PendingTool::default())
             }
         };
-        if let Some(key) = key {
-            self.tool_events.insert(key, id.clone());
+        if let Some((call, key)) = completion.tool_call_id.as_deref().zip(key) {
+            self.remember_tool_call(call, key, &id);
         }
         let row = parent.child_row(&self.root, id, SpanType::Tool);
         Some(pending.insert(row, Some((completion, fields.timestamp_ms))))

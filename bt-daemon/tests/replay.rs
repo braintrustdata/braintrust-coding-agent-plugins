@@ -1343,7 +1343,7 @@ async fn importing_gh_aw_artifact_uses_the_public_command_and_production_transla
 
     let output_rows = rows(&output.join("gha-copilot.ndjson"));
     assert_eq!(inserted(&output_rows, "task"), 3);
-    assert_eq!(inserted(&output_rows, "tool"), 4);
+    assert_eq!(inserted(&output_rows, "tool"), 7);
     assert_eq!(inserted(&output_rows, "llm"), 1);
     let inserts = output_rows
         .iter()
@@ -1391,6 +1391,31 @@ async fn importing_gh_aw_artifact_uses_the_public_command_and_production_transla
     let child = inserts.iter().find(|row| row["name"] == "Child").unwrap();
     assert_eq!(child["parent_span_ids"], json!([read["span_id"]]));
     assert_eq!(child["metadata"]["turn_span_id"], first_turn["span_id"]);
+    let grandchild = inserts
+        .iter()
+        .find(|row| row["name"] == "Grandchild")
+        .unwrap();
+    assert_eq!(grandchild["parent_span_ids"], json!([child["span_id"]]));
+    assert_eq!(
+        grandchild["metadata"]["turn_span_id"],
+        first_turn["span_id"]
+    );
+    let second_turn = inserts
+        .iter()
+        .find(|row| row["input"] == "Check again, please.")
+        .unwrap();
+    let ambiguous = inserts
+        .iter()
+        .find(|row| row["name"] == "Ambiguous launcher")
+        .unwrap();
+    assert_eq!(
+        ambiguous["parent_span_ids"],
+        json!([second_turn["span_id"]])
+    );
+    assert_eq!(
+        ambiguous["metadata"]["turn_span_id"],
+        second_turn["span_id"]
+    );
     let find = inserts.iter().find(|row| row["name"] == "Find").unwrap();
     assert_eq!(find["output"], 0);
     assert_eq!(
