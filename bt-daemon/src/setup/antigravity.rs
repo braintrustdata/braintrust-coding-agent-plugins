@@ -104,7 +104,7 @@ impl Setup for Antigravity {
     fn diagnose(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
         #[derive(serde::Deserialize)]
         struct Plugin {
-            name: String,
+            name: Option<String>,
             enabled: Option<bool>,
         }
         let config = paths::antigravity_config_dir();
@@ -115,7 +115,7 @@ impl Setup for Antigravity {
         )?)?;
         let plugin = list
             .iter()
-            .find(|plugin| plugin.name == PLUGIN)
+            .find(|plugin| plugin.name.as_deref() == Some(PLUGIN))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Braintrust tracing plugin is not installed; run `bt trace install antigravity`"
@@ -164,6 +164,10 @@ mod tests {
                 false,
             ),
             (serde_json::json!([{"name": PLUGIN, "enabled": true}]), true),
+            (
+                serde_json::json!([{}, {"name": null}, {"name": PLUGIN, "enabled": true}]),
+                true,
+            ),
         ] {
             assert_eq!(
                 Antigravity
