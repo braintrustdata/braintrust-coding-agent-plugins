@@ -13,6 +13,7 @@ mod llm_call;
 mod message_history;
 mod native_field;
 mod parsed_transcript;
+mod session_title;
 mod subagent_hook;
 mod timestamp_envelope;
 mod tool_completion_hook;
@@ -28,6 +29,7 @@ use hook_context::HookContext;
 use llm_call::LlmCall;
 use message_history::MessageHistory;
 use parsed_transcript::ParsedTranscript;
+use session_title::{SessionTitleKind, SessionTitleRecord};
 pub(crate) use subagent_hook::SubagentHook;
 #[cfg(test)]
 use timestamp_envelope::parse_rfc3339_timestamp;
@@ -201,6 +203,20 @@ struct ClaudeTranslator {
     turn_limit: Option<TurnLimit>,
     #[serde(default)]
     last_turn_managed_run_id: Option<String>,
+    /// The latest name applied to the main session. Generated and explicit
+    /// names are not ranked: whichever changed last wins.
+    #[serde(default)]
+    session_title: Option<String>,
+    /// The last value seen for each kind of title row. Claude re-appends
+    /// unchanged rows of both kinds, so only a changed value applies a name.
+    #[serde(default)]
+    last_custom_title: Option<String>,
+    #[serde(default)]
+    last_ai_title: Option<String>,
+    /// The name last merged onto the current root, so Claude's repeated rows
+    /// do not rename it again.
+    #[serde(default)]
+    emitted_session_title: Option<String>,
     last_ts_ms: i64,
 }
 
@@ -259,6 +275,10 @@ impl ClaudeTranslator {
             session_status: None,
             turn_limit: None,
             last_turn_managed_run_id: None,
+            session_title: None,
+            last_custom_title: None,
+            last_ai_title: None,
+            emitted_session_title: None,
             last_ts_ms: 0,
         }
     }
@@ -285,6 +305,8 @@ impl ClaudeTranslator {
             self.claude_version_logged = false;
         }
         self.root_open = true;
+        // The insert carries the default name, which a known title replaces.
+        self.emitted_session_title = None;
         let cwd = hook.cwd.clone().unwrap_or_default();
         let workspace = basename(&cwd);
         let mut metadata = serde_json::Map::new();
@@ -352,6 +374,20 @@ impl ClaudeTranslator {
         if self.claude_version.is_none() {
             self.claude_version = rows.iter().find_map(|row| string_field(row, "version"));
         }
+        // Only the main transcript names the session; subagent transcripts
+        // are read elsewhere. Scan before fork history is split off: a fork
+        // copies its parent's title rows along with that history.
+        for (kind, title) in rows.iter().filter_map(SessionTitleRecord::title) {
+            let last = match kind {
+                SessionTitleKind::CustomTitle => &mut self.last_custom_title,
+                SessionTitleKind::AiTitle => &mut self.last_ai_title,
+                SessionTitleKind::Other => continue,
+            };
+            if last.as_ref() != Some(&title) {
+                *last = Some(title.clone());
+                self.session_title = Some(title);
+            }
+        }
         cursor.buffered.extend(rows);
         if fields.import_through_offset.is_none() && self.last_turn_id.is_none() {
             if let CliForkHistory::EndsAt(end) = cli_fork_history(&cursor.buffered) {
@@ -362,6 +398,28 @@ impl ClaudeTranslator {
                     .history;
             }
         }
+    }
+
+    /// Rename the current root to the latest session title. A title read
+    /// before any root exists waits for the root's insert.
+    fn apply_session_title(&mut self, ops: &mut Vec<SpanOp>) {
+        if !self.root_open && self.root_end_ms.is_none() {
+            return;
+        }
+        let Some(title) = &self.session_title else {
+            return;
+        };
+        if self.emitted_session_title.as_ref() == Some(title) {
+            return;
+        }
+        self.emitted_session_title = Some(title.clone());
+        ops.push(SpanOp::Merge(SpanRow {
+            span_id: self.session_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
+            parent_span_ids: self.session_parent_span_ids.clone(),
+            name: title.clone(),
+            ..Default::default()
+        }));
     }
 
     fn observe_session_details(&mut self, hook: &HookContext) {
@@ -1660,6 +1718,7 @@ impl AgentTranslator for ClaudeTranslator {
                 }));
             }
         }
+        self.apply_session_title(&mut ops);
         self.record_turn_effort(&mut ops);
         // Root creation moved below the passive-hook gate. Enrich it before
         // handling the event so a later prompt can retain the prior turn's
