@@ -141,6 +141,8 @@ struct OpenTool {
     skill: Option<SkillLoad>,
     #[serde(default)]
     explicit_skill: bool,
+    #[serde(default)]
+    polling_session: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Scope {
@@ -157,6 +159,8 @@ struct Scope {
     message_history: Vec<Value>,
     open_llm: Option<OpenLlm>,
     open_tools: HashMap<String, OpenTool>, // call_id -> native tool invocation
+    #[serde(default)]
+    running_skill_tools: RecentMap<String, OpenTool>,
     last_turn_end_ms: Option<i64>,
     last_turn_output: Option<Value>,
     turn_seq: u32,
@@ -1216,6 +1220,7 @@ impl CodexTranslator {
             tags.push("permission-request".to_string());
         }
 
+        let polling_session = command_poll_session(&tool_name, input.as_ref());
         ops.push(SpanOp::Insert(SpanRow {
             span_id: span_id.clone(),
             root_span_id: self.effective_root_span_id.clone(),
@@ -1238,6 +1243,7 @@ impl CodexTranslator {
                 name: tool_name,
                 skill,
                 explicit_skill,
+                polling_session,
             },
         );
     }
@@ -1254,7 +1260,7 @@ impl CodexTranslator {
             return;
         };
         push_tool_result(scope, Some(&call_id), payload);
-        let Some(tool) = scope.open_tools.remove(&call_id) else {
+        let Some(mut tool) = scope.open_tools.remove(&call_id) else {
             return;
         };
         if let Some(turn) = scope
@@ -1275,19 +1281,48 @@ impl CodexTranslator {
             .unwrap_or_default();
         add_tool_approval(&mut outcome.metadata, Some(ToolApproval::Approved));
         let mut name = String::new();
-        if let Some(skill) = tool.skill.filter(|_| {
-            output.is_some() && outcome.error.is_none() && !outcome.command_unsuccessful
-        }) {
-            name = skill.display_name();
-            skill.insert_metadata(&mut outcome.metadata, &[]);
-            if tool.explicit_skill {
-                outcome
-                    .metadata
-                    .insert("skill_load_trigger".into(), json!("explicit"));
+        if let Some(id) = &tool.polling_session {
+            if outcome.command_succeeded
+                || outcome.error.is_some()
+                || (outcome.command_unsuccessful && outcome.running_session.is_none())
+            {
+                if let Some(mut original) = scope.running_skill_tools.remove(id) {
+                    if outcome.command_succeeded
+                        && !outcome.command_unsuccessful
+                        && outcome.error.is_none()
+                    {
+                        let mut metadata = Map::new();
+                        let name = take_skill_metadata(&mut original, &mut metadata);
+                        ops.push(SpanOp::Merge(SpanRow {
+                            span_id: original.span_id,
+                            name,
+                            root_span_id: self.effective_root_span_id.clone(),
+                            parent_span_ids: self.turn_parent_span_ids(&original.turn_id),
+                            late_merge_key: Some(format!("codex:skill-completed:{call_id}")),
+                            metadata: Some(Value::Object(metadata)),
+                            ..Default::default()
+                        }));
+                    }
+                }
             }
         }
+        let shell = matches!(
+            tool.name.rsplit('.').next(),
+            Some("exec_command" | "shell_command")
+        );
+        let running_session = outcome
+            .running_session
+            .filter(|_| shell && outcome.error.is_none() && tool.skill.is_some());
+        if running_session.is_none()
+            && output.is_some()
+            && outcome.error.is_none()
+            && !outcome.command_unsuccessful
+            && (!shell || outcome.command_succeeded)
+        {
+            name = take_skill_metadata(&mut tool, &mut outcome.metadata);
+        }
         ops.push(SpanOp::Merge(SpanRow {
-            span_id: tool.span_id,
+            span_id: tool.span_id.clone(),
             name,
             root_span_id: self.effective_root_span_id.clone(),
             parent_span_ids: self.turn_parent_span_ids(&tool.turn_id),
@@ -1297,6 +1332,9 @@ impl CodexTranslator {
             error: outcome.error,
             ..Default::default()
         }));
+        if let Some(id) = running_session {
+            scope.running_skill_tools.insert(id, tool);
+        }
     }
 
     fn close_llm_with_tokens(
@@ -1737,6 +1775,7 @@ impl Scope {
             message_history: Vec::new(),
             open_llm: None,
             open_tools: HashMap::new(),
+            running_skill_tools: RecentMap::default(),
             last_turn_end_ms: None,
             last_turn_output: None,
             turn_seq: 0,
@@ -1899,17 +1938,77 @@ fn detect_skill(tool_name: &str, args: Option<&Value>) -> Option<SkillLoad> {
     }
 }
 
+fn take_skill_metadata(tool: &mut OpenTool, fields: &mut Map<String, Value>) -> String {
+    let Some(skill) = tool.skill.take() else {
+        return String::new();
+    };
+    skill.insert_metadata(fields, &[]);
+    if tool.explicit_skill {
+        fields.insert("skill_load_trigger".into(), json!("explicit"));
+    }
+    skill.display_name()
+}
+
+fn command_poll_session(name: &str, args: Option<&Value>) -> Option<String> {
+    if name.rsplit('.').next() != Some("write_stdin") {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct PollArgs {
+        session_id: tool_output::CommandSessionId,
+    }
+    let args = match args? {
+        Value::String(text) => serde_json::from_str::<PollArgs>(text).ok()?,
+        value => PollArgs::deserialize(value).ok()?,
+    };
+    args.session_id.into_key()
+}
+
 fn command_skill(command: &str) -> Option<SkillLoad> {
+    // Split only supported shell lists and only at unquoted, unescaped
+    // operators. A successful AND-list confirms that each command ran.
+    if command.contains(['`', '\n']) || command.contains("$(") {
+        return None;
+    }
+    let mut quote = None;
+    let mut chars = command.char_indices();
+    let mut start = 0;
+    let mut skill = None;
+    while let Some((index, ch)) = chars.next() {
+        match (quote, ch) {
+            (Some(active), ch) if active == ch => quote = None,
+            (state, '\\') if state != Some('\'') => {
+                chars.next()?;
+            }
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '&') => {
+                let (next, '&') = chars.next()? else {
+                    return None;
+                };
+                let part = command[start..index].trim();
+                if part.is_empty() {
+                    return None;
+                }
+                skill = skill.or_else(|| simple_command_skill(part));
+                start = next + 1;
+            }
+            (None, '|' | ';' | '>' | '<' | '#' | '(' | ')') => return None,
+            _ => {}
+        }
+    }
+    let last = command[start..].trim();
+    if quote.is_some() || last.is_empty() {
+        return None;
+    }
+    skill.or_else(|| simple_command_skill(last))
+}
+
+fn simple_command_skill(command: &str) -> Option<SkillLoad> {
     static READ: OnceLock<Option<Regex>> = OnceLock::new();
     static SCRIPT: OnceLock<Option<Regex>> = OnceLock::new();
     // Recognize simple reads or script execution with a literal operand. A
     // write, grep, inventory command, or diagnostic mentioning a path is not
     // evidence that the contents entered the model's context.
-    let command = command.trim();
-    if command.contains(['|', ';', '>', '<', '`', '\n']) || command.contains("$(") {
-        return None;
-    }
-    let command = command.rsplit("&&").next()?.trim();
     let read = READ.get_or_init(|| compile_skill_regex(
         r#"^(?:cat|head|tail|sed -n)\s+(?:(?:-[a-zA-Z]+|[0-9]+|['"][0-9,]+p['"])\s+)*["']?([^"'\s]+SKILL\.md|SKILL\.md)["']?(?:\s|$)"#,
     ));
