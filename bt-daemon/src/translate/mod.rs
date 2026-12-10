@@ -16,6 +16,7 @@ mod codex;
 pub(crate) mod cursor;
 mod debug;
 mod decode;
+pub(crate) mod devin;
 mod git;
 mod grok;
 mod muse;
@@ -369,6 +370,7 @@ mod tests {
                 "codex",
                 "cursor",
                 "debug",
+                "devin",
                 "grok",
                 "muse",
                 "opencode",

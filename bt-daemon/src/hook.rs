@@ -199,10 +199,17 @@ pub(crate) fn read_project_hook_payload(
         if raw.trim().is_empty() {
             return Ok(None);
         }
-        Ok(Some(parse_hook_payload(
-            &raw,
-            args.transcript_path_field.as_deref(),
-        )?))
+        let mut payload = parse_hook_payload(&raw, args.transcript_path_field.as_deref())?;
+        // Devin supplies the workspace separately from its JSON hook payload.
+        if args.source == "devin" {
+            if let Some((cwd, object)) = crate::env::var("DEVIN_PROJECT_DIR")
+                .filter(|cwd| !cwd.is_empty())
+                .zip(payload.as_object_mut())
+            {
+                object.insert("cwd".into(), serde_json::Value::String(cwd));
+            }
+        }
+        Ok(Some(payload))
     } else {
         Ok(None)
     }
@@ -291,6 +298,34 @@ async fn capture_hook(
             &crate::agents::codex::session_index::path_in(&paths::codex_home()),
             &session_id,
         );
+    }
+
+    if args.source == "devin" && event == "PostToolUse" {
+        crate::translate::devin::overflow::capture(&mut payload);
+    }
+
+    if args.source == "devin" && event == "SessionEnd" {
+        if let Some(object) = payload.as_object_mut() {
+            // Only accept snapshots read from the explicitly configured export.
+            object.remove("braintrust_atif");
+            if let Some(path) = (!args.managed_run_hook)
+                .then(|| crate::env::var_os("BRAINTRUST_DEVIN_ATIF_PATH"))
+                .flatten()
+            {
+                match crate::translate::devin::atif::snapshot(
+                    std::path::Path::new(&path),
+                    &session_id,
+                )
+                .await
+                {
+                    Ok(Some(snapshot)) => {
+                        object.insert("braintrust_atif".into(), snapshot);
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "could not capture Devin ATIF export"),
+                }
+            }
+        }
     }
 
     if args.flush_on_turn_end {

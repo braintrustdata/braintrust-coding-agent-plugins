@@ -30,7 +30,10 @@ base64 = "0.22"
 mime_guess = "2"
 notify = "8.2"
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 muse-code-sdk = "=1.4.12"
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "logs"] }
+prost = { version = "0.14", default-features = false }
 parking_lot = "0.12"
 async-trait = "0.1"
 chrono = "0.4"
@@ -67,7 +70,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 bt-daemon = { path = ".", features = ["test-support"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["json"] }
 bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 wiremock = "0.6"
