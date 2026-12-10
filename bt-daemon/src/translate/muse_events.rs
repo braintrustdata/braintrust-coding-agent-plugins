@@ -1,10 +1,64 @@
 //! Typed tool, observation, subagent, and compaction reducers.
+use super::super::tool::{skill_file_load, SkillLoad};
 use super::*;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Serialize, Deserialize)]
+struct SkillTool {
+    raw_name: String,
+    load: SkillLoad,
+}
+
+impl SkillTool {
+    fn from_call(tool: &ToolStarted) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct ReadArgs<'a> {
+            path: &'a str,
+        }
+
+        let raw_name = tool.tool_name.as_deref()?;
+        let load = match raw_name {
+            "read_skill" | "muse.read_skill" => SkillLoad::default(),
+            "read_file" | "muse.read_file" => {
+                let args = ReadArgs::deserialize(&tool.tool_input.as_ref()?.0).ok()?;
+                skill_file_load(args.path)?
+            }
+            _ => return None,
+        };
+        Some(Self {
+            raw_name: raw_name.to_owned(),
+            load,
+        })
+    }
+
+    fn completed(mut self, output: Option<&Value>) -> Option<Self> {
+        if !matches!(self.raw_name.as_str(), "read_skill" | "muse.read_skill") {
+            return Some(self);
+        }
+        // Live hooks and imported batches both carry the same tagged text.
+        let text = output?.as_str()?;
+        let (header, body) = text.split_once(">\n<metadata>\n")?;
+        let name = header
+            .strip_prefix("<read-skill-result name=\"")?
+            .strip_suffix("\" status=\"ok\"")?;
+        let (metadata, _) = body.split_once("\n</metadata>")?;
+        self.load.name = (!name.is_empty()).then(|| name.to_owned());
+        self.load.path = metadata
+            .lines()
+            .find_map(|line| line.strip_prefix("path: "))
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        Some(self)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Events {
     open: HashMap<String, OpenOp>,
     closed: RecentSet<String>,
+    #[serde(default)]
+    skill_tools: HashMap<String, SkillTool>,
 }
 impl Events {
     /// Spans still open, for retirement to flag.
@@ -261,7 +315,13 @@ impl MuseTranslator {
             tool_name: &row.name,
             native_start_missing: missing_start,
         })?);
-        Ok(self.open_event(&key, row))
+        let out = self.open_event(&key, row);
+        if !out.is_empty() {
+            if let Some(skill) = SkillTool::from_call(tool) {
+                self.events.skill_tools.insert(key, skill);
+            }
+        }
+        Ok(out)
     }
     fn finish_tool(
         &mut self,
@@ -295,20 +355,45 @@ impl MuseTranslator {
             ToolOutcome::Failure(error) => (Some(error), Some(ToolOutcomeLabel::Error)),
             ToolOutcome::Unknown => (None, None),
         };
-        out.extend(
-            self.finish_event(
-                &key,
-                e.ts_ms,
-                tool.tool_response.map(|v| v.0),
-                error,
-                label
-                    .map(|tool_outcome| serde_json::to_value(ToolEndMetadata { tool_outcome }))
-                    .transpose()?,
-            ),
-        );
+        let output = tool.tool_response.map(|value| value.0);
+        let skill = self.events.skill_tools.remove(&key);
+        let skill = if error.is_none() {
+            SkillTool::from_call(&tool.tool)
+                .or(skill)
+                .filter(|skill| {
+                    matches!(label, Some(ToolOutcomeLabel::Success))
+                        || matches!(skill.raw_name.as_str(), "read_skill" | "muse.read_skill")
+                })
+                .and_then(|skill| skill.completed(output.as_ref()))
+        } else {
+            None
+        };
+        let mut metadata = label
+            .map(|tool_outcome| serde_json::to_value(ToolEndMetadata { tool_outcome }))
+            .transpose()?;
+        if let Some(skill) = &skill {
+            if let Some(fields) = metadata.get_or_insert_with(|| json!({})).as_object_mut() {
+                fields.insert("tool_name".into(), json!(skill.raw_name));
+                let requested = self
+                    .events
+                    .open
+                    .get(&key)
+                    .and_then(|tool| tool.turn_span_id.as_ref())
+                    .and_then(|turn| self.requested_skills.get(turn))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                skill.load.insert_metadata(fields, requested);
+            }
+        }
+        let mut completed = self.finish_event(&key, e.ts_ms, output, error, metadata);
+        if let (Some(skill), Some(SpanOp::Merge(row))) = (skill, completed.first_mut()) {
+            row.name = skill.load.display_name();
+        }
+        out.extend(completed);
         Ok(out)
     }
     pub(super) fn close_events(&mut self, ts: i64, error: Option<&str>) -> Vec<SpanOp> {
+        self.events.skill_tools.clear();
         let keys: Vec<_> = self.events.open.keys().cloned().collect();
         keys.into_iter()
             .flat_map(|key| self.finish_event(&key, ts, None, error.map(str::to_owned), None))
@@ -423,6 +508,29 @@ mod tests {
         .unwrap();
         t
     }
+    #[test]
+    fn imported_skill_batch_uses_the_native_success_result() {
+        let mut t = MuseTranslator::new(
+            "muse-fixture-session",
+            Arc::new(GitMetadataCache::default()),
+        );
+        let requested = t.handle(&event("UserPromptSubmit", json!({
+            "turn_id":"t1", "prompt":"Read and follow /repo/.agents/skills/review/SKILL.md"
+        }), 1000), &context()).unwrap();
+        assert!(requested.iter().any(|op| matches!(op, SpanOp::Insert(row)
+            if row.is_turn && row.metadata.as_ref().is_some_and(|m| m["loaded_skills"] == json!([{"name":"review"}])))));
+        let output = "<read-skill-result name=\"review\" status=\"ok\">\n<metadata>\npath: /repo/.agents/skills/review/SKILL.md\nsource: project\n</metadata>\n\n<skill-body id=\"review\">\nInstructions\n</skill-body>\n</read-skill-result>";
+        let rows = t.handle(&event("PostToolBatch", json!({"turn_id":"t1","tool_calls":[{
+            "tool_name":"read_skill", "tool_use_id":"skill-call", "tool_input":{"name":"review"},
+            "tool_response":output,
+        }]}), 1100), &context()).unwrap();
+        assert!(rows.iter().any(|op| matches!(op, SpanOp::Merge(row)
+            if row.name == "skill: review" && row.output == Some(json!(output))
+            && row.metadata.as_ref().is_some_and(|m| m["tool_kind"] == "skill"
+                && m["skill_load_trigger"] == "explicit" && m["tool_name"] == "read_skill" && m["skill_name"] == "review"
+                && m["skill_path"] == "/repo/.agents/skills/review/SKILL.md"))));
+    }
+
     #[test]
     fn parallel_tools_pair_by_id_and_batch_results_do_not_duplicate() {
         let mut t = translator();
