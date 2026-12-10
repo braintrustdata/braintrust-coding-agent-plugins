@@ -1,4 +1,4 @@
-//! Trace a coding agent's plugin eval suite to a Braintrust experiment.
+//! Trace a coding agent's eval suite to a Braintrust experiment.
 //!
 //! `bt trace eval claude` runs `claude plugin eval` and, when it finishes,
 //! syncs the suite to Braintrust the way the Harbor integration syncs a job:
@@ -6,12 +6,17 @@
 //! a score per grader verdict, and each run's agent session imported below
 //! its row through the live Claude Code translator. `--from` syncs a result
 //! that already exists, and re-syncing a result updates the same rows.
+//!
+//! `--from` also syncs skill-creator evals, which Claude runs inside a
+//! session rather than from a command (see [`skill`]).
 
 mod claude_result;
 mod launch;
 mod output;
 mod plan;
+mod rows;
 mod sandbox;
+mod skill;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -24,9 +29,10 @@ use crate::transcript_import::ImportTarget;
 use crate::wire::SessionRoute;
 use crate::{AuthResolveReason, TraceHostServices};
 use clap::{Args, ValueEnum};
-use claude_result::EvalResult;
+use claude_result::{EvalResult, RESULT_FILE_NAME};
+use skill::{BenchmarkSync, TriggerResult, TriggerSync, Workspace};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Arguments for `bt trace eval`.
@@ -36,23 +42,32 @@ pub struct EvalArgs {
     /// Coding agent whose eval suite to run and sync.
     #[arg(value_enum)]
     pub source: EvalSource,
-    /// Sync an existing result instead of running the suite: an
-    /// `aggregate-result.json`, a `--json` result file, or a results directory.
-    /// Agent traces are imported only if the suite ran with `--keep-temp`.
+    /// Sync an existing result instead of running the suite.
+    ///
+    /// For `claude plugin eval`: an `aggregate-result.json`, a `--json`
+    /// result file, or a results directory. Agent traces are imported only if
+    /// the suite ran with `--keep-temp`.
+    ///
+    /// For skill-creator: a benchmark iteration directory (such as
+    /// `my-skill-workspace/iteration-2`) or its `benchmark.json`, whose runs'
+    /// subagent transcripts are imported as agent traces; or description
+    /// trigger eval output from `run_eval.py`, or `run_loop.py`'s
+    /// `results.json` or results directory.
     #[arg(long, value_name = "PATH")]
     pub from: Option<PathBuf>,
-    /// Experiment name prefix (default: the plugin name).
+    /// Experiment name prefix (default: the plugin or skill name).
     #[arg(long, value_name = "PREFIX")]
     pub experiment_prefix: Option<String>,
     /// Dataset that receives one record per case (default:
-    /// `claude-plugin-eval · <plugin>`).
+    /// `claude-plugin-eval · <plugin>`, `claude-skill-eval · <skill>`, or
+    /// `claude-skill-trigger-eval · <skill>`).
     #[arg(long, value_name = "NAME", conflicts_with = "no_dataset")]
     pub dataset: Option<String>,
     /// Do not sync cases to a dataset.
     #[arg(long)]
     pub no_dataset: bool,
-    /// Experiment the with-plugin experiment is compared to (default: this
-    /// run's no-plugin baseline experiment).
+    /// Experiment the result is compared to (default: the no-plugin or
+    /// no-skill baseline, or a trigger eval loop's original description).
     #[arg(long, value_name = "NAME")]
     pub base_experiment: Option<String>,
     /// JSON object merged into each experiment's metadata and each imported
@@ -78,7 +93,8 @@ pub struct EvalArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EvalSource {
     /// Runs `claude plugin eval`, which scores a plugin by running each case
-    /// with and without it.
+    /// with and without it. With `--from`, also syncs skill-creator
+    /// benchmark and description trigger evals.
     #[value(name = "claude", alias = "claude-code")]
     Claude,
 }
@@ -168,14 +184,57 @@ pub(crate) async fn run_unsynced(args: EvalArgs) -> anyhow::Result<std::process:
     launch::run(&invocation).await
 }
 
-/// Run or read an eval suite and sync it. Arguments are validated by the
+impl EvalArgs {
+    /// Read the `--from` result, before credentials are resolved so a wrong
+    /// path fails without a login prompt.
+    pub(crate) fn read_from(&self) -> anyhow::Result<Option<Document>> {
+        let Some(from) = &self.from else {
+            return Ok(None);
+        };
+        let document = match self.source {
+            EvalSource::Claude => Document::read(from)?,
+        };
+        if let Document::SkillTrigger((result, file, _)) = &document {
+            if result.skill_name().is_none()
+                && self.experiment_prefix.is_none()
+                && self.dataset.is_none()
+                && !self.no_dataset
+            {
+                anyhow::bail!(
+                    "{} does not name its skill, so its queries cannot be matched to a dataset; pass --experiment-prefix <SKILL>, --dataset <NAME>, or --no-dataset",
+                    file.display()
+                );
+            }
+        }
+        Ok(Some(document))
+    }
+}
+
+/// Run an eval suite, or take the `--from` result read by
+/// [`EvalArgs::read_from`], and sync it. Arguments are validated by the
 /// caller before it resolves credentials.
-pub(crate) async fn run_eval(args: EvalArgs, target: EvalTarget) -> anyhow::Result<EvalOutcome> {
+pub(crate) async fn run_eval(
+    args: EvalArgs,
+    existing: Option<Document>,
+    target: EvalTarget,
+) -> anyhow::Result<EvalOutcome> {
     let options = args.plan_options(&target.import.route);
-    if let Some(from) = &args.from {
-        let document = EvalResult::read(from)?;
+    if let Some(document) = existing {
         let sync_target = target.sync_target(args.source).await?;
-        let summary = sync_document(args.source, &document, &options, sync_target).await?;
+        let summary = match document {
+            Document::Plugin(document) => {
+                sync_document(args.source, &document, &options, sync_target).await?
+            }
+            Document::SkillBenchmark(workspace) => {
+                let transcripts = workspace.find_transcripts();
+                let source = BenchmarkSync::new(&workspace, &options, transcripts);
+                sync::sync_result(&source, &workspace.dir, sync_target).await?
+            }
+            Document::SkillTrigger((result, file, bytes)) => {
+                let source = TriggerSync::new(&result, &options, &bytes);
+                sync::sync_result(&source, &file, sync_target).await?
+            }
+        };
         return Ok(EvalOutcome {
             summary: Some(summary),
             status: None,
@@ -225,6 +284,70 @@ pub(crate) async fn run_eval(args: EvalArgs, target: EvalTarget) -> anyhow::Resu
     })
 }
 
+/// An existing Claude Code eval result named by `--from`.
+pub(crate) enum Document {
+    Plugin((EvalResult, PathBuf, Vec<u8>)),
+    SkillBenchmark(Workspace),
+    SkillTrigger((TriggerResult, PathBuf, Vec<u8>)),
+}
+
+/// The keys that tell eval result documents apart.
+#[derive(serde::Deserialize)]
+struct DocumentProbe {
+    #[serde(rename = "schemaVersion")]
+    schema_version: Option<serde::de::IgnoredAny>,
+    results: Option<serde::de::IgnoredAny>,
+    history: Option<serde::de::IgnoredAny>,
+}
+
+impl Document {
+    fn read(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            anyhow::bail!("{} does not exist", path.display());
+        }
+        if path.is_dir() {
+            if path.join(RESULT_FILE_NAME).is_file() {
+                return Ok(Self::Plugin(EvalResult::read(path)?));
+            }
+            if path.join(skill::TRIGGER_RESULTS_FILE).is_file() {
+                return Ok(Self::SkillTrigger(TriggerResult::read(path)?));
+            }
+            if Workspace::is_iteration(path) {
+                return Ok(Self::SkillBenchmark(Workspace::read(path)?));
+            }
+            if let Some(latest) = Workspace::iterations(path).last() {
+                anyhow::bail!(
+                    "{} is a skill-creator workspace; sync one iteration at a time, such as `--from {}`",
+                    path.display(),
+                    latest.display()
+                );
+            }
+            anyhow::bail!(
+                "{} contains no {RESULT_FILE_NAME}, skill-creator eval runs, or run_loop.py {}",
+                path.display(),
+                skill::TRIGGER_RESULTS_FILE
+            );
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name == skill::BENCHMARK_FILE)
+        {
+            return Ok(Self::SkillBenchmark(Workspace::read(path)?));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|error| anyhow::anyhow!("could not read {}: {error}", path.display()))?;
+        let probe = serde_json::from_slice::<DocumentProbe>(&bytes).map_err(|error| {
+            anyhow::anyhow!("{} is not an eval result: {error}", path.display())
+        })?;
+        if probe.schema_version.is_none() && (probe.results.is_some() || probe.history.is_some()) {
+            let result = TriggerResult::parse(&bytes, path)?;
+            return Ok(Self::SkillTrigger((result, path.to_path_buf(), bytes)));
+        }
+        let result = EvalResult::parse(&bytes, path)?;
+        Ok(Self::Plugin((result, path.to_path_buf(), bytes)))
+    }
+}
+
 async fn sync_document(
     source: EvalSource,
     (result, file, bytes): &(EvalResult, PathBuf, Vec<u8>),
@@ -235,7 +358,7 @@ async fn sync_document(
     let artifacts = match source {
         EvalSource::Claude => plan.artifacts(sandbox::run_artifacts),
     };
-    sync::sync_result(&plan, &artifacts, file, target).await
+    sync::sync_result(&plan::PluginSync { plan, artifacts }, file, target).await
 }
 
 /// Delete the sandboxes kept only so their transcripts could be imported.

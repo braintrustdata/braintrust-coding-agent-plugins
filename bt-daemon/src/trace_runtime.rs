@@ -973,6 +973,7 @@ pub async fn run_trace_with_matches(
                     anyhow::bail!("plugin eval exited with {status}")
                 };
             }
+            let existing = eval_args.read_from()?;
             // Check the project and credentials before the suite runs, so a
             // login prompt never waits until after a long eval. Credentials
             // are resolved again when syncing starts.
@@ -997,7 +998,7 @@ pub async fn run_trace_with_matches(
                     no_spawn: eval_args.no_spawn,
                 },
             };
-            let outcome = crate::plugin_eval::run_eval(eval_args, target).await?;
+            let outcome = crate::plugin_eval::run_eval(eval_args, existing, target).await?;
             if let Some(summary) = outcome.summary {
                 print_output(TraceCommandOutput::eval(summary), host.output_format)?;
             }

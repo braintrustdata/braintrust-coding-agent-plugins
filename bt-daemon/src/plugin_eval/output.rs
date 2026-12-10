@@ -1,13 +1,15 @@
-use super::claude_result::Arm;
 use serde::Serialize;
 use std::path::PathBuf;
 
 /// What one eval result sync delivered.
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalSyncSummary {
+    /// What was synced, such as `claude plugin eval`.
+    #[serde(skip)]
+    pub kind: &'static str,
     /// The result document that was synced.
     pub results_path: PathBuf,
-    /// Whether Claude Code reported an unfinished suite.
+    /// Whether the eval runner reported an unfinished run.
     pub partial: bool,
     pub project_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -21,7 +23,8 @@ pub struct EvalSyncSummary {
     pub traces_imported: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// Transcripts whose import failed; their sandboxes are kept for a retry.
+    /// Transcripts whose import failed. Plugin eval sandboxes holding them are
+    /// kept for a retry.
     #[serde(skip)]
     pub(crate) failed_transcripts: Vec<PathBuf>,
 }
@@ -34,8 +37,13 @@ pub struct SyncedDataset {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncedExperiment {
-    /// Serialized as `with` for the plugin arm, `without` for the baseline.
-    pub arm: Arm,
+    /// The experiment's role in the result: `with` or `without` for a plugin
+    /// eval's ablation arms, the configuration (such as `with_skill`) for a
+    /// skill benchmark, or `iteration-<n>` for a description trigger eval.
+    pub arm: String,
+    /// The role for human-readable output.
+    #[serde(skip)]
+    pub label: String,
     pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,14 +55,15 @@ impl EvalSyncSummary {
         let project = self.project_name.as_deref().unwrap_or(&self.project_id);
         let partial = if self.partial { " (partial run)" } else { "" };
         let mut lines = vec![format!(
-            "Synced claude plugin eval results{partial} from {} to project {project}.",
+            "Synced {} results{partial} from {} to project {project}.",
+            self.kind,
             self.results_path.display()
         )];
         if let Some(dataset) = &self.dataset {
             lines.push(format!("  Dataset: {}", dataset.name));
         }
         for experiment in &self.experiments {
-            let arm = experiment.arm.label();
+            let arm = &experiment.label;
             let location = experiment
                 .url
                 .as_deref()

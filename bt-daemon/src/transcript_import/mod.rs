@@ -15,6 +15,9 @@ mod github_agentic_workflows;
 pub(crate) mod muse;
 mod pipeline;
 
+pub(crate) use claude::{
+    subagent_launch, subagent_outcome, subagent_transcripts, SubagentLaunch, SubagentOutcome,
+};
 pub use pipeline::{import_transcript, import_transcripts, run_import, ImportTarget};
 
 /// Importing one agent's native transcripts. Implemented in each agent's
@@ -109,15 +112,20 @@ fn importer(source: ImportSource) -> &'static dyn TranscriptImport {
         .unwrap_or_else(|| panic!("no transcript import is registered for {name}"))
 }
 
+/// The user's home directory, under which agents save their transcripts.
+pub(crate) fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub(crate) fn resolve_transcripts(
     session_ids: &[String],
     all: bool,
     source: ImportSource,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = home_dir();
     let importer = importer(source);
     match (all, session_ids.is_empty()) {
         (true, true) => importer.discover(&home),
@@ -1853,6 +1861,80 @@ mod tests {
                 .to_string()
                 .contains("new answer"));
         }
+    }
+
+    #[test]
+    fn claude_subagent_transcripts_import_as_their_own_sessions() {
+        use crate::translate::{Registry, SessionCtx, SpanOp, SpanType};
+
+        // Every record of a subagent transcript carries its parent's session
+        // id; span ids derive from the session id, so sibling subagents
+        // imported on their own must not share one.
+        let temp = tempfile::tempdir().unwrap();
+        let parent = "5cb9368a-d3c1-4d19-a6b8-783c5df482ee";
+        let subagents = temp
+            .path()
+            .join("projects/-tmp-project")
+            .join(parent)
+            .join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let transcript = |agent: &str| {
+            let path = subagents.join(format!("agent-{agent}.jsonl"));
+            let records = [
+                json!({"type":"user","isSidechain":true,"agentId":agent,"sessionId":parent,"cwd":"/tmp/project","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":format!("Execute this task:\n- Save outputs to: /tmp/{agent}/outputs/")}}),
+                json!({"type":"assistant","isSidechain":true,"agentId":agent,"sessionId":parent,"timestamp":"2026-01-01T00:00:02Z","message":{"id":format!("msg-{agent}"),"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":format!("done {agent}")}],"usage":{"input_tokens":3,"output_tokens":2}}}),
+            ];
+            std::fs::write(
+                &path,
+                records
+                    .iter()
+                    .map(|row| format!("{row}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+            path
+        };
+        let mut roots = Vec::new();
+        for agent in ["a1", "a2"] {
+            let path = transcript(agent);
+            let launch = claude::subagent_launch(&path).unwrap().unwrap();
+            assert!(launch.prompt.contains(&format!("/tmp/{agent}/outputs/")));
+            assert_eq!(launch.cwd.as_deref(), Some(Path::new("/tmp/project")));
+            let outcome = claude::subagent_outcome(&path).unwrap();
+            assert_eq!(outcome.final_message, Some(format!("done {agent}")));
+            assert_eq!(outcome.end_ms.unwrap() - outcome.start_ms.unwrap(), 1000);
+
+            let events = transcript_envelopes(&path, ImportSource::Claude).unwrap();
+            let session = format!("{parent}_agent-{agent}");
+            assert!(events.iter().all(|event| event.session_id == session));
+            let ctx = SessionCtx {
+                session_id: session.clone(),
+                config: None,
+            };
+            let mut translator = Registry::default_agents().create("claude-code", &session);
+            let mut ops = Vec::new();
+            for event in events {
+                ops.extend(translator.handle(&event, &ctx).unwrap());
+                while let Some(more) = translator.drain_pending(&ctx).unwrap() {
+                    ops.extend(more);
+                }
+            }
+            let rows = ops
+                .iter()
+                .filter_map(|op| match op {
+                    SpanOp::Insert(row) => Some(row),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.span_type == SpanType::Llm)
+                    .count(),
+                1
+            );
+            roots.push(rows[0].root_span_id.clone());
+        }
+        assert_ne!(roots[0], roots[1]);
     }
 
     #[test]

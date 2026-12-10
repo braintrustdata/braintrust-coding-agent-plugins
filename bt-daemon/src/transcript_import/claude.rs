@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 impl TranscriptImport for crate::agents::Claude {
     fn discover(&self, home: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -213,11 +214,13 @@ pub(super) fn envelopes(
             path.display()
         );
     }
-    let session_id = own_start.map(|_| filename_id).unwrap_or_else(|| {
-        records
-            .iter()
-            .find_map(|record| string_at(record, "/sessionId"))
-            .unwrap_or_else(|| file_session_id(path))
+    let session_id = standalone_subagent_session_id(path, records).unwrap_or_else(|| {
+        own_start.map(|_| filename_id).unwrap_or_else(|| {
+            records
+                .iter()
+                .find_map(|record| string_at(record, "/sessionId"))
+                .unwrap_or_else(|| file_session_id(path))
+        })
     });
     let inherited_prefix = match own_start.filter(|&index| index > 0) {
         Some(index) => index,
@@ -414,6 +417,110 @@ pub(super) fn envelopes(
         transcript_len,
     ));
     Ok(events)
+}
+
+/// Claude saves each subagent's transcript as
+/// `<session>/subagents/agent-<id>.jsonl`, with the parent's session id on
+/// every record. Imported on its own, such as a skill-creator eval run, a
+/// subagent transcript is its own session: `<parent>_agent-<id>`. Span ids
+/// derive from the session id, so this keeps them apart from the parent's
+/// and from sibling subagents' in the same destination.
+fn standalone_subagent_session_id(path: &Path, records: &[Value]) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if !stem.starts_with("agent-") || path.parent()?.file_name()? != "subagents" {
+        return None;
+    }
+    let parent = records.iter().find_map(|record| {
+        ClaudeTranscriptEnvelope::deserialize(record)
+            .ok()?
+            .session_id()
+            .map(str::to_owned)
+    })?;
+    let session_id = format!("{parent}_{stem}");
+    validate_session_id(&session_id).ok()?;
+    Some(session_id)
+}
+
+/// Subagent transcripts saved under the user's Claude config directory that
+/// were modified at or after `since`, newest first.
+pub(crate) fn subagent_transcripts(home: &Path, since: SystemTime) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for root in roots(home) {
+        for project in child_directories(&root) {
+            for session in child_directories(&project) {
+                find_jsonl_files(&session.join("subagents"), &mut found);
+            }
+        }
+    }
+    let mut found = found
+        .into_iter()
+        .filter_map(|path| {
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            (modified >= since).then_some((modified, path))
+        })
+        .collect::<Vec<_>>();
+    found.sort_by(|left, right| right.cmp(left));
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+fn child_directories(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The task a subagent was launched with: its first prompt, and the working
+/// directory that relative paths in it resolve against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubagentLaunch {
+    pub prompt: String,
+    pub cwd: Option<PathBuf>,
+}
+
+/// Read a subagent transcript up to its launch prompt.
+pub(crate) fn subagent_launch(path: &Path) -> anyhow::Result<Option<SubagentLaunch>> {
+    let file = std::fs::File::open(path)?;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(envelope) = serde_json::from_str::<ClaudeTranscriptEnvelope>(&line?) else {
+            continue;
+        };
+        if !envelope.is_import_turn_start() {
+            continue;
+        }
+        return Ok(envelope.prompt_text().map(|prompt| SubagentLaunch {
+            prompt,
+            cwd: envelope.cwd().map(PathBuf::from),
+        }));
+    }
+    Ok(None)
+}
+
+/// How a subagent's run ended, from its whole transcript.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SubagentOutcome {
+    /// The subagent's last response text.
+    pub final_message: Option<String>,
+    /// Epoch milliseconds of its first and last records.
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+}
+
+pub(crate) fn subagent_outcome(path: &Path) -> anyhow::Result<SubagentOutcome> {
+    let records = read_complete_jsonl_records(path)?;
+    let (start, end) = timestamp_bounds(&records);
+    Ok(SubagentOutcome {
+        final_message: last_assistant_text(&records).and_then(|text| match text {
+            Value::String(text) => Some(text),
+            _ => None,
+        }),
+        start_ms: (start > 0).then_some(start),
+        end_ms: (end > 0).then_some(end),
+    })
 }
 
 struct Subagent {
