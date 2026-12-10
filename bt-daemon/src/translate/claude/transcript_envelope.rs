@@ -225,6 +225,24 @@ impl TranscriptEnvelope {
         super::super::tool::is_skill_name(name).then_some((name, args.trim()))
     }
 
+    pub(crate) fn normalized_skill_command(&self) -> Option<String> {
+        let (name, args) = self.skill_command()?;
+        Some(if args.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {args}")
+        })
+    }
+
+    pub(super) fn matches_prompt(&self, prompt: &TranscriptContent) -> bool {
+        self.content()
+            .is_some_and(|content| content.matches_prompt(prompt))
+            || self
+                .normalized_skill_command()
+                .as_deref()
+                .is_some_and(|text| prompt.as_text() == Some(text))
+    }
+
     pub(crate) fn is_import_turn_start(&self) -> bool {
         self.is_user_prompt()
             && !self.is_meta

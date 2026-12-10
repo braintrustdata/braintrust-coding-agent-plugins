@@ -2739,7 +2739,7 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("main.jsonl");
     let records = [
-        json!({"type":"user","uuid":"user-a","promptId":"prompt-a","message":{"content":"first"}}),
+        json!({"type":"user","uuid":"user-a","message":{"content":"<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>Read skills/review/SKILL.md</command-args>"}}),
         json!({"type":"assistant","uuid":"answer-a","parentUuid":"user-a","message":{"id":"request-a","model":"claude-test","content":[{"type":"text","text":"first answer"}],"usage":{"input_tokens":11,"output_tokens":3}}}),
         json!({"type":"user","uuid":"user-b","parentUuid":"answer-a","promptId":"prompt-b","message":{"content":"second"}}),
         json!({"type":"assistant","uuid":"answer-b","parentUuid":"user-b","message":{"id":"request-b","model":"claude-test","content":[{"type":"text","text":"second answer"}],"usage":{"input_tokens":17,"output_tokens":5}}}),
@@ -2765,7 +2765,7 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
         })
     };
     let mut first = frozen(0);
-    first["prompt"] = json!("first");
+    first["prompt"] = json!("/review Read skills/review/SKILL.md");
     let mut second = frozen(0);
     second["prompt"] = json!("second");
     let rows = replay_continuation_events(
@@ -2774,7 +2774,11 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
             ("Stop", 20, frozen(0)),
             ("UserPromptSubmit", 30, second),
             ("Stop", 40, frozen(0)),
-            ("UserPromptSubmit", 50, first),
+            ("UserPromptSubmit", 50, {
+                let mut third = frozen(0);
+                third["prompt"] = json!("first");
+                third
+            }),
             ("Stop", 60, frozen(contents.len())),
         ],
         false,
@@ -2806,6 +2810,10 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
         .find(|r| r.span_type == SpanType::Tool)
         .unwrap();
     assert_eq!(tool.name, "skill: review");
+    assert_eq!(
+        tool.metadata.as_ref().unwrap()["skill_load_trigger"],
+        "explicit"
+    );
     assert_eq!(tool.metadata.as_ref().unwrap()["tool_kind"], "skill");
     assert_eq!(
         tool.metadata.as_ref().unwrap()["skill_path"],

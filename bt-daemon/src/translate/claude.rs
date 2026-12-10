@@ -187,6 +187,8 @@ struct ClaudeTranslator {
     /// turn stops, so a turn that ends without a Stop hands its skills to the
     /// next one. Skill loads outside this list were the model's choice.
     requested_skills: Vec<String>,
+    #[serde(default)]
+    turn_skill_requests: RecentMap<String, Vec<String>>,
     pending_emission: Option<PendingEmission>,
     claude_version: Option<String>,
     claude_version_logged: bool,
@@ -263,6 +265,7 @@ impl ClaudeTranslator {
             subagent_handbacks: HashMap::new(),
             observe_stopped_subagents: false,
             requested_skills: Vec::new(),
+            turn_skill_requests: RecentMap::default(),
             pending_emission: None,
             claude_version: None,
             claude_version_logged: false,
@@ -542,6 +545,10 @@ impl ClaudeTranslator {
             metadata.insert("task_id".into(), json!(task_id));
         }
         let owner = user_turn_id.clone().unwrap_or_else(|| id.clone());
+        if continuation.is_none() && !self.requested_skills.is_empty() {
+            self.turn_skill_requests
+                .insert(owner.clone(), self.requested_skills.clone());
+        }
         ops.push(SpanOp::Insert(SpanRow {
             span_id: id.clone(),
             root_span_id: self.root_span_id.clone(),
@@ -674,6 +681,10 @@ impl ClaudeTranslator {
         };
         push_unique(&mut self.requested_skills, name);
         if let Some(turn) = &self.turn {
+            if let Some(owner) = &turn.user_turn_id {
+                self.turn_skill_requests
+                    .insert(owner.clone(), self.requested_skills.clone());
+            }
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: turn.id.clone(),
                 root_span_id: self.root_span_id.clone(),
@@ -1172,6 +1183,7 @@ impl ClaudeTranslator {
         self.emitted_tools.clear();
         self.prompt_turns = RecentMap::default();
         self.transcript_skill_commands = RecentMap::default();
+        self.turn_skill_requests = RecentMap::default();
         self.pending_prompts.clear();
         self.record_turns = RecentMap::default();
         self.request_turns = RecentMap::default();
@@ -1201,8 +1213,7 @@ impl ClaudeTranslator {
             if let Some(owner) = &owner {
                 &pending.turn_id == owner
             } else {
-                row.content()
-                    .is_some_and(|content| content.matches_prompt(&pending.content))
+                row.matches_prompt(&pending.content)
             }
         }) {
             owner = self
@@ -1248,16 +1259,21 @@ impl ClaudeTranslator {
                             if let Some((root_span_id, parent_id)) =
                                 self.turn_identities.get(owner.as_str()).cloned()
                             {
-                                let names = if self
+                                let mut names = self
+                                    .turn_skill_requests
+                                    .get(owner.as_ref())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                push_unique(&mut names, name);
+                                if self
                                     .turn
                                     .as_ref()
                                     .is_some_and(|turn| turn.id == owner.as_str())
                                 {
-                                    push_unique(&mut self.requested_skills, name);
-                                    self.requested_skills.clone()
-                                } else {
-                                    vec![name]
-                                };
+                                    self.requested_skills.clone_from(&names);
+                                }
+                                self.turn_skill_requests
+                                    .insert(owner.as_str().to_owned(), names.clone());
                                 ops.push(SpanOp::Merge(SpanRow {
                                     span_id: owner.as_str().to_owned(),
                                     root_span_id,
@@ -1358,15 +1374,7 @@ impl ClaudeTranslator {
             }
             self.emitted_tools.insert(tool.call_id.clone());
             if let Some(pending) = self.pending_tools.remove(&tool.call_id) {
-                let requested = if self
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.id == pending.parent_id)
-                {
-                    self.requested_skills.as_slice()
-                } else {
-                    &[]
-                };
+                let requested = self.skill_requests_for(&pending.parent_id);
                 ops.push(SpanOp::Merge(tool.into_update(
                     pending.span_id,
                     self.root_span_id.clone(),
@@ -1383,11 +1391,7 @@ impl ClaudeTranslator {
                 } else {
                     parent
                 };
-                let requested = if self.turn.as_ref().is_some_and(|turn| turn.id == parent) {
-                    self.requested_skills.as_slice()
-                } else {
-                    &[]
-                };
+                let requested = self.skill_requests_for(parent);
                 let mut row = tool.into_row(
                     ids::span_id(&self.session_id, &span_key),
                     self.root_span_id.clone(),
@@ -1398,6 +1402,20 @@ impl ClaudeTranslator {
                 ops.push(SpanOp::Insert(row));
             }
         }
+    }
+
+    fn skill_requests_for(&self, parent: &str) -> &[String] {
+        self.owner_of(parent)
+            .and_then(|id| self.turn_skill_requests.get(&id))
+            .or_else(|| self.turn_skill_requests.get(&parent.to_owned()))
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| {
+                if self.turn.as_ref().is_some_and(|turn| turn.id == parent) {
+                    &self.requested_skills
+                } else {
+                    &[]
+                }
+            })
     }
 
     fn flush_previous_turn_rows(&mut self, prompt: &UserPromptHook, ops: &mut Vec<SpanOp>) {
