@@ -374,7 +374,15 @@ impl MuseTranslator {
         if let Some(skill) = &skill {
             if let Some(fields) = metadata.get_or_insert_with(|| json!({})).as_object_mut() {
                 fields.insert("tool_name".into(), json!(skill.raw_name));
-                skill.load.insert_metadata(fields, &[]);
+                let requested = self
+                    .events
+                    .open
+                    .get(&key)
+                    .and_then(|tool| tool.turn_span_id.as_ref())
+                    .and_then(|turn| self.requested_skills.get(turn))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                skill.load.insert_metadata(fields, requested);
             }
         }
         let mut completed = self.finish_event(&key, e.ts_ms, output, error, metadata);
@@ -502,7 +510,15 @@ mod tests {
     }
     #[test]
     fn imported_skill_batch_uses_the_native_success_result() {
-        let mut t = translator();
+        let mut t = MuseTranslator::new(
+            "muse-fixture-session",
+            Arc::new(GitMetadataCache::default()),
+        );
+        let requested = t.handle(&event("UserPromptSubmit", json!({
+            "turn_id":"t1", "prompt":"Read and follow /repo/.agents/skills/review/SKILL.md"
+        }), 1000), &context()).unwrap();
+        assert!(requested.iter().any(|op| matches!(op, SpanOp::Insert(row)
+            if row.is_turn && row.metadata.as_ref().is_some_and(|m| m["loaded_skills"] == json!([{"name":"review"}])))));
         let output = "<read-skill-result name=\"review\" status=\"ok\">\n<metadata>\npath: /repo/.agents/skills/review/SKILL.md\nsource: project\n</metadata>\n\n<skill-body id=\"review\">\nInstructions\n</skill-body>\n</read-skill-result>";
         let rows = t.handle(&event("PostToolBatch", json!({"turn_id":"t1","tool_calls":[{
             "tool_name":"read_skill", "tool_use_id":"skill-call", "tool_input":{"name":"review"},
@@ -511,7 +527,7 @@ mod tests {
         assert!(rows.iter().any(|op| matches!(op, SpanOp::Merge(row)
             if row.name == "skill: review" && row.output == Some(json!(output))
             && row.metadata.as_ref().is_some_and(|m| m["tool_kind"] == "skill"
-                && m["tool_name"] == "read_skill" && m["skill_name"] == "review"
+                && m["skill_load_trigger"] == "explicit" && m["tool_name"] == "read_skill" && m["skill_name"] == "review"
                 && m["skill_path"] == "/repo/.agents/skills/review/SKILL.md"))));
     }
 

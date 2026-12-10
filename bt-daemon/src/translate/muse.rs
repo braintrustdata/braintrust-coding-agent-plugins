@@ -2,6 +2,7 @@
 //! this module owns span correlation, ordering, and replay policy.
 use super::git::GitMetadataCache;
 use super::recent::{RecentMap, RecentSet};
+use super::tool::{explicit_skill_metadata, prompt_skill_names};
 #[path = "muse_events.rs"]
 mod muse_events;
 use super::{
@@ -64,6 +65,8 @@ struct MuseTranslator {
     #[serde(default)]
     completed_llms: RecentMap<String, Completed>,
     events: muse_events::Events,
+    #[serde(default)]
+    requested_skills: RecentMap<String, Vec<String>>,
     usage: UsageTracker,
     last_completed_turn: Option<String>,
     /// Retirement saved the open root before finalize marked it interrupted.
@@ -92,6 +95,7 @@ impl MuseTranslator {
             completed_llms: RecentMap::default(),
             root_created: false,
             events: muse_events::Events::default(),
+            requested_skills: RecentMap::default(),
             usage: UsageTracker::default(),
             last_completed_turn: None,
             root_retired: false,
@@ -444,6 +448,16 @@ impl AgentTranslator for MuseTranslator {
             MuseEvent::UserPromptSubmit(hook) => {
                 if let Some(id) = hook.context.turn() {
                     let turn_span_id = ids::span_id(&self.session_id, &format!("turn:{id}"));
+                    let skills = hook
+                        .body
+                        .prompt
+                        .as_deref()
+                        .map(prompt_skill_names)
+                        .unwrap_or_default();
+                    let metadata = explicit_skill_metadata(&skills);
+                    if !skills.is_empty() && !self.turns.contains_key(id) {
+                        self.requested_skills.insert(turn_span_id.clone(), skills);
+                    }
                     out.extend(Self::insert_open(
                         &mut self.turns,
                         id,
@@ -455,6 +469,7 @@ impl AgentTranslator for MuseTranslator {
                             span_type: SpanType::Task,
                             start_ms: Some(e.ts_ms),
                             input: hook.body.image_content.map(|content| serde_json::json!([{ "role": "user", "content": content }])).or_else(|| hook.body.prompt.map(Value::String)),
+                            metadata,
                             is_turn: true,
                             turn_span_id: Some(turn_span_id),
                             ..Default::default()
