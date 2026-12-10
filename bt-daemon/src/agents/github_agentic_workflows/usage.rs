@@ -1,7 +1,7 @@
 use crate::agents::usage::UsageMetrics;
 use serde::{Deserialize, Serialize};
 
-/// gh-aw preserves the source's input/cache accounting convention.
+/// GitHub Agentic Workflows preserves the source's input/cache accounting convention.
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct Usage {
     input_tokens: Option<f64>,

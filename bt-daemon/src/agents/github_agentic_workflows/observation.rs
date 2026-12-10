@@ -1,4 +1,4 @@
-//! Projection of the gh-aw agent artifact onto the fields used for tracing.
+//! Projection of the GitHub Agentic Workflows agent artifact onto trace fields.
 //! An event's native additions and unrelated extensions stay in the artifact.
 use super::usage::Usage;
 use crate::agents::schema::deserialize_present;
@@ -102,7 +102,7 @@ impl Observation {
         let record: Record<'_> = serde_json::from_str(line)?;
         ensure!(
             record.kind.contains('.') && record.data.get().starts_with('{'),
-            "expected a namespaced gh-aw event with an object data field"
+            "expected a namespaced GitHub Agentic Workflows event with an object data field"
         );
         let data = record.data.get();
         let event = match record.kind.as_str() {
@@ -124,7 +124,7 @@ impl Observation {
                     .and_then(|provenance| provenance.component.as_deref())
                     == Some("collector") =>
             {
-                bail!("use agent-session.jsonl from the agent artifact for gh-aw import")
+                bail!("use agent-session.jsonl from the GitHub Agentic Workflows agent artifact")
             }
             _ => return Ok(None),
         };

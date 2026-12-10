@@ -1,8 +1,8 @@
-//! Read the redacted canonical agent transcript from a completed gh-aw run.
-use crate::agents::gh_aw::observation::{
+//! Read the redacted agent transcript from a completed GitHub Agentic Workflows run.
+use crate::agents::github_agentic_workflows::observation::{
     milliseconds, parse_timestamp, Event, Observation, SessionStart,
 };
-use crate::agents::{Agent, GhAw};
+use crate::agents::{Agent, GitHubAgenticWorkflows};
 use crate::wire::Envelope;
 use anyhow::{ensure, Context};
 use serde::Serialize;
@@ -11,14 +11,20 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 pub(super) fn envelopes(path: &Path) -> anyhow::Result<Vec<Envelope>> {
+    let display_name = GitHubAgenticWorkflows.identity().display_name;
     let file = crate::regular_file::open(path)
-        .with_context(|| format!("open gh-aw artifact {}", path.display()))?;
+        .with_context(|| format!("open {display_name} artifact {}", path.display()))?;
     let mut digest = Sha256::new();
     let mut sessions = vec![Vec::new()];
     let mut native_session = None;
     for (index, line) in BufReader::new(file).lines().enumerate() {
         let position = index + 1;
-        let context = || format!("read gh-aw artifact {} line {position}", path.display());
+        let context = || {
+            format!(
+                "read {display_name} artifact {} line {position}",
+                path.display()
+            )
+        };
         let line = line.with_context(context)?;
         if line.trim().is_empty() {
             continue;
@@ -55,7 +61,7 @@ pub(super) fn envelopes(path: &Path) -> anyhow::Result<Vec<Envelope>> {
     }
     ensure!(
         !entries.is_empty(),
-        "{} contains no supported gh-aw agent events",
+        "{} contains no supported {display_name} agent events",
         path.display()
     );
     Ok(entries)
@@ -143,7 +149,7 @@ fn envelope(
     payload: &impl Serialize,
 ) -> anyhow::Result<Envelope> {
     Ok(super::envelope(
-        GhAw.identity().source,
+        GitHubAgenticWorkflows.identity().source,
         None,
         session_id,
         event,

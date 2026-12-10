@@ -71,25 +71,27 @@ See the agent guides for limitations.
 
 ### Import GitHub Agentic Workflows sessions
 
-Use a `bt` build with gh-aw import support. Authenticate once, then download
-the completed run's `agent` artifact and import its redacted
+Use a `bt` build with GitHub Agentic Workflows import support. Authenticate
+once, then download the completed run's `agent` artifact and import its redacted
 `agent-session.jsonl`.
 
 ```bash
 gh auth login
 bt login
 
-gh run download RUN_ID --name agent --dir gh-aw-agent
-bt trace import gh-aw gh-aw-agent/agent-session.jsonl --project my-coding-agent
+gh run download RUN_ID --name agent --dir agent-artifact
+bt trace import github-agentic-workflows agent-artifact/agent-session.jsonl \
+  --project my-coding-agent
 ```
 
 In CI, supply `GH_TOKEN` with Actions read access and set
 `BRAINTRUST_API_KEY` from a secret. Run the download and import commands
-after the gh-aw run completes.
+after the GitHub Agentic Workflows run completes.
 [GitHub artifact permissions](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact) ·
 [Braintrust CLI authentication](https://docs.braintrust.dev/reference/cli/quickstart#authenticate-and-set-context)
 
 Use the artifact name shown on the run if a reusable workflow adds a prefix.
+The import command also accepts `gh-aw` as a source alias.
 The same command works across engines that produce the canonical agent
 artifact, including Copilot, Claude, Codex, and Pi. The downloaded JSONL
 is the only transcript required. See the

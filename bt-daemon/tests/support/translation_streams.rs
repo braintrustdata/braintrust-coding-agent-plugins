@@ -100,10 +100,10 @@ pub fn native_streams() -> Vec<NativeStream> {
     }).collect();
     cases.push(("grok".to_owned(), stream, None));
     let artifact = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/gh-aw/agent-session.jsonl");
-    let events = crate::transcript_import::transcript_envelopes(&artifact, crate::ImportSource::GhAw)
+        .join("tests/fixtures/github-agentic-workflows/agent-session.jsonl");
+    let events = crate::transcript_import::transcript_envelopes(&artifact, crate::ImportSource::GitHubAgenticWorkflows)
         .unwrap();
-    cases.push(("gh-aw".into(), events, None));
+    cases.push(("github-agentic-workflows".into(), events, None));
     cases.push((
         "debug".into(),
         vec![

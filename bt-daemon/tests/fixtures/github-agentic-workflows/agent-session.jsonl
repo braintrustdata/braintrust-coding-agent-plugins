@@ -1,4 +1,4 @@
-{"type":"session.init","timestamp":"2026-10-01T10:00:00.000Z","data":{"sourceEngine":"copilot","sessionId":"gha-copilot","agentVersion":"1.2.3","cwd":"/runner/work/demo","model":"example-model","provider":"example","apiKeySource":"ignored"}}
+{"type":"session.init","timestamp":"2026-10-01T10:00:00.000Z","data":{"sourceEngine":"copilot","sessionId":"workflow-copilot","agentVersion":"1.2.3","cwd":"/runner/work/demo","model":"example-model","provider":"example","apiKeySource":"ignored"}}
 {"type":"user.message","id":"user-1","timestamp":"2026-10-01T10:00:01Z","data":{"content":"Check the report.\n"}}
 {"type":"assistant.reasoning","timestamp":"2026-10-01T10:00:02Z","data":{"content":"Inspect the report first."}}
 {"type":"context.inference","timestamp":"2026-10-01T10:00:03Z","data":{"callId":"infer-1","agentId":"main","conversationId":"conv","purpose":"task","model":"example-model","provider":"example","status":"completed","durationMs":1000,"usage":{"inputTokens":8,"outputTokens":3,"cacheReadInputTokens":4,"inputTokensIncludeCache":true}}}

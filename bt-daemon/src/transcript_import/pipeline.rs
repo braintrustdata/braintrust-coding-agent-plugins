@@ -43,7 +43,7 @@ pub async fn run_import(
     if args.source == ImportSource::Muse {
         return muse_runtime::run(args, target).await;
     }
-    if args.source == ImportSource::GhAw {
+    if args.source == ImportSource::GitHubAgenticWorkflows {
         let files: Vec<_> = args.session_ids.iter().map(PathBuf::from).collect();
         return import_transcripts(&files, args.source, target).await;
     }
@@ -55,9 +55,9 @@ pub async fn run_import(
 }
 
 fn validate_import_selection(args: &ImportArgs) -> anyhow::Result<()> {
-    if args.source == ImportSource::GhAw && (args.all || args.attach) {
+    if args.source == ImportSource::GitHubAgenticWorkflows && (args.all || args.attach) {
         anyhow::bail!(
-            "use bt trace import gh-aw PATH with a completed agent-session.jsonl artifact"
+            "use bt trace import github-agentic-workflows PATH with a completed agent-session.jsonl artifact"
         );
     }
     if args.all != args.session_ids.is_empty() {
@@ -154,10 +154,10 @@ pub async fn import_transcript(
     target: ImportTarget,
     attach: bool,
 ) -> anyhow::Result<Vec<ImportSummary>> {
-    if source == ImportSource::GhAw {
+    if source == ImportSource::GitHubAgenticWorkflows {
         anyhow::ensure!(
             !attach,
-            "gh-aw import expects completed agent-session.jsonl artifacts"
+            "GitHub Agentic Workflows import expects completed agent-session.jsonl artifacts"
         );
         return import_transcripts(&[file.to_path_buf()], source, target).await;
     }
@@ -225,8 +225,8 @@ pub async fn import_transcripts(
             summaries.extend(summary);
             continue;
         }
-        let entries = if source == ImportSource::GhAw {
-            transcript_import::gh_aw::envelopes(file)?
+        let entries = if source == ImportSource::GitHubAgenticWorkflows {
+            transcript_import::github_agentic_workflows::envelopes(file)?
         } else {
             transcript_import::TranscriptTail::new(file.clone(), source)
                 .poll(true)

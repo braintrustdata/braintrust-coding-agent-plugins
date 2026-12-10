@@ -1302,7 +1302,7 @@ async fn repeating_a_claude_import_reuses_its_span_ids() {
 }
 
 #[tokio::test]
-async fn importing_gh_aw_artifact_uses_the_public_command_and_production_translator() {
+async fn github_agentic_workflows_import_uses_the_same_source_for_both_names() {
     use bt_daemon::{run_import, ImportArgs};
     use clap::Parser;
 
@@ -1314,34 +1314,38 @@ async fn importing_gh_aw_artifact_uses_the_public_command_and_production_transla
 
     let tmp = tempfile::tempdir().unwrap();
     let original = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/gh-aw/agent-session.jsonl");
+        .join("tests/fixtures/github-agentic-workflows/agent-session.jsonl");
     let transcript = tmp.path().join("agent session.jsonl");
     std::fs::copy(original, &transcript).unwrap();
     let output = tmp.path().join("spans");
     let mut target = import_daemon::target(&output, None).await;
     target.route.tags.insert("ci".into());
     target.route.additional_metadata = Some(json!({"repo":"owner/demo"}));
-    let args = Cli::parse_from([
-        "import",
-        "gh-aw",
-        transcript.to_str().unwrap(),
-        "--parent-span-id",
-        "test-parent",
-        "--parent-root-span-id",
-        "test-root",
-        "--parent-object-type",
-        "project_logs",
-        "--parent-object-id",
-        "test-project",
-    ])
-    .import;
-    let summaries = run_import(args.clone(), target.clone()).await.unwrap();
+    let parse_import = |source| {
+        Cli::parse_from([
+            "import",
+            source,
+            transcript.to_str().unwrap(),
+            "--parent-span-id",
+            "test-parent",
+            "--parent-root-span-id",
+            "test-root",
+            "--parent-object-type",
+            "project_logs",
+            "--parent-object-id",
+            "test-project",
+        ])
+        .import
+    };
+    let summaries = run_import(parse_import("github-agentic-workflows"), target.clone())
+        .await
+        .unwrap();
     assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0].session_id, "gha-copilot");
+    assert_eq!(summaries[0].session_id, "workflow-copilot");
     assert_eq!(summaries[0].root_span_id.as_deref(), Some("test-root"));
     assert!(summaries[0].finalized);
 
-    let output_rows = rows(&output.join("gha-copilot.ndjson"));
+    let output_rows = rows(&output.join("workflow-copilot.ndjson"));
     assert_eq!(inserted(&output_rows, "task"), 3);
     assert_eq!(inserted(&output_rows, "tool"), 7);
     assert_eq!(inserted(&output_rows, "llm"), 2);
@@ -1441,26 +1445,26 @@ async fn importing_gh_aw_artifact_uses_the_public_command_and_production_transla
     assert_eq!(llm["metrics"]["tokens"], 11.0);
     assert!(llm.get("input").is_none());
 
-    let second = run_import(args, target).await.unwrap();
+    let second = run_import(parse_import("gh-aw"), target).await.unwrap();
     assert_eq!(second[0].root_span_id, summaries[0].root_span_id);
     let ids = |rows: &[Value]| -> Vec<Value> {
         rows.iter()
             .filter_map(|row| row.pointer("/Insert/span_id").cloned())
             .collect()
     };
-    let replay = rows(&output.join("gha-copilot.ndjson"));
+    let replay = rows(&output.join("workflow-copilot.ndjson"));
     assert_eq!(ids(&replay[output_rows.len()..]), ids(&output_rows));
 }
 
 #[tokio::test]
-async fn gh_aw_import_preserves_claude_final_answers_without_duplicates() {
+async fn github_agentic_workflows_import_preserves_claude_final_answers_without_duplicates() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("agent-session.jsonl");
     let output = tmp.path().join("spans");
     write_jsonl(
         &file,
         &[
-            json!({"type":"session.init","data":{"sourceEngine":"claude","sessionId":"gha-claude"}}),
+            json!({"type":"session.init","data":{"sourceEngine":"claude","sessionId":"workflow-claude"}}),
             json!({"type":"user.message","data":{"content":"First question"}}),
             json!({"type":"assistant.message","data":{"content":"An answer already in the transcript."}}),
             json!({"type":"session.result","data":{"result":"An answer already in the transcript."}}),
@@ -1472,14 +1476,14 @@ async fn gh_aw_import_preserves_claude_final_answers_without_duplicates() {
     );
     import_transcript(
         &file,
-        ImportSource::GhAw,
+        ImportSource::GitHubAgenticWorkflows,
         import_daemon::target(&output, None).await,
         false,
     )
     .await
     .unwrap();
 
-    let output_rows = rows(&output.join("gha-claude.ndjson"));
+    let output_rows = rows(&output.join("workflow-claude.ndjson"));
     let outputs = output_rows
         .iter()
         .filter_map(|row| row.pointer("/Merge/output"))
@@ -1495,7 +1499,7 @@ async fn gh_aw_import_preserves_claude_final_answers_without_duplicates() {
 }
 
 #[tokio::test]
-async fn gh_aw_import_accepts_partial_sessions_and_reports_bad_lines() {
+async fn github_agentic_workflows_import_accepts_partial_sessions_and_reports_bad_lines() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("agent-session.jsonl");
     let output = tmp.path().join("spans");
@@ -1505,33 +1509,53 @@ async fn gh_aw_import_accepts_partial_sessions_and_reports_bad_lines() {
         "\n{\"type\":\"assistant.message\",\"data\":{\"content\":\"partial\"}}\n{\"type\":",
     )
     .unwrap();
-    let error = import_transcript(&file, ImportSource::GhAw, target.clone(), false)
-        .await
-        .unwrap_err();
+    let error = import_transcript(
+        &file,
+        ImportSource::GitHubAgenticWorkflows,
+        target.clone(),
+        false,
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("agent-session.jsonl line 3"));
     assert!(!output.exists());
 
     std::fs::write(&file, "\n").unwrap();
-    let error = import_transcript(&file, ImportSource::GhAw, target.clone(), false)
-        .await
-        .unwrap_err();
+    let error = import_transcript(
+        &file,
+        ImportSource::GitHubAgenticWorkflows,
+        target.clone(),
+        false,
+    )
+    .await
+    .unwrap_err();
     assert!(error
         .to_string()
-        .contains("contains no supported gh-aw agent events"));
+        .contains("contains no supported GitHub Agentic Workflows agent events"));
 
     // Headerless artifacts can be untimed and may have no native session ID.
     write_jsonl(
         &file,
         &[json!({"type":"assistant.refusal","data":{"reason":"content_filter","content":null}})],
     );
-    let first = import_transcript(&file, ImportSource::GhAw, target.clone(), false)
-        .await
-        .unwrap();
+    let first = import_transcript(
+        &file,
+        ImportSource::GitHubAgenticWorkflows,
+        target.clone(),
+        false,
+    )
+    .await
+    .unwrap();
     let renamed = tmp.path().join("renamed.jsonl");
     std::fs::rename(&file, &renamed).unwrap();
-    let second = import_transcript(&renamed, ImportSource::GhAw, target, false)
-        .await
-        .unwrap();
+    let second = import_transcript(
+        &renamed,
+        ImportSource::GitHubAgenticWorkflows,
+        target,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(first[0].session_id, second[0].session_id);
     assert!(first[0].session_id.starts_with("artifact-"));
     let rows = rows(&output.join(format!("{}.ndjson", first[0].session_id)));

@@ -152,7 +152,7 @@ pub struct ImportArgs {
     /// Agent or artifact format that produced the session.
     #[arg(value_enum)]
     pub source: ImportSource,
-    /// Agent resume ids, or paths to agent-session.jsonl files for gh-aw.
+    /// Agent resume IDs or paths to GitHub Agentic Workflows agent-session.jsonl files.
     #[arg(
         value_name = "SESSION_ID_OR_PATH",
         num_args = 1..,
@@ -242,8 +242,8 @@ pub enum ImportSource {
     Claude,
     #[value(name = "antigravity", alias = "agy")]
     Antigravity,
-    #[value(name = "gh-aw")]
-    GhAw,
+    #[value(name = "github-agentic-workflows", alias = "gh-aw")]
+    GitHubAgenticWorkflows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -263,7 +263,7 @@ impl ImportSource {
             Self::Cursor => agents::Cursor.identity(),
             Self::Claude => agents::Claude.identity(),
             Self::Antigravity => agents::Antigravity.identity(),
-            Self::GhAw => agents::GhAw.identity(),
+            Self::GitHubAgenticWorkflows => agents::GitHubAgenticWorkflows.identity(),
         }
     }
 }

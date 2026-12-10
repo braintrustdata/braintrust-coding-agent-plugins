@@ -1,20 +1,20 @@
-//! Translate the evidence present in gh-aw's redacted agent artifact.
+//! Translate the redacted GitHub Agentic Workflows agent artifact.
 use super::{AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory};
-use crate::agents::gh_aw::observation::{
+use crate::agents::github_agentic_workflows::observation::{
     milliseconds, Event, Inference, Observation, ObservationFields, Scope, SessionResult,
     SessionStart, ToolComplete, ToolStart,
 };
-use crate::agents::gh_aw::usage::Usage;
-use crate::agents::GhAw;
+use crate::agents::github_agentic_workflows::usage::Usage;
+use crate::agents::GitHubAgenticWorkflows;
 use crate::ids;
 use crate::wire::Envelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
-impl TranslatorFactory for GhAw {
+impl TranslatorFactory for GitHubAgenticWorkflows {
     fn create(&self, session_id: &str) -> Box<dyn AgentTranslator> {
-        Box::new(GhAwTranslator {
+        Box::new(GitHubAgenticWorkflowsTranslator {
             namespace: session_id.to_owned(),
             root: ids::span_id(session_id, "session"),
             ..Default::default()
@@ -23,7 +23,7 @@ impl TranslatorFactory for GhAw {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-struct GhAwTranslator {
+struct GitHubAgenticWorkflowsTranslator {
     namespace: String,
     root: String,
     started: bool,
@@ -198,7 +198,7 @@ impl Response {
     }
 }
 
-impl GhAwTranslator {
+impl GitHubAgenticWorkflowsTranslator {
     fn root_row(&self) -> SpanRow {
         SpanRow {
             span_id: self.root.clone(),
@@ -516,12 +516,15 @@ impl GhAwTranslator {
     }
 }
 
-impl AgentTranslator for GhAwTranslator {
+impl AgentTranslator for GitHubAgenticWorkflowsTranslator {
     fn handle(&mut self, envelope: &Envelope, _: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
         if envelope.event == "SessionStart" {
             return Ok(self.start(SessionStart::deserialize(&envelope.payload)?));
         }
-        anyhow::ensure!(self.started, "gh-aw observation before session start");
+        anyhow::ensure!(
+            self.started,
+            "GitHub Agentic Workflows observation before session start"
+        );
         let Observation { fields, event } = Observation::deserialize(&envelope.payload)?;
         let timestamp = fields.timestamp_ms;
         let main = fields.scope.parent_tool().is_none();
