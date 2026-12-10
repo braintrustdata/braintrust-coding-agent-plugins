@@ -393,6 +393,13 @@ that transcript, and sends them through the normal translator and sink to
 create a trace for the past session. Hook-only facts absent from a native
 transcript are not invented.
 
+`import github-agentic-workflows PATH [PATH ...]` reads completed
+`agent-session.jsonl` files from GitHub Agentic Workflows' `agent` artifact.
+It imports the main conversation, observed tool calls, and available session
+totals. Explicit `context.inference` records produce model-call spans with
+their reported usage. Coverage depends on what the engine and GitHub Agentic
+Workflows recorded. The command accepts `gh-aw` as an alias.
+
 Muse Code 1.3+ supports live tracing, managed runs, session import, and attach
 on macOS and Linux. Use `import muse --all` to import completed sessions.
 

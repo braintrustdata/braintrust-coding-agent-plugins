@@ -43,6 +43,10 @@ pub async fn run_import(
     if args.source == ImportSource::Muse {
         return muse_runtime::run(args, target).await;
     }
+    if args.source == ImportSource::GitHubAgenticWorkflows {
+        let files: Vec<_> = args.session_ids.iter().map(PathBuf::from).collect();
+        return import_transcripts(&files, args.source, target).await;
+    }
     let files = transcript_import::resolve_transcripts(&args.session_ids, args.all, args.source)?;
     if args.attach {
         return import_transcript(&files[0], args.source, target, true).await;
@@ -51,6 +55,11 @@ pub async fn run_import(
 }
 
 fn validate_import_selection(args: &ImportArgs) -> anyhow::Result<()> {
+    if args.source == ImportSource::GitHubAgenticWorkflows && (args.all || args.attach) {
+        anyhow::bail!(
+            "use bt trace import github-agentic-workflows PATH with a completed agent-session.jsonl artifact"
+        );
+    }
     if args.all != args.session_ids.is_empty() {
         anyhow::bail!("provide explicit session ids or use --all, but not both");
     }
@@ -145,6 +154,13 @@ pub async fn import_transcript(
     target: ImportTarget,
     attach: bool,
 ) -> anyhow::Result<Vec<ImportSummary>> {
+    if source == ImportSource::GitHubAgenticWorkflows {
+        anyhow::ensure!(
+            !attach,
+            "GitHub Agentic Workflows import expects completed agent-session.jsonl artifacts"
+        );
+        return import_transcripts(&[file.to_path_buf()], source, target).await;
+    }
     if source == ImportSource::Muse {
         let session_id = transcript_import::muse::session_id(file)?;
         if attach {
@@ -209,10 +225,13 @@ pub async fn import_transcripts(
             summaries.extend(summary);
             continue;
         }
-        let mut tail = transcript_import::TranscriptTail::new(file.clone(), source);
-        let entries = tail
-            .poll(true)
-            .with_context(|| format!("import transcript {}", file.display()))?;
+        let entries = if source == ImportSource::GitHubAgenticWorkflows {
+            transcript_import::github_agentic_workflows::envelopes(file)?
+        } else {
+            transcript_import::TranscriptTail::new(file.clone(), source)
+                .poll(true)
+                .with_context(|| format!("import transcript {}", file.display()))?
+        };
         let session_ids = entries
             .iter()
             .map(|entry| entry.session_id.clone())

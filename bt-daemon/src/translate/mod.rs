@@ -17,6 +17,7 @@ pub(crate) mod cursor;
 mod debug;
 mod decode;
 mod git;
+mod github_agentic_workflows;
 mod grok;
 mod muse;
 mod opencode;
@@ -369,6 +370,7 @@ mod tests {
                 "codex",
                 "cursor",
                 "debug",
+                "github-agentic-workflows",
                 "grok",
                 "muse",
                 "opencode",
@@ -388,6 +390,8 @@ mod tests {
             ("codex", "codex"),
             ("muse-code", "muse"),
             ("debug", "debug"),
+            ("gh-aw", "github-agentic-workflows"),
+            ("github-agentic-workflows", "github-agentic-workflows"),
         ] {
             assert_eq!(registry.canonical_source(alias), Some(source));
         }
