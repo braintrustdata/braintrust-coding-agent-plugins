@@ -6,7 +6,9 @@
 //! so replay observes exactly the records that existed when each hook fired.
 
 use super::git::GitMetadataCache;
-use super::tool::{with_tool_approval, without_nulls, ToolApproval};
+use super::tool::{
+    add_tool_approval, skill_file_load, with_tool_approval, without_nulls, ToolApproval,
+};
 use super::{
     local_username, AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory,
 };
@@ -419,6 +421,34 @@ impl AntigravityTranslator {
             .clone()
             .filter(|error| !error.is_empty())
             .or(details.error);
+        let approval = tool_approval_from_hook(hook).unwrap_or(ToolApproval::Approved);
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("step_index".into(), json!(step));
+        metadata.insert("tool_name".into(), json!(name));
+        add_tool_approval(&mut metadata, Some(approval));
+        let skill = if approval == ToolApproval::Approved
+            && error.is_none()
+            && matches!(name.as_str(), "read_file" | "view_file")
+        {
+            #[derive(Deserialize)]
+            struct ReadFile<'a> {
+                #[serde(alias = "AbsolutePath", alias = "Path", alias = "file_path")]
+                path: &'a str,
+            }
+            details
+                .input
+                .as_ref()
+                .and_then(|args| ReadFile::deserialize(args).ok())
+                .and_then(|args| skill_file_load(args.path))
+        } else {
+            None
+        };
+        let display_name = if let Some(skill) = skill {
+            skill.insert_metadata(&mut metadata, &[]);
+            skill.display_name()
+        } else {
+            name.clone()
+        };
         if !was_pending {
             ops.push(SpanOp::Insert(SpanRow {
                 span_id: span_id.clone(),
@@ -441,17 +471,12 @@ impl AntigravityTranslator {
             span_id,
             root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![parent],
-            name,
+            name: display_name,
             span_type: SpanType::Tool,
             end_ms: Some(event.ts_ms),
             input: details.input,
             output: details.output,
-            metadata: Some(with_tool_approval(
-                json!({
-                    "step_index": step,
-                }),
-                tool_approval_from_hook(hook).or(Some(ToolApproval::Approved)),
-            )),
+            metadata: Some(Value::Object(metadata)),
             error,
             ..Default::default()
         }));
