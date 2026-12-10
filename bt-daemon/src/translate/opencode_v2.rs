@@ -44,6 +44,8 @@ struct SessionState {
     turn: Option<String>,
     turn_number: u32,
     turn_skills: Vec<String>,
+    #[serde(default)]
+    turn_skill_ids: HashMap<String, String>,
     tool_count: u32,
     idle: bool,
     output: Option<String>,
@@ -60,6 +62,8 @@ struct SessionState {
 struct ToolState {
     name: String,
     skill: Option<SkillLoad>,
+    #[serde(default)]
+    skill_explicit: Option<bool>,
     message_id: String,
     span_id: String,
     parent: String,
@@ -276,7 +280,11 @@ impl OpenCodeV2Translator {
                 .collect(),
         });
         let mut skills = requested_skills(&prompt.text);
+        s.turn_skill_ids.clear();
         for skill in prompt.skills {
+            if let Some(id) = skill.id {
+                s.turn_skill_ids.insert(id, skill.name.clone());
+            }
             push_unique(&mut skills, skill.name);
         }
         s.turn = Some(turn.clone());
@@ -514,7 +522,23 @@ impl AgentTranslator for OpenCodeV2Translator {
                     &self.daemon_session_id,
                     &format!("tool:{}:{}:{}", data.session_id, data.message_id, data.id),
                 );
-                let skill = skill_load(&name, &data.input);
+                let mut skill = skill_load(&name, &data.input);
+                if name == "skill" {
+                    #[derive(Deserialize)]
+                    struct SkillSelection<'a> {
+                        id: &'a str,
+                    }
+                    if let (Some(load), Ok(selection)) =
+                        (&mut skill, SkillSelection::deserialize(&data.input))
+                    {
+                        if let Some(name) = s.turn_skill_ids.get(selection.id) {
+                            load.name = Some(name.clone());
+                        }
+                    }
+                }
+                let skill_explicit = skill
+                    .as_ref()
+                    .map(|load| load.was_requested(&s.turn_skills));
                 let span_name = name.clone();
                 s.calls
                     .entry(data.message_id.clone())
@@ -525,6 +549,7 @@ impl AgentTranslator for OpenCodeV2Translator {
                     ToolState {
                         name: name.clone(),
                         skill,
+                        skill_explicit,
                         message_id: data.message_id,
                         span_id: span_id.clone(),
                         parent: parent.clone(),
@@ -822,7 +847,10 @@ impl OpenCodeV2Translator {
             metadata.tool_kind = Some("skill");
             metadata.skill_name = skill.name.as_deref();
             metadata.skill_path = skill.path.as_deref();
-            metadata.skill_load_trigger = skill.was_requested(&s.turn_skills).then_some("explicit");
+            metadata.skill_load_trigger = tool
+                .skill_explicit
+                .unwrap_or_else(|| skill.was_requested(&s.turn_skills))
+                .then_some("explicit");
         }
         vec![SpanOp::Merge(SpanRow {
             span_id: tool.span_id,

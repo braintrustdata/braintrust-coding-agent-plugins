@@ -133,6 +133,7 @@ pub(super) struct Prompt {
 }
 #[derive(Deserialize, Serialize)]
 pub(super) struct PromptSkill {
+    pub id: Option<String>,
     pub name: String,
 }
 #[derive(Deserialize, Serialize)]
