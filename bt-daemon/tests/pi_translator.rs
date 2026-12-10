@@ -946,8 +946,8 @@ fn pi_tool_errors_keep_the_native_failure_cause() {
         ),
         (
             "read",
-            "ENOENT: no such file or directory, access '/repo/AGENTS.md'",
-            "ENOENT: no such file or directory, access '/repo/AGENTS.md'",
+            "ENOENT: no such file or directory, access '/repo/skills/review/SKILL.md'",
+            "ENOENT: no such file or directory, access '/repo/skills/review/SKILL.md'",
         ),
     ];
     let mut ops = translator
@@ -959,13 +959,18 @@ fn pi_tool_errors_keep_the_native_failure_cause() {
     for (index, (tool, text, _)) in failures.iter().enumerate() {
         let call = format!("call-{index}");
         let ts = 10 + index as i64 * 2;
+        let args = if *tool == "read" {
+            json!({"path":"/repo/skills/review/SKILL.md"})
+        } else {
+            json!({})
+        };
         ops.extend(
             translator
                 .handle(
                     &event(
                         "tool_execution_start",
                         ts,
-                        json!({"toolCallId":call,"toolName":tool,"args":{}}),
+                        json!({"toolCallId":call,"toolName":tool,"args":args}),
                     ),
                     &ctx,
                 )
@@ -999,6 +1004,15 @@ fn pi_tool_errors_keep_the_native_failure_cause() {
                         == json!(format!("call-{index}"))
             })
             .unwrap();
+        assert_eq!(row.name, *tool);
+        for key in [
+            "tool_kind",
+            "skill_name",
+            "skill_path",
+            "skill_load_trigger",
+        ] {
+            assert!(row.metadata.as_ref().unwrap().get(key).is_none(), "{key}");
+        }
         assert_eq!(row.error.as_deref(), Some(*expected), "{tool}: {text}");
         assert_eq!(
             row.output.as_ref().unwrap()["content"][0]["text"],
