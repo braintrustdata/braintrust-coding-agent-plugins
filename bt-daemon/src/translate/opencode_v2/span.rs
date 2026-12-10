@@ -134,10 +134,11 @@ pub(super) struct RootMetadata<'a> {
     pub is_subagent: Option<bool>,
 }
 #[derive(Serialize)]
-pub(super) struct TurnMetadata {
+pub(super) struct TurnMetadata<'a> {
     pub turn_number: u32,
     pub model: Option<String>,
-    pub loaded_skill_names: Vec<String>,
+    #[serde(flatten)]
+    pub explicit_skills: Option<super::super::tool::ExplicitSkillMetadata<'a>>,
 }
 #[derive(Serialize)]
 pub(super) struct RootTotals {
@@ -157,7 +158,7 @@ pub(super) struct ToolMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub skill_name: Option<Option<&'a str>>,
+    pub skill_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_path: Option<&'a str>,
     /// Set only when the user requested the skill; absent means model-chosen.

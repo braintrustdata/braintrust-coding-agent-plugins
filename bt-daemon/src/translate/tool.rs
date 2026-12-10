@@ -42,14 +42,29 @@ pub fn tool_approval_metadata(approval: Option<ToolApproval>) -> Value {
     Value::Object(metadata)
 }
 
-/// Explicit `/skill`-style requests on the message or turn that made them.
-pub fn explicit_skill_metadata(names: &[String]) -> Option<Value> {
-    (!names.is_empty()).then(|| {
-        json!({
-            "loaded_skill_names": names,
-            "loaded_skills": names.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+/// Explicit requests on the message or turn that made them.
+#[derive(Serialize)]
+pub(super) struct ExplicitSkillMetadata<'a> {
+    loaded_skill_names: &'a [String],
+    loaded_skills: Vec<ExplicitSkill<'a>>,
+}
+
+#[derive(Serialize)]
+struct ExplicitSkill<'a> {
+    name: &'a str,
+}
+
+impl<'a> ExplicitSkillMetadata<'a> {
+    pub(super) fn new(names: &'a [String]) -> Option<Self> {
+        (!names.is_empty()).then(|| Self {
+            loaded_skill_names: names,
+            loaded_skills: names.iter().map(|name| ExplicitSkill { name }).collect(),
         })
-    })
+    }
+}
+
+pub fn explicit_skill_metadata(names: &[String]) -> Option<Value> {
+    ExplicitSkillMetadata::new(names).map(|metadata| json!(metadata))
 }
 
 /// Compiles a skill-detection pattern, logging instead of panicking if it is

@@ -9,8 +9,8 @@ use session_name::{SessionNames, SessionSpan};
 use super::git::GitMetadataCache;
 use super::recent::{RecentMap, RecentSet};
 use super::tool::{
-    error_text, prompt_skill_names, push_unique, skill_file_load, skill_md_paths,
-    with_tool_approval, SkillLoad, ToolApproval,
+    error_text, explicit_skill_metadata, prompt_skill_names, push_unique, skill_file_load,
+    skill_md_paths, with_tool_approval, SkillLoad, ToolApproval,
 };
 use super::{
     local_username, AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory,
@@ -145,6 +145,12 @@ struct ToolAfterResult {
     title: Option<String>,
     #[serde(default)]
     output: Option<Value>,
+    metadata: Option<SkillResultMetadata>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SkillResultMetadata {
+    dir: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -801,7 +807,13 @@ impl OpenCodeTranslator {
             .or_else(|| event.payload.pointer("/model/modelID"))
             .and_then(Value::as_str);
         let skills = requested_skills(&input);
-        state.requested_skills = skills.clone();
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("turn_number".into(), json!(state.turn_number));
+        metadata.insert("model".into(), json!(model));
+        if let Some(Value::Object(fields)) = explicit_skill_metadata(&skills) {
+            metadata.extend(fields);
+        }
+        state.requested_skills = skills;
         ops.push(SpanOp::Insert(SpanRow {
             span_id: turn_id.clone(),
             root_span_id: state.effective_root_span_id.clone(),
@@ -811,9 +823,7 @@ impl OpenCodeTranslator {
             is_turn: true,
             start_ms: Some(event.ts_ms),
             input: (!input.is_empty() || input_value.is_array()).then_some(input_value),
-            metadata: Some(
-                json!({"turn_number":state.turn_number,"model":model,"loaded_skill_names":skills}),
-            ),
+            metadata: Some(Value::Object(metadata)),
             turn_span_id: Some(state.owner_turn_span_id.clone().unwrap_or(turn_id)),
             ..Default::default()
         }));
@@ -1083,11 +1093,7 @@ impl OpenCodeTranslator {
                 s.tool_args.insert(call.clone(), args);
             }
             s.tool_names.insert(call.clone(), tool.clone());
-            let name = s
-                .tool_args
-                .get(&call)
-                .and_then(|args| skill_load(&tool, args))
-                .map_or_else(|| tool.clone(), |skill| skill.display_name());
+            let name = tool.clone();
             return vec![SpanOp::Insert(SpanRow {
                 span_id: ids::span_id(&self.daemon_session_id, &format!("tool:{sid}:{call}")),
                 root_span_id: s.effective_root_span_id.clone(),
@@ -1136,7 +1142,20 @@ impl OpenCodeTranslator {
             .or(event.output);
         let error = s.tool_errors.remove(&call);
         let args = s.tool_args.remove(&call);
-        let skill = args.as_ref().and_then(|args| skill_load(&tool, args));
+        let mut skill = error
+            .is_none()
+            .then(|| skill_load(&tool, args.as_ref().unwrap_or(&Value::Null)))
+            .flatten();
+        if tool == "skill" {
+            if let Some(load) = &mut skill {
+                load.path = event
+                    .result
+                    .as_ref()
+                    .and_then(|result| result.metadata.as_ref())
+                    .and_then(|metadata| metadata.dir.as_deref())
+                    .map(str::to_owned);
+            }
+        }
         let name = if let Some(skill) = &skill {
             skill.display_name()
         } else {
@@ -1448,14 +1467,23 @@ pub(super) fn requested_skills(input: &str) -> Vec<String> {
 /// OpenCode loads a skill through its `skill` tool, or by reading the skill's
 /// `SKILL.md` directly with `read` or `bash`.
 pub(super) fn skill_load(tool: &str, args: &Value) -> Option<SkillLoad> {
-    let text = |key: &str| args.get(key).and_then(Value::as_str);
+    #[derive(Default, Deserialize)]
+    struct SkillArgs<'a> {
+        name: Option<&'a str>,
+        id: Option<&'a str>,
+        #[serde(rename = "filePath", alias = "path")]
+        path: Option<&'a str>,
+        command: Option<&'a str>,
+    }
+
+    let args = SkillArgs::deserialize(args).unwrap_or_default();
     match tool {
         "skill" => Some(SkillLoad {
-            name: text("name").map(str::to_owned),
+            name: args.name.or(args.id).map(str::to_owned),
             path: None,
         }),
-        "read" => skill_file_load(text("filePath").or_else(|| text("path"))?),
-        "bash" => skill_md_paths(text("command")?).next(),
+        "read" => skill_file_load(args.path?),
+        "bash" => skill_md_paths(args.command?).next(),
         _ => None,
     }
 }
