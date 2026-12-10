@@ -251,6 +251,8 @@ struct OpenTool {
     span_id: String,
     parent_span_id: String,
     start_ms: i64,
+    #[serde(default)]
+    skill_read: Option<SkillRead>,
 }
 #[derive(Serialize, Deserialize)]
 struct CompletedTool {
@@ -260,6 +262,33 @@ struct CompletedTool {
     terminal_update_seen: bool,
     /// The terminal update already recorded a native failure message.
     failure_recorded: bool,
+    #[serde(default)]
+    skill_read: Option<SkillRead>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SkillRead {
+    tool_name: String,
+    skill: super::tool::SkillLoad,
+}
+
+impl SkillRead {
+    fn from_update(update: &NativeUpdate) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct ReadInput<'a> {
+            path: &'a str,
+        }
+
+        let tool_name = update
+            .title
+            .as_deref()
+            .filter(|name| *name == "read_file")?;
+        let input = ReadInput::deserialize(update.raw_input.as_ref()?).ok()?;
+        Some(Self {
+            tool_name: tool_name.to_owned(),
+            skill: super::tool::skill_file_load(input.path)?,
+        })
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -805,6 +834,7 @@ impl GrokTranslator {
                         span_id,
                         parent_span_id: tool_parent_span_id,
                         start_ms: ts_ms,
+                        skill_read: SkillRead::from_update(update),
                     },
                 );
             }
@@ -830,6 +860,7 @@ impl GrokTranslator {
                             span_id: completed.span_id,
                             parent_span_id: completed.parent_span_id,
                             start_ms: completed.end_ms,
+                            skill_read: completed.skill_read,
                         },
                         true,
                     )
@@ -859,6 +890,7 @@ impl GrokTranslator {
                             span_id,
                             parent_span_id,
                             start_ms: ts_ms,
+                            skill_read: None,
                         },
                         false,
                     )
@@ -873,6 +905,7 @@ impl GrokTranslator {
                         end_ms,
                         terminal_update_seen: true,
                         failure_recorded: failed,
+                        skill_read: None,
                     },
                 );
                 let cancelled = status == Some("cancelled");
@@ -886,12 +919,21 @@ impl GrokTranslator {
                 if cancelled {
                     metadata.insert("cancelled".into(), json!(true));
                 }
+                let mut name = String::new();
+                if status == Some("completed") {
+                    if let Some(read) = SkillRead::from_update(update).or(tool.skill_read) {
+                        name = read.skill.display_name();
+                        metadata.insert("tool_name".into(), json!(read.tool_name));
+                        read.skill.insert_metadata(&mut metadata, &[]);
+                    }
+                }
                 if allow_late_merge {
                     metadata.insert("incomplete".into(), json!(false));
                     metadata.insert("close_reason".into(), json!("tool_call_update"));
                 }
                 ops.push(SpanOp::Merge(SpanRow {
                     span_id: tool.span_id,
+                    name,
                     root_span_id: self.root_span_id.clone(),
                     parent_span_ids: vec![tool.parent_span_id],
                     end_ms: Some(end_ms),
@@ -1005,6 +1047,7 @@ impl GrokTranslator {
                 end_ms,
                 terminal_update_seen: completed.terminal_update_seen,
                 failure_recorded: completed.failure_recorded,
+                skill_read: completed.skill_read,
             },
         );
         let outcome = record.outcome.as_deref();
@@ -1098,6 +1141,7 @@ impl GrokTranslator {
                 end_ms,
                 terminal_update_seen: false,
                 failure_recorded: false,
+                skill_read: tool.skill_read,
             },
         );
         ops.push(SpanOp::Merge(SpanRow {
@@ -1125,6 +1169,7 @@ impl GrokTranslator {
                     end_ms,
                     terminal_update_seen: false,
                     failure_recorded: false,
+                    skill_read: tool.skill_read,
                 },
             );
             ops.push(SpanOp::Merge(SpanRow {
