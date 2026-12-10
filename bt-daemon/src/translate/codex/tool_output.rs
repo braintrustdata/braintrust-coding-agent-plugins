@@ -7,12 +7,16 @@
 //! interruption. Raw tool output is retained by the caller.
 
 use super::super::tool::{error_text, nonempty_error_text};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 #[derive(Default)]
 pub(super) struct ToolOutcome {
     pub error: Option<String>,
     pub metadata: Map<String, Value>,
+    pub command_unsuccessful: bool,
+    pub command_succeeded: bool,
+    pub running_session: Option<String>,
     commands: Vec<Value>,
 }
 
@@ -68,6 +72,13 @@ impl ToolOutcome {
         } else {
             "running"
         };
+        self.command_unsuccessful |= status != "success";
+        self.command_succeeded |= status == "success";
+        if status == "running" {
+            self.running_session = session_id
+                .and_then(|id| CommandSessionId::deserialize(id).ok())
+                .and_then(CommandSessionId::into_key);
+        }
         let mut fields = Map::new();
         fields.insert("outcome".into(), json!(status));
         if let Some(code) = code {
@@ -96,6 +107,7 @@ impl ToolOutcome {
                 }
                 if status == Some("rejected") {
                     // allSettled reports a failed promise, not a process exit.
+                    self.command_unsuccessful = true;
                     self.commands.push(json!({"outcome":"rejected"}));
                     return;
                 }
@@ -216,6 +228,22 @@ impl ToolOutcome {
         // A recognized header still separates stdout from telemetry when its
         // terminal status was truncated or omitted. Do not parse the body.
         true
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum CommandSessionId {
+    Number(i64),
+    Text(String),
+}
+
+impl CommandSessionId {
+    pub(super) fn into_key(self) -> Option<String> {
+        match self {
+            Self::Number(id) => Some(id.to_string()),
+            Self::Text(id) => (!id.is_empty()).then_some(id),
+        }
     }
 }
 

@@ -1149,16 +1149,16 @@ fn tool_and_llm_payloads_preserve_original_contract() {
         json!(["review"])
     );
 
-    let tool = find(&rows, SpanType::Tool, "skill: review");
+    let tool = find(&rows, SpanType::Tool, "exec_command");
     assert!(tool.input.as_ref().unwrap().is_string());
     let metadata = tool.metadata.as_ref().unwrap();
     assert_eq!(metadata["tool_name"], json!("exec_command"));
     assert_eq!(metadata["call_id"], json!("c1"));
     assert_eq!(metadata["turn_id"], json!("t1"));
-    assert_eq!(metadata["tool_kind"], json!("skill"));
-    assert_eq!(metadata["skill_name"], json!("review"));
-    assert_eq!(metadata["skill_path"], json!("/tmp/review/SKILL.md"));
-    assert_eq!(metadata["skill_load_trigger"], json!("explicit"));
+    assert!(metadata.get("tool_kind").is_none());
+    assert!(metadata.get("skill_name").is_none());
+    assert!(metadata.get("skill_path").is_none());
+    assert!(metadata.get("skill_load_trigger").is_none());
     assert_eq!(
         metadata["permission"]["sandbox_permissions"],
         json!("require_escalated")
@@ -2478,7 +2478,11 @@ fn codex_script_paths_are_skills_only_inside_a_skill_directory() {
         "python3 agent_runtime/scripts/run.py",
         "python3 /home/u/.codex/skills/.system/skill-creator/scripts/init_skill.py demo",
         "cd /repo && bash .agents/skills/release/scripts/publish.sh",
+        "cat /repo/skills/review/SKILL.md && echo done",
+        "echo 'example && cat /repo/skills/quoted/SKILL.md'",
         "find . -name SKILL.md",
+        "echo /repo/skills/review/SKILL.md",
+        "sed -i s/a/b/ /repo/skills/review/SKILL.md",
     ]
     .into_iter()
     .enumerate()
@@ -2490,6 +2494,8 @@ fn codex_script_paths_are_skills_only_inside_a_skill_directory() {
                          "arguments": json!({ "cmd": command }).to_string(),
                          "metadata": { "turn_id": "t1" } } }),
         );
+        records.push(json!({"timestamp":"2026-01-01T00:00:05Z", "type":"response_item",
+            "payload":{"type":"function_call_output","call_id":format!("c{index}"),"output":{"exit_code":0,"output":"result"}}}));
     }
     records.push(complete);
     let rows = translate_rollout(records);
@@ -2503,7 +2509,65 @@ fn codex_script_paths_are_skills_only_inside_a_skill_directory() {
         })
         .collect();
     skills.sort();
-    assert_eq!(skills, vec!["release", "skill-creator"]);
+    assert_eq!(skills, vec!["release", "review", "skill-creator"]);
+}
+
+#[test]
+fn codex_counts_async_skill_once_on_confirmed_completion() {
+    let mut records = prompt_records("run the scripts");
+    let complete = records.pop().unwrap();
+    for (name, id, args, output) in [
+        (
+            "exec_command",
+            "original",
+            json!({"cmd":"bash /repo/skills/async-review/scripts/run.sh"}),
+            json!("Process running with session ID 123\nOutput:\nstarting"),
+        ),
+        (
+            "exec_command",
+            "unknown",
+            json!({"cmd":"cat /repo/skills/unknown/SKILL.md"}),
+            json!("Chunk ID: abc\nFinal output:\nunconfirmed"),
+        ),
+        (
+            "write_stdin",
+            "waiting",
+            json!({"session_id":123,"chars":""}),
+            json!({"session_id":123,"output":"still running"}),
+        ),
+        (
+            "write_stdin",
+            "done",
+            json!({"session_id":123,"chars":""}),
+            json!({"exit_code":0,"output":"finished"}),
+        ),
+        (
+            "write_stdin",
+            "again",
+            json!({"session_id":123,"chars":""}),
+            json!({"exit_code":0,"output":"duplicate"}),
+        ),
+    ] {
+        records.push(json!({"timestamp":"2026-01-01T00:00:04Z","type":"response_item",
+            "payload":{"type":"function_call","call_id":id,"name":name,"arguments":args.to_string(),"metadata":{"turn_id":"t1"}}}));
+        records.push(
+            json!({"timestamp":"2026-01-01T00:00:05Z","type":"response_item",
+            "payload":{"type":"function_call_output","call_id":id,"output":output}}),
+        );
+    }
+    records.push(complete);
+    let rows = translate_rollout(records);
+    let skills: Vec<_> = rows
+        .values()
+        .filter_map(|row| {
+            let fields = row.metadata.as_ref()?;
+            (fields["tool_kind"] == "skill").then_some((row, fields))
+        })
+        .collect();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].0.name, "skill: async-review");
+    assert_eq!(skills[0].1["call_id"], "original");
+    assert_eq!(skills[0].1["tool_name"], "exec_command");
 }
 
 // ---- idle retirement ------------------------------------------------------
