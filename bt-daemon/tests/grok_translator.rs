@@ -548,6 +548,8 @@ fn grok_single_call_usage_and_missing_tool_start_are_recovered() {
             "{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"text\":\"hello\"},\"_meta\":{\"modelId\":\"grok-4.6\",\"promptIndex\":0}},\"_meta\":{\"agentTimestampMs\":1000}}}\n",
             "{\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"working\"}},\"_meta\":{\"promptId\":\"p1\",\"streamStartMs\":1100,\"agentTimestampMs\":1110}}}\n",
             "{\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"missing\",\"title\":\"read_file\",\"rawInput\":{\"path\":\"/repo/skills/review/SKILL.md\"},\"rawOutput\":\"y\",\"status\":\"completed\"},\"_meta\":{\"agentTimestampMs\":1200}}}\n",
+            "{\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"paired\",\"title\":\"read_file\",\"rawInput\":{\"path\":\"/repo/skills/paired/SKILL.md\"}},\"_meta\":{\"agentTimestampMs\":1210}}}\n",
+            "{\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"paired\",\"rawOutput\":\"Paired instructions\",\"status\":\"completed\"},\"_meta\":{\"agentTimestampMs\":1220}}}\n",
             "{\"params\":{\"update\":{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"p1\",\"stop_reason\":\"end_turn\",\"usage\":{\"inputTokens\":10,\"outputTokens\":2,\"totalTokens\":12,\"modelCalls\":1,\"costUsdTicks\":25000000,\"modelUsage\":{\"grok-4.6-build\":{\"inputTokens\":10,\"outputTokens\":2,\"totalTokens\":12,\"modelCalls\":1,\"costUsdTicks\":25000000}}}},\"_meta\":{\"agentTimestampMs\":1300}}}\n"
         ),
     )
@@ -580,6 +582,23 @@ fn grok_single_call_usage_and_missing_tool_start_are_recovered() {
         if row.name == "skill: review" && row.output == Some(json!("y"))
         && row.metadata.as_ref().is_some_and(|metadata|
             metadata["tool_kind"] == "skill" && metadata["tool_name"] == "read_file"))));
+    let start = ops
+        .iter()
+        .find_map(|op| match op {
+            SpanOp::Insert(row)
+                if row.input == Some(json!({"path":"/repo/skills/paired/SKILL.md"})) =>
+            {
+                Some(row)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(ops.iter().any(|op| matches!(op, SpanOp::Merge(row)
+        if row.span_id == start.span_id && row.name == "skill: paired"
+        && row.output == Some(json!("Paired instructions"))
+        && row.metadata.as_ref().is_some_and(|m| m["tool_kind"] == "skill"
+            && m["tool_name"] == "read_file" && m["skill_name"] == "paired"
+            && m["skill_path"] == "/repo/skills/paired/SKILL.md"))));
 }
 
 #[test]
