@@ -152,6 +152,45 @@ fn pi_captures_custom_trigger_input_and_keeps_following_spans_in_its_turn() {
 }
 
 #[test]
+fn pi_attributes_a_resolved_skill_command_to_its_turn() {
+    let mut translator = Registry::default_agents().create("pi", "pi-session");
+    let ctx = SessionCtx {
+        session_id: "pi-session".into(),
+        config: None,
+    };
+    let expanded = "<skill name=\"review\" location=\"/repo/skills/review/SKILL.md\">\nInstructions\n</skill>\n\nInspect";
+    let events = [
+        event(
+            "input",
+            1,
+            json!({"text":"/skill:review Inspect","source":"interactive"}),
+        ),
+        event("before_agent_start", 2, json!({"prompt":expanded})),
+        event("agent_end", 3, json!({})),
+        event("input", 4, json!({"text":expanded,"source":"interactive"})),
+        event("before_agent_start", 5, json!({"prompt":expanded})),
+    ];
+    let rows = reduce(
+        events
+            .iter()
+            .flat_map(|event| translator.handle(event, &ctx).unwrap())
+            .collect(),
+    );
+    let first = rows.values().find(|row| row.name == "Turn 1").unwrap();
+    assert_eq!(
+        first.metadata.as_ref().unwrap()["loaded_skills"],
+        json!([{"name":"review"}])
+    );
+    let second = rows.values().find(|row| row.name == "Turn 2").unwrap();
+    assert!(second
+        .metadata
+        .as_ref()
+        .unwrap()
+        .get("loaded_skills")
+        .is_none());
+}
+
+#[test]
 fn pi_preserves_prompt_images_and_native_context_and_tool_images() {
     let mut translator = Registry::default_agents().create("pi", "pi-session");
     let ctx = SessionCtx {
@@ -907,8 +946,8 @@ fn pi_tool_errors_keep_the_native_failure_cause() {
         ),
         (
             "read",
-            "ENOENT: no such file or directory, access '/repo/AGENTS.md'",
-            "ENOENT: no such file or directory, access '/repo/AGENTS.md'",
+            "ENOENT: no such file or directory, access '/repo/skills/review/SKILL.md'",
+            "ENOENT: no such file or directory, access '/repo/skills/review/SKILL.md'",
         ),
     ];
     let mut ops = translator
@@ -920,13 +959,18 @@ fn pi_tool_errors_keep_the_native_failure_cause() {
     for (index, (tool, text, _)) in failures.iter().enumerate() {
         let call = format!("call-{index}");
         let ts = 10 + index as i64 * 2;
+        let args = if *tool == "read" {
+            json!({"path":"/repo/skills/review/SKILL.md"})
+        } else {
+            json!({})
+        };
         ops.extend(
             translator
                 .handle(
                     &event(
                         "tool_execution_start",
                         ts,
-                        json!({"toolCallId":call,"toolName":tool,"args":{}}),
+                        json!({"toolCallId":call,"toolName":tool,"args":args}),
                     ),
                     &ctx,
                 )
@@ -960,6 +1004,15 @@ fn pi_tool_errors_keep_the_native_failure_cause() {
                         == json!(format!("call-{index}"))
             })
             .unwrap();
+        assert_eq!(row.name, *tool);
+        for key in [
+            "tool_kind",
+            "skill_name",
+            "skill_path",
+            "skill_load_trigger",
+        ] {
+            assert!(row.metadata.as_ref().unwrap().get(key).is_none(), "{key}");
+        }
         assert_eq!(row.error.as_deref(), Some(*expected), "{tool}: {text}");
         assert_eq!(
             row.output.as_ref().unwrap()["content"][0]["text"],
