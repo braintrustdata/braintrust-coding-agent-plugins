@@ -54,6 +54,10 @@ const CURSOR_METADATA_FIELDS: &[&str] = &[
     "token_usage_model_status",
     "status",
     "result_completeness",
+    "tool_name",
+    "tool_kind",
+    "skill_name",
+    "skill_path",
     "pre_read_content",
     "failure_type",
     "is_interrupt",
@@ -210,6 +214,8 @@ impl ModelStep {
 struct Tool {
     #[serde(with = "super::state::row")]
     row: SpanRow,
+    #[serde(default)]
+    raw_name: Option<String>,
     turn: String,
     call_id: String,
     ended: bool,
@@ -765,6 +771,7 @@ impl CursorTranslator {
                 key.clone(),
                 Tool {
                     row,
+                    raw_name: Some(name.to_owned()),
                     turn,
                     call_id: call_id.into(),
                     ended: false,
@@ -874,6 +881,31 @@ impl CursorTranslator {
                 metadata["tool_approval"] = json!("denied");
             }
         }
+        if matches!(phase, ToolPhase::Post(_)) && tool_hook.tool_name == "Read" {
+            #[derive(Deserialize)]
+            struct ReadInput {
+                #[serde(alias = "path")]
+                file_path: String,
+            }
+            let args = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(
+                tool_hook
+                    .tool_input
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value)),
+            );
+            let path = ReadInput::deserialize(args)
+                .ok()
+                .or_else(|| ReadInput::deserialize(tool.row.input.as_ref()?).ok());
+            if let Some(skill) =
+                path.and_then(|input| super::tool::skill_file_load(&input.file_path))
+            {
+                tool.row.name = skill.display_name();
+                if let Some(fields) = metadata.as_object_mut() {
+                    fields.insert("tool_name".into(), json!(tool_hook.tool_name));
+                    skill.insert_metadata(fields, &[]);
+                }
+            }
+        }
         tool.row.metadata = Some(metadata);
         tool.row.late_merge_key = Some(format!(
             "cursor-tool-terminal:{call_id}:{}",
@@ -929,7 +961,7 @@ impl CursorTranslator {
             .iter()
             .chain(self.completed.iter())
             .filter_map(|(id, tool)| {
-                if !hook.accepts(&tool.row.name) {
+                if !hook.accepts(tool.raw_name.as_deref().unwrap_or(&tool.row.name)) {
                     return None;
                 }
                 if let Some(native) = explicit_id {

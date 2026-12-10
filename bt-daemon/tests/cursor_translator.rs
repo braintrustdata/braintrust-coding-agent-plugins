@@ -964,6 +964,41 @@ fn real_successful_headless_capture_correlates_tools_and_records_completion() {
     );
 }
 #[test]
+fn successful_skill_read_preserves_content_and_native_tool_name() {
+    let mut h = Harness::new("test-session");
+    h.handle(&event(
+        "beforeSubmitPrompt",
+        100,
+        json!({"generation_id":"t","prompt":"review"}),
+    ));
+    let input = json!({"file_path":"/repo/.agents/skills/review/SKILL.md"});
+    h.handle(&event(
+        "preToolUse",
+        110,
+        json!({"generation_id":"t","tool_name":"Read","tool_use_id":"r","tool_input":input}),
+    ));
+    let read_id = h
+        .inserted(SpanType::Tool)
+        .into_iter()
+        .find(|r| r.name == "Read")
+        .unwrap()
+        .span_id
+        .clone();
+    assert!(h.rows()[&read_id]["metadata"].get("tool_kind").is_none());
+    h.handle(&event("postToolUse", 120,
+        json!({"generation_id":"t","tool_name":"Read","tool_use_id":"r","tool_input":input,"tool_output":"Instructions","duration":10})));
+    let rows = h.rows();
+    let row = &rows[&read_id];
+    assert_eq!(row["metadata"]["tool_kind"], "skill", "{row:#}");
+    assert_eq!(row["metadata"]["tool_name"], "Read");
+    assert_eq!(
+        row["metadata"]["skill_path"],
+        "/repo/.agents/skills/review/SKILL.md"
+    );
+    assert_eq!(row["output"], "Instructions");
+}
+
+#[test]
 fn synthetic_specialized_native_call_id_wins_over_ambiguous_arguments() {
     let mut h = Harness::new("test-session");
     h.handle(&event(
