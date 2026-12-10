@@ -306,10 +306,16 @@ pub(super) fn envelopes(
             .iter()
             .find_map(|record| string_at(record, "/cwd"))
             .or_else(|| cwd.clone());
-        let prompt = records[index]
-            .pointer("/message/content")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let prompt = ClaudeTranscriptEnvelope::deserialize(&records[index])
+            .ok()
+            .and_then(|row| row.normalized_skill_command())
+            .map(Value::String)
+            .unwrap_or_else(|| {
+                records[index]
+                    .pointer("/message/content")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            });
         events.push(import_envelope(
             source_version.clone(),
             &session_id,

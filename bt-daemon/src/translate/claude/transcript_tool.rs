@@ -2,7 +2,7 @@
 use super::transcript_envelope::{TranscriptEnvelope, TranscriptToolResult};
 use super::transcript_tool_outcome::TranscriptToolOutcome;
 use super::{parse_timestamp_ms, skill_load, string_field, tool_span_name};
-use crate::translate::tool::{add_tool_approval, ToolApproval};
+use crate::translate::tool::{add_tool_approval, SkillLoad, ToolApproval};
 use crate::translate::{SpanRow, SpanType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -77,7 +77,18 @@ impl TranscriptTool {
         self.input.get("message").cloned()
     }
 
-    fn metadata(&self) -> Value {
+    fn skill(&self) -> Option<SkillLoad> {
+        if self.terminal
+            && self.approval == Some(ToolApproval::Approved)
+            && self.error.is_none()
+            && !self.cancelled
+        {
+            return skill_load(&self.tool_name, &self.input);
+        }
+        None
+    }
+
+    fn metadata(&self, skill: Option<&SkillLoad>, requested: &[String]) -> Value {
         let mut metadata = Map::new();
         metadata.insert("tool_name".into(), json!(self.tool_name));
         add_tool_approval(&mut metadata, self.approval);
@@ -86,25 +97,31 @@ impl TranscriptTool {
         if self.cancelled || !self.terminal {
             metadata.insert("cancelled".into(), json!(true));
         }
+        if let Some(skill) = skill {
+            skill.insert_metadata(&mut metadata, requested);
+        }
         Value::Object(metadata)
     }
 
-    pub(super) fn into_row(self, span_id: String, root_span_id: String, parent: String) -> SpanRow {
+    pub(super) fn into_row(
+        self,
+        span_id: String,
+        root_span_id: String,
+        parent: String,
+        requested: &[String],
+    ) -> SpanRow {
+        let skill = self.skill();
         SpanRow {
             span_id,
             root_span_id,
             parent_span_ids: vec![parent],
-            name: tool_span_name(
-                &self.tool_name,
-                &self.input,
-                skill_load(&self.tool_name, &self.input).as_ref(),
-            ),
+            name: tool_span_name(&self.tool_name, &self.input, skill.as_ref()),
             span_type: SpanType::Tool,
             start_ms: Some(self.start_ms),
             end_ms: Some(self.end_ms),
             input: Some(self.input.clone()),
             output: self.output.clone(),
-            metadata: Some(self.metadata()),
+            metadata: Some(self.metadata(skill.as_ref(), requested)),
             error: self.error.clone(),
             ..Default::default()
         }
@@ -115,14 +132,20 @@ impl TranscriptTool {
         span_id: String,
         root_span_id: String,
         parent_id: String,
+        requested: &[String],
     ) -> SpanRow {
+        let skill = self.skill();
         SpanRow {
             span_id,
             root_span_id,
             parent_span_ids: vec![parent_id],
+            name: skill
+                .as_ref()
+                .map(SkillLoad::display_name)
+                .unwrap_or_default(),
             end_ms: Some(self.end_ms),
             output: self.output.clone(),
-            metadata: Some(self.metadata()),
+            metadata: Some(self.metadata(skill.as_ref(), requested)),
             error: self.error.clone(),
             ..Default::default()
         }

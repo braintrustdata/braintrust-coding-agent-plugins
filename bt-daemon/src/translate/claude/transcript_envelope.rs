@@ -38,6 +38,8 @@ pub(crate) struct TranscriptEnvelope {
     pub(super) is_compact_summary: bool,
     #[serde(rename = "isMeta", default)]
     is_meta: bool,
+    #[serde(rename = "promptId")]
+    pub(crate) prompt_id: Option<String>,
     #[serde(rename = "queueTranscriptOnly", default)]
     pub(super) queue_transcript_only: bool,
     #[serde(rename = "isApiErrorMessage")]
@@ -194,6 +196,51 @@ impl TranscriptEnvelope {
 
     pub(crate) fn is_assistant(&self) -> bool {
         self.kind.as_deref() == Some("assistant")
+    }
+
+    pub(crate) fn is_skill_companion(&self) -> bool {
+        self.is_user_prompt()
+            && self.is_meta
+            && self
+                .user_text()
+                .is_some_and(|text| text.starts_with("Base directory for this skill: "))
+    }
+
+    pub(crate) fn skill_command(&self) -> Option<(&str, &str)> {
+        if !self.is_user_prompt() || self.is_meta || self.queue_transcript_only {
+            return None;
+        }
+        let (_, text) = self
+            .user_text()?
+            .strip_prefix("<command-message>")?
+            .split_once("</command-message>")?;
+        let (name, args) = text
+            .trim_start()
+            .strip_prefix("<command-name>/")?
+            .split_once("</command-name>")?;
+        let args = args
+            .trim_start()
+            .strip_prefix("<command-args>")?
+            .strip_suffix("</command-args>")?;
+        super::super::tool::is_skill_name(name).then_some((name, args.trim()))
+    }
+
+    pub(crate) fn normalized_skill_command(&self) -> Option<String> {
+        let (name, args) = self.skill_command()?;
+        Some(if args.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {args}")
+        })
+    }
+
+    pub(super) fn matches_prompt(&self, prompt: &TranscriptContent) -> bool {
+        self.content()
+            .is_some_and(|content| content.matches_prompt(prompt))
+            || self
+                .normalized_skill_command()
+                .as_deref()
+                .is_some_and(|text| prompt.as_text() == Some(text))
     }
 
     pub(crate) fn is_import_turn_start(&self) -> bool {

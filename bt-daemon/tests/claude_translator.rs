@@ -2739,7 +2739,7 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("main.jsonl");
     let records = [
-        json!({"type":"user","uuid":"user-a","promptId":"prompt-a","message":{"content":"first"}}),
+        json!({"type":"user","uuid":"user-a","message":{"content":"<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>Read skills/review/SKILL.md</command-args>"}}),
         json!({"type":"assistant","uuid":"answer-a","parentUuid":"user-a","message":{"id":"request-a","model":"claude-test","content":[{"type":"text","text":"first answer"}],"usage":{"input_tokens":11,"output_tokens":3}}}),
         json!({"type":"user","uuid":"user-b","parentUuid":"answer-a","promptId":"prompt-b","message":{"content":"second"}}),
         json!({"type":"assistant","uuid":"answer-b","parentUuid":"user-b","message":{"id":"request-b","model":"claude-test","content":[{"type":"text","text":"second answer"}],"usage":{"input_tokens":17,"output_tokens":5}}}),
@@ -2751,7 +2751,7 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
         json!({"type":"assistant","uuid":"answer-c","parentUuid":"user-c","message":{"id":"request-c","model":"claude-test","content":[{"type":"text","text":"third answer"}],"usage":{"input_tokens":19,"output_tokens":7}}}),
         // A late descendant of the first response must follow ancestry, not
         // the most recently encountered prompt. Its tool has no live hook.
-        json!({"type":"assistant","uuid":"late-a","parentUuid":"answer-a","message":{"id":"request-late-a","model":"claude-test","content":[{"type":"text","text":"late first answer"},{"type":"tool_use","id":"tool-a","name":"Read","input":{"file_path":"a.txt"}}],"usage":{"input_tokens":23,"output_tokens":9}}}),
+        json!({"type":"assistant","uuid":"late-a","parentUuid":"answer-a","message":{"id":"request-late-a","model":"claude-test","content":[{"type":"text","text":"late first answer"},{"type":"tool_use","id":"tool-a","name":"Read","input":{"file_path":"skills/review/SKILL.md"}}],"usage":{"input_tokens":23,"output_tokens":9}}}),
         json!({"type":"user","uuid":"result-a","parentUuid":"late-a","message":{"content":[{"type":"tool_result","tool_use_id":"tool-a","content":"file contents"}]}}),
     ];
     let contents = records.iter().map(|r| format!("{r}\n")).collect::<String>();
@@ -2765,7 +2765,7 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
         })
     };
     let mut first = frozen(0);
-    first["prompt"] = json!("first");
+    first["prompt"] = json!("/review Read skills/review/SKILL.md");
     let mut second = frozen(0);
     second["prompt"] = json!("second");
     let rows = replay_continuation_events(
@@ -2774,7 +2774,11 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
             ("Stop", 20, frozen(0)),
             ("UserPromptSubmit", 30, second),
             ("Stop", 40, frozen(0)),
-            ("UserPromptSubmit", 50, first),
+            ("UserPromptSubmit", 50, {
+                let mut third = frozen(0);
+                third["prompt"] = json!("first");
+                third
+            }),
             ("Stop", 60, frozen(contents.len())),
         ],
         false,
@@ -2805,6 +2809,16 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
         .values()
         .find(|r| r.span_type == SpanType::Tool)
         .unwrap();
+    assert_eq!(tool.name, "skill: review");
+    assert_eq!(
+        tool.metadata.as_ref().unwrap()["skill_load_trigger"],
+        "explicit"
+    );
+    assert_eq!(tool.metadata.as_ref().unwrap()["tool_kind"], "skill");
+    assert_eq!(
+        tool.metadata.as_ref().unwrap()["skill_path"],
+        "skills/review/SKILL.md"
+    );
     assert_eq!(tool.parent_span_ids, vec![first.span_id.clone()]);
     assert_eq!(tool.output, Some(json!("file contents")));
 }
@@ -3004,29 +3018,29 @@ fn claude_marks_only_requested_skill_loads_explicit() {
         ),
         ("UserPromptSubmit", 10, json!({"prompt": prompt})),
         (
-            "PreToolUse",
+            "PostToolUse",
             20,
             json!({"tool_name": "Read", "tool_use_id": "read-skill",
                    "tool_input": {"file_path": "/repo/docs/.agents/skills/docs-gap/SKILL.md"}}),
         ),
         (
-            "PreToolUse",
+            "PostToolUse",
             30,
             json!({"tool_name": "Skill", "tool_use_id": "requested", "tool_input": {"skill": "review"}}),
         ),
         (
-            "PreToolUse",
+            "PostToolUse",
             40,
             json!({"tool_name": "Skill", "tool_use_id": "chosen", "tool_input": {"skill": "simplify"}}),
         ),
         (
-            "PreToolUse",
+            "PostToolUse",
             50,
             json!({"tool_name": "Bash", "tool_use_id": "cat-skill",
                    "tool_input": {"command": "cat ~/.claude/skills/deploy/SKILL.md"}}),
         ),
         (
-            "PreToolUse",
+            "PostToolUse",
             60,
             json!({"tool_name": "Bash", "tool_use_id": "find-skills",
                    "tool_input": {"command": "find . -name SKILL.md"}}),
@@ -3035,7 +3049,7 @@ fn claude_marks_only_requested_skill_loads_explicit() {
         // Requests end with their turn: the same skill later is model-chosen.
         ("UserPromptSubmit", 80, json!({"prompt": "again"})),
         (
-            "PreToolUse",
+            "PostToolUse",
             90,
             json!({"tool_name": "Skill", "tool_use_id": "later", "tool_input": {"skill": "review"}}),
         ),
@@ -3104,7 +3118,7 @@ fn claude_expansion_before_submit_reaches_the_incoming_turn_while_another_is_ope
         ),
         ("UserPromptSubmit", 30, json!({"prompt": "/review"})),
         (
-            "PreToolUse",
+            "PostToolUse",
             40,
             json!({"tool_name": "Skill", "tool_use_id": "review", "tool_input": {"skill": "review"}}),
         ),
