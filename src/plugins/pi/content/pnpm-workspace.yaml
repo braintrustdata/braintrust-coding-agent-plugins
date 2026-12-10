@@ -4,7 +4,7 @@ allowBuilds:
   koffi: true
   protobufjs: true
 overrides:
-  cross-spawn: 7.1.0
+  cross-spawn: 7.1.1
   minimatch: 11.0.10
   esbuild: 0.28.2
 minimumReleaseAgeExclude:
