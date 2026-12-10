@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  cross-spawn: 7.1.0
+  cross-spawn: 7.1.1
   zod: ^4.6.6
   effect: 4.0.0-beta.107
 
@@ -656,8 +656,8 @@ packages:
   convert-source-map@2.0.0:
     resolution: {integrity: sha512-Kvp459HrV2FEJ1CAsi1Ku+MY3kasH19TFykTz2xWmMeq6bk2NU3XXvfJ+Q61m0xktWwt+1HSYf3JZsTms3aRJg==}
 
-  cross-spawn@7.1.0:
-    resolution: {integrity: sha512-/PHUIV1x/hZLpJN8KmyV2aYkT8pll4RjQ59TmhwkL/9B4HdOtlBQ2pos6iB2cfVRzpGHk3HXlRa8sdVYrPjIYw==}
+  cross-spawn@7.1.1:
+    resolution: {integrity: sha512-5C1f5EJPk6MZcJQRmWrfv8T5Vo+9H/OIZTOJdrTAZlmQDeMdmZxMQD6IHJMkvmF253SajbDvJ8UHJy3xjj9tyA==}
     engines: {node: '>= 8'}
 
   dequal@2.0.3:
@@ -1102,7 +1102,7 @@ snapshots:
 
   '@opencode-ai/sdk@1.18.34':
     dependencies:
-      cross-spawn: 7.1.0
+      cross-spawn: 7.1.1
 
   '@oxc-project/runtime@0.161.0': {}
 
@@ -1431,7 +1431,7 @@ snapshots:
 
   convert-source-map@2.0.0: {}
 
-  cross-spawn@7.1.0:
+  cross-spawn@7.1.1:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
