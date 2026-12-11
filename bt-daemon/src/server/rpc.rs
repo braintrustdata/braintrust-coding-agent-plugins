@@ -54,8 +54,14 @@ pub(super) async fn serve_connection(
         }
         let mut shutdown_after_response = false;
         let mut stop_after_response = false;
-        let _capture_guard;
-        let response = match Message::from_line(&line) {
+        let message = Message::from_line(&line);
+        let capture_guard = if matches!(&message, Ok(Message::Request(req)) if req.method == method::EVENT_LOG)
+        {
+            Some(daemon.capture_gate.read().await)
+        } else {
+            None
+        };
+        let response = match message {
             Ok(Message::Request(req)) => {
                 let request_id = req.id.clone();
                 let method = req.method.clone();
@@ -64,11 +70,6 @@ pub(super) async fn serve_connection(
                     method,
                     "request received"
                 );
-                _capture_guard = if method == method::EVENT_LOG {
-                    Some(daemon.capture_gate.read().await)
-                } else {
-                    None
-                };
                 let response = handle_request(&daemon, req, &mut client).await;
                 stop_after_response = method == method::EVENT_LOG
                     && (response.error.is_some()
@@ -146,18 +147,14 @@ pub(super) async fn serve_connection(
         if let Some(resp) = response {
             let mut buf = Message::Response(resp).to_line()?;
             buf.push('\n');
-            let write_result = async {
-                write_half.write_all(buf.as_bytes()).await?;
-                write_half.flush().await
-            }
-            .await;
+            let write_result =
+                write_response(&mut write_half, buf.as_bytes(), capture_guard.is_some()).await;
             if shutdown_after_response && daemon.begin_quiesce() {
                 // Keep accepting durable captures while the pipeline drains.
                 // The shutdown acknowledgement itself must not wait for it.
                 let draining = daemon.clone();
                 tokio::spawn(async move {
                     drain_all(&draining).await;
-                    draining.trigger_shutdown();
                 });
             }
             write_result?;
@@ -167,6 +164,23 @@ pub(super) async fn serve_connection(
         }
     }
     Ok(())
+}
+
+async fn write_response(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    response: &[u8],
+    holds_capture_gate: bool,
+) -> std::io::Result<()> {
+    let write = async {
+        writer.write_all(response).await?;
+        writer.flush().await
+    };
+    if holds_capture_gate {
+        // A client that stopped reading cannot prevent captures or handover.
+        tokio::time::timeout(Duration::from_secs(1), write).await?
+    } else {
+        write.await
+    }
 }
 
 pub(super) fn attach_process_capture(
@@ -187,6 +201,7 @@ pub(super) fn attach_process_capture(
     let Some(pid) = client.and_then(|client| client.pid) else {
         return;
     };
+
     let capture = crate::process::capture_process_context(pid);
     if !capture.process_chain.is_empty() || capture.truncated {
         env.capture = Some(capture);
@@ -200,6 +215,13 @@ pub(super) async fn handle_request(
 ) -> Response {
     let id = req.id.clone();
     let params = req.params.unwrap_or(serde_json::Value::Null);
+    let is_flush = matches!(
+        req.method.as_str(),
+        method::SESSION_FLUSH | method::MANAGED_RUN_FLUSH
+    );
+    if is_flush && daemon.quiescing.load(Ordering::SeqCst) {
+        return draining_flush_response(id);
+    }
 
     macro_rules! parse {
         ($t:ty) => {
@@ -215,7 +237,7 @@ pub(super) async fn handle_request(
         };
     }
 
-    match req.method.as_str() {
+    let response = match req.method.as_str() {
         method::INITIALIZE => {
             let p = parse!(InitializeParams);
             if p.protocol_version != PROTOCOL_VERSION {
@@ -355,7 +377,35 @@ pub(super) async fn handle_request(
                 format!("unknown method: {other}"),
             ),
         ),
+    };
+    // A flush that raced shutdown may have observed actors being removed.
+    if is_flush && daemon.quiescing.load(Ordering::SeqCst) {
+        draining_flush_response(response.id)
+    } else {
+        response
     }
+}
+
+fn draining_flush_response(id: crate::wire::RequestId) -> Response {
+    Response::err(
+        id,
+        RpcError::new(
+            error_code::APP,
+            "daemon is draining; flush could not be completed",
+        ),
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unread_capture_response_times_out() {
+    let (mut writer, _reader) = tokio::io::duplex(1);
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        write_response(&mut writer, b"capture response", true),
+    )
+    .await;
+    assert!(matches!(result, Ok(Err(error)) if error.kind() == std::io::ErrorKind::TimedOut));
 }
 
 pub(super) fn client_may_shutdown(client: Option<&ClientInfo>, daemon_version: &str) -> bool {

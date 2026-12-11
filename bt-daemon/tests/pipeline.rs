@@ -1892,7 +1892,7 @@ async fn daemon_version_handover_only_moves_forward() {
 }
 
 #[tokio::test]
-async fn shutdown_drains_while_late_claude_capture_is_journaled_for_replacement() {
+async fn shutdown_drains_late_claude_capture_without_another_daemon() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let emitted = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (data_dir, socket, handle, _tmp) = start_gated_daemon(gate.clone(), emitted.clone()).await;
@@ -1934,22 +1934,45 @@ async fn shutdown_drains_while_late_claude_capture_is_journaled_for_replacement(
 
     let mut late = envelope("late-claude", "SessionStart", 2);
     late.source = "claude-code".into();
+    late.managed_run_id = Some("late-managed-run".into());
     late.payload = serde_json::json!({
         "session_id": late.session_id,
         "hook_event_name": "SessionStart",
         "source": "startup",
     });
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        forward_envelope(&late, &socket, &dummy_host(), true),
-    )
+    let mut prompt = late.clone();
+    prompt.event = "UserPromptSubmit".into();
+    prompt.ts_ms += 1;
+    prompt.payload = serde_json::json!({"prompt": "final turn"});
+    let mut end = late.clone();
+    end.event = "SessionEnd".into();
+    end.ts_ms += 2;
+    end.payload = serde_json::json!({"reason": "exit"});
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for event in [&late, &prompt, &end] {
+            forward_envelope(event, &socket, &dummy_host(), true)
+                .await
+                .unwrap();
+        }
+    })
     .await
-    .expect("late Claude capture waited for the sink")
-    .unwrap();
-    assert_eq!(
-        journal_store::accepted(&data_dir, &late.source, &late.session_id),
-        1
-    );
+    .expect("late Claude capture waited for the sink");
+    let pending = journal_store::pending(&data_dir, &late.source, &late.session_id);
+    let events: Vec<_> = pending
+        .iter()
+        .map(|event| event["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["SessionStart", "UserPromptSubmit", "SessionEnd"]);
+    for error in [
+        flush_session(&late.session_id, &socket, 500)
+            .await
+            .unwrap_err(),
+        flush_managed_run("late-managed-run", &socket, 500)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("daemon is draining"));
+    }
     assert!(!handle.is_finished(), "the old daemon is still draining");
     gate.notify_one();
     tokio::time::timeout(Duration::from_secs(5), handle)
@@ -1960,14 +1983,16 @@ async fn shutdown_drains_while_late_claude_capture_is_journaled_for_replacement(
         emitted.load(std::sync::atomic::Ordering::Relaxed) > 0,
         "shutdown must deliver captured output before the daemon exits"
     );
-    let replacement = start_daemon_at(data_dir.clone(), socket.clone()).await;
-    shutdown(&socket).await;
-    replacement.await.unwrap();
-    assert_eq!(
-        journal_store::checkpoint(&data_dir, &late.source, &late.session_id)
-            .expect("replacement did not translate the captured event")["source"],
-        late.source,
+    let journal = Inspector::session(&data_dir, &late.source, &late.session_id).unwrap();
+    assert!(
+        journal.events().is_empty(),
+        "shutdown left untranslated events"
     );
+    let tail = journal.published_tail();
+    assert!(tail > 0, "the late Claude session must publish spans");
+    let heads = journal.heads();
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].position, tail, "shutdown left undelivered spans");
 }
 
 #[cfg(feature = "cli")]

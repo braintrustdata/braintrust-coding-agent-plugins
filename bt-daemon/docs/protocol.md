@@ -127,11 +127,12 @@ include `warning: "credentials"` or `warning: "delivery"` if the daemon already
 knows of a failure on that hook's session and route. The warning is advisory.
 The daemon still acknowledges durable capture and does not wait for delivery.
 
-During version handover, the draining daemon still acknowledges durable capture.
-The replacement processes those events from session storage. If the daemon
-returns `{ "accepted": false }` while closing the endpoint, the client connects
-to the replacement and retries the same envelope. Capture adapters must use
-requests because a JSON-RPC notification has no acknowledgement.
+During version handover, the draining daemon still acknowledges durable capture
+and processes late captures before releasing the endpoint. Session and managed
+run flushes return an application error during the drain. If the daemon returns
+`{ "accepted": false }` while closing the endpoint, the client connects to the
+replacement and retries the same envelope. Capture adapters must use requests
+because a JSON-RPC notification has no acknowledgement.
 
 ### `session.flush` (request)
 
