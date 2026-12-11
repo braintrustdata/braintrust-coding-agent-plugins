@@ -134,8 +134,8 @@ impl Daemon {
         only: Option<&DeliveryKey>,
         quiesced: bool,
     ) {
-        // Shutdown already owns the exclusive gate. Ordinary polling must not
-        // append after that final drain begins.
+        // Ordinary polls join the capture fence. Shutdown performs its own
+        // final poll after all earlier polls and queued captures have settled.
         let _gate = if quiesced {
             None
         } else {
@@ -186,7 +186,7 @@ impl Daemon {
                 if through.is_none() || through == previous {
                     continue;
                 }
-                if let Err(error) = self.journal_and_enqueue(env).await {
+                if let Err(error) = self.journal_capture(env, false).await {
                     tracing::warn!(session_id = %key.session_id, %error, "Claude transcript observation failed");
                 }
             }

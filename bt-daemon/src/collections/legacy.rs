@@ -88,8 +88,8 @@ pub(crate) async fn import_all(data_dir: &Path) {
             tracing::warn!(%error, path = %path.display(), "legacy journal migration is held");
         }
     }
-    // Leave no empty legacy directory behind.
-    let _ = tokio::fs::remove_dir(journal_dir(data_dir)).await;
+    // Keep the directory while capture can probe paths beneath it. Windows
+    // can deny those probes while an open directory listing delays deletion.
 }
 
 /// A pre-qualification journal holds every source observed for one native

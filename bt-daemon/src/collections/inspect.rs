@@ -62,6 +62,19 @@ pub fn session_path(data_dir: &Path, source: &str, session_id: &str) -> PathBuf 
     super::session::session_path(data_dir, source, session_id)
 }
 
+/// Persist a capture without notifying the ingress worker.
+pub async fn record_undispatched_event(
+    data_dir: &Path,
+    event: &crate::wire::Envelope,
+) -> anyhow::Result<()> {
+    let storage = super::SessionStorage::open(data_dir, &event.source, &event.session_id).await?;
+    anyhow::ensure!(
+        storage.append(event, None).await?.is_some(),
+        "event already captured"
+    );
+    Ok(())
+}
+
 /// A separate connection to a session database, independent of the daemon's.
 pub struct Inspector(Connection);
 
