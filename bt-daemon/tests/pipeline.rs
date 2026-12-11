@@ -1892,7 +1892,7 @@ async fn daemon_version_handover_only_moves_forward() {
 }
 
 #[tokio::test]
-async fn shutdown_acknowledges_then_drains_and_retries_late_capture_on_replacement() {
+async fn shutdown_drains_while_late_claude_capture_is_journaled_for_replacement() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let emitted = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (data_dir, socket, handle, _tmp) = start_gated_daemon(gate.clone(), emitted.clone()).await;
@@ -1932,23 +1932,25 @@ async fn shutdown_acknowledges_then_drains_and_retries_late_capture_on_replaceme
         "daemon exited before its sink drained"
     );
 
-    let late_socket = socket.clone();
-    let mut late_event = tokio::spawn(async move {
-        forward_envelope(
-            &envelope("drained-shutdown", "PostToolUse", 2),
-            &late_socket,
-            &dummy_host(),
-            true,
-        )
-        .await
+    let mut late = envelope("late-claude", "SessionStart", 2);
+    late.source = "claude-code".into();
+    late.payload = serde_json::json!({
+        "session_id": late.session_id,
+        "hook_event_name": "SessionStart",
+        "source": "startup",
     });
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut late_event)
-            .await
-            .is_err(),
-        "late capture must remain pending while the sink blocks handover"
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        forward_envelope(&late, &socket, &dummy_host(), true),
+    )
+    .await
+    .expect("late Claude capture waited for the sink")
+    .unwrap();
+    assert_eq!(
+        journal_store::accepted(&data_dir, &late.source, &late.session_id),
+        1
     );
+    assert!(!handle.is_finished(), "the old daemon is still draining");
     gate.notify_one();
     tokio::time::timeout(Duration::from_secs(5), handle)
         .await
@@ -1959,13 +1961,12 @@ async fn shutdown_acknowledges_then_drains_and_retries_late_capture_on_replaceme
         "shutdown must deliver captured output before the daemon exits"
     );
     let replacement = start_daemon_at(data_dir.clone(), socket.clone()).await;
-    late_event.await.unwrap().unwrap();
     shutdown(&socket).await;
     replacement.await.unwrap();
     assert_eq!(
-        journal_store::accepted(&data_dir, "debug", "drained-shutdown"),
-        2,
-        "replacement did not durably process the retried event"
+        journal_store::checkpoint(&data_dir, &late.source, &late.session_id)
+            .expect("replacement did not translate the captured event")["source"],
+        late.source,
     );
 }
 

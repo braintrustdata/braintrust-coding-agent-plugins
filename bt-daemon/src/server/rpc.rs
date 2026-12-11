@@ -54,6 +54,7 @@ pub(super) async fn serve_connection(
         }
         let mut shutdown_after_response = false;
         let mut stop_after_response = false;
+        let _capture_guard;
         let response = match Message::from_line(&line) {
             Ok(Message::Request(req)) => {
                 let request_id = req.id.clone();
@@ -63,6 +64,11 @@ pub(super) async fn serve_connection(
                     method,
                     "request received"
                 );
+                _capture_guard = if method == method::EVENT_LOG {
+                    Some(daemon.capture_gate.read().await)
+                } else {
+                    None
+                };
                 let response = handle_request(&daemon, req, &mut client).await;
                 stop_after_response = method == method::EVENT_LOG
                     && (response.error.is_some()
@@ -105,6 +111,7 @@ pub(super) async fn serve_connection(
                     if let Some(params) = note.params {
                         match serde_json::from_value::<Envelope>(params) {
                             Ok(mut env) => {
+                                let _capture_guard = daemon.capture_gate.read().await;
                                 attach_process_capture(&daemon, &mut env, client.as_ref());
                                 match daemon.capture_event(env).await {
                                     Ok(true) => {}
@@ -144,11 +151,9 @@ pub(super) async fn serve_connection(
                 write_half.flush().await
             }
             .await;
-            if shutdown_after_response {
-                // Keep accepting connections during the drain so late hooks
-                // receive a handover response and retry with the replacement.
+            if shutdown_after_response && daemon.begin_quiesce() {
+                // Keep accepting durable captures while the pipeline drains.
                 // The shutdown acknowledgement itself must not wait for it.
-                daemon.begin_quiesce();
                 let draining = daemon.clone();
                 tokio::spawn(async move {
                     drain_all(&draining).await;

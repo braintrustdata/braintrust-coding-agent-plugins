@@ -127,10 +127,11 @@ include `warning: "credentials"` or `warning: "delivery"` if the daemon already
 knows of a failure on that hook's session and route. The warning is advisory.
 The daemon still acknowledges durable capture and does not wait for delivery.
 
-During version handover, the draining daemon returns `{ "accepted": false }`.
-The client waits for the replacement daemon, initializes a new connection, and
-retries the same envelope. Capture adapters must use requests because a JSON-RPC
-notification has no acknowledgement and therefore cannot make this retry safe.
+During version handover, the draining daemon still acknowledges durable capture.
+The replacement processes those events from session storage. If the daemon
+returns `{ "accepted": false }` while closing the endpoint, the client connects
+to the replacement and retries the same envelope. Capture adapters must use
+requests because a JSON-RPC notification has no acknowledgement.
 
 ### `session.flush` (request)
 
@@ -428,9 +429,10 @@ part of the envelope or journal schema.
   re-emitted rows. This matters because the idle exit above requires *every*
   session to be quiet, which for a continuously active user never happens.
 - **Version handover.** `initialize` compares versions. Older clients use a
-  newer compatible daemon. A newer client sends `daemon.shutdown`; the old
-  daemon quiesces and drains before acknowledging, then the client spawns its
-  daemon. In-flight session state resumes from session storage. This makes
+  newer compatible daemon. A newer hook client captures its event before
+  requesting `daemon.shutdown`. The old daemon acknowledges shutdown and
+  drains in the background. Once it exits, the client can start the replacement,
+  which recovers pending events and delivery work from session storage. This makes
   upgrades monotonic instead of allowing mixed-version clients to repeatedly
   replace each other.
 

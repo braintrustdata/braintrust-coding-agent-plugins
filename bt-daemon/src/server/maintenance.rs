@@ -290,6 +290,7 @@ pub(super) fn spawn_idle_watchdog(daemon: Arc<Daemon>, idle_timeout: Duration) {
             if idle_for >= idle_timeout
                 && daemon.total_queued() == 0
                 && !daemon.correlation.has_any_active_tools()
+                && daemon.begin_quiesce()
             {
                 tracing::info!("idle for {:?}; shutting down", idle_for);
                 daemon.trigger_shutdown();
@@ -305,7 +306,9 @@ pub(super) async fn drain_all(daemon: &Arc<Daemon>) {
         return;
     }
     daemon.begin_quiesce();
-    let _capture_guard = daemon.capture_gate.write().await;
+    // Wait for captures that could still enqueue, then let later hooks
+    // append directly to their journals while the old pipeline drains.
+    drop(daemon.capture_gate.write().await);
     // Captures already acknowledged may still be waiting to register their
     // transcript paths in ingress. Observe only after those have dispatched.
     daemon.settle_ingress().await;
@@ -355,7 +358,6 @@ pub(super) async fn drain_all(daemon: &Arc<Daemon>) {
     }
     daemon.sessions.lock().clear();
     daemon.translations.lock().clear();
-    daemon.open_storage.lock().clear();
     daemon.source_inputs.lock().clear();
     let (reply, done) = oneshot::channel();
     if daemon
@@ -857,6 +859,15 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_observes_transcript_registered_by_queued_capture() {
+        shutdown_observes_queued_transcript(false).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_leaves_late_hook_and_final_transcript_poll_for_recovery() {
+        shutdown_observes_queued_transcript(true).await;
+    }
+
+    async fn shutdown_observes_queued_transcript(late_hook: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let transcript = tmp.path().join("transcript.jsonl");
         tokio::fs::write(&transcript, b"{}\n").await.unwrap();
@@ -874,24 +885,38 @@ mod tests {
             tokio::task::yield_now().await;
         }
         tokio::task::yield_now().await;
+        if late_hook {
+            let mut resumed = env.clone();
+            resumed.event = "SessionStart".into();
+            resumed.payload = serde_json::json!({"source": "resume"});
+            assert!(daemon.capture_event(resumed).await.unwrap());
+        }
         drain_capture_buffer(&daemon).await.unwrap();
         ready.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), shutdown)
             .await
             .unwrap()
             .unwrap();
-        let identity = daemon
+        let storage = daemon
             .storage_for(&env.source, &env.session_id)
             .await
-            .unwrap()
-            .identity()
-            .await
-            .unwrap()
             .unwrap();
+        let identity = storage.identity().await.unwrap().unwrap();
         assert!(
             identity.event == "TranscriptUpdate",
             "late transcript must be journaled before shutdown"
         );
+        if late_hook {
+            let status = storage.status().await.unwrap();
+            let mut unread = storage.read(status.translated_through, status.event_tail);
+            let mut events = Vec::new();
+            while let Some(entry) = unread.try_next().await.unwrap() {
+                if let EventRecord::Event(env) = entry.record {
+                    events.push(env.event);
+                }
+            }
+            assert_eq!(events, ["SessionStart", "TranscriptUpdate"]);
+        }
     }
 
     #[tokio::test]

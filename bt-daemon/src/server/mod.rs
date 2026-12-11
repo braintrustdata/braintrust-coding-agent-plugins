@@ -144,8 +144,8 @@ pub struct Daemon {
     capture_buffer: Mutex<CaptureBuffer>,
     started: Instant,
     last_activity: Mutex<Instant>,
-    /// Prevents a shutdown drain from racing capture that has passed the
-    /// quiescing check but has not yet appended and queued its event.
+    /// Fences live ingress at the start of drain and waits for durable capture
+    /// acknowledgements before releasing the endpoint to a replacement.
     capture_gate: tokio::sync::RwLock<()>,
     quiescing: AtomicBool,
     drained: tokio::sync::Mutex<bool>,
@@ -238,8 +238,8 @@ impl Daemon {
         self.shutdown.notify_waiters();
     }
 
-    fn begin_quiesce(&self) {
-        self.quiescing.store(true, Ordering::SeqCst);
+    fn begin_quiesce(&self) -> bool {
+        !self.quiescing.swap(true, Ordering::SeqCst)
     }
 }
 
@@ -328,6 +328,10 @@ pub async fn run(args: ServeArgs, opts: ServeOptions) -> anyhow::Result<()> {
         tracing::error!(%error, "startup recovery task failed");
     }
     drain_all(&daemon).await;
+    {
+        let _capture_guard = daemon.capture_gate.write().await;
+        daemon.open_storage.lock().clear();
+    }
     transport::cleanup(&socket);
     #[cfg(unix)]
     if let Err(error) = fs2::FileExt::unlock(&ownership) {

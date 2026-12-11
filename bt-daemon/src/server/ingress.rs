@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 pub(super) struct CaptureBuffer {
     pub(super) events: VecDeque<PendingEvent>,
     pub(super) evicted: HashMap<(String, String), EvictedRange>,
+    deferred_sessions: HashSet<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -344,9 +345,9 @@ pub(super) fn is_session_start(source: &str, event: &str) -> bool {
 }
 
 impl Daemon {
+    /// The RPC connection holds the capture gate through acknowledgement.
     pub(super) async fn capture_event(&self, mut env: Envelope) -> Result<bool, String> {
-        let _capture_guard = self.capture_gate.read().await;
-        if self.quiescing.load(Ordering::SeqCst) {
+        if self.shutting_down.load(Ordering::SeqCst) {
             return Ok(false);
         }
         env.source = self
@@ -357,13 +358,14 @@ impl Daemon {
         self.touch();
         let lock = self.session_lock(&env.source, &env.session_id);
         let _guard = lock.lock().await;
+        let defer = self.quiescing.load(Ordering::SeqCst);
         hydrate_transcript_reference(&self.data_dir, &mut env).await;
-        self.journal_and_enqueue(env).await
+        self.journal_capture(env, defer).await
     }
 
-    /// Caller holds the source-session capture lock; frozen observations enter
-    /// the same durable queue as hooks without reacquiring that lock.
-    pub(super) async fn journal_and_enqueue(&self, env: Envelope) -> Result<bool, String> {
+    /// Caller holds the source-session capture lock. During drain, a late hook
+    /// and any following transcript observations stay in the journal for recovery.
+    pub(super) async fn journal_capture(&self, env: Envelope, defer: bool) -> Result<bool, String> {
         let events = self
             .storage_for(&env.source, &env.session_id)
             .await
@@ -376,14 +378,27 @@ impl Daemon {
             // Already captured: acknowledge without delivering it twice.
             return Ok(true);
         };
-        let (replay_through, journal_through) = (appended.before, appended.through);
-        let event = PendingEvent {
-            env,
-            replay_through,
-            journal_through,
-            settings_through: None,
-        };
-        self.capture_buffer.lock().push(event);
+        {
+            let mut buffer = self.capture_buffer.lock();
+            if self.quiescing.load(Ordering::SeqCst) {
+                let key = (env.source.clone(), env.session_id.clone());
+                if defer {
+                    buffer.deferred_sessions.insert(key);
+                    return Ok(true);
+                }
+                // The final transcript poll can append after a late hook. It
+                // must leave that same journal suffix for recovery as well.
+                if buffer.deferred_sessions.contains(&key) {
+                    return Ok(true);
+                }
+            }
+            buffer.push(PendingEvent {
+                env,
+                replay_through: appended.before,
+                journal_through: appended.through,
+                settings_through: None,
+            });
+        }
         match self.ingress_tx.try_send(IngressMsg::Wake) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
