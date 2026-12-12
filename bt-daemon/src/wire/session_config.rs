@@ -24,7 +24,13 @@ impl SessionConfig {
     /// the full destination components for object routing and propagation.
     pub fn attached_span_ids(&self) -> (Option<String>, Option<String>) {
         if let Some(TraceDestination::ParentSpan { components }) = &self.destination {
-            return (components.span_id.clone(), components.root_span_id.clone());
+            return (
+                components.span_id.as_ref().map(|id| id.as_str().to_owned()),
+                components
+                    .root_span_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned()),
+            );
         }
         (None, None)
     }

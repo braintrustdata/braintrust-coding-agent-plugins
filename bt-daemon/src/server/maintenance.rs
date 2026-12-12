@@ -959,7 +959,10 @@ mod tests {
             &crate::ids::session_namespace("opencode", "parent"),
             "tool:parent:tool",
         );
-        assert_eq!(components.span_id.as_deref(), Some(tool_id.as_str()));
+        assert_eq!(
+            components.span_id.as_ref().map(|id| id.as_str()),
+            Some(tool_id.as_str())
+        );
         drain_all(&daemon).await;
     }
 

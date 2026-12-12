@@ -57,33 +57,34 @@ impl std::error::Error for Failure {
 
 impl Failure {
     fn classify(cause: anyhow::Error) -> Self {
-        let cause = if let Some(error) = cause.downcast_ref::<HttpError>() {
-            anyhow::Error::new(braintrust_sdk_rust::BraintrustError::Api {
-                status: error.status.as_u16(),
-                message: error.to_string(),
-            })
-        } else {
-            cause
-        };
+        use braintrust_sdk_rust::BraintrustError;
+
         let sdk_error = cause
             .chain()
-            .find_map(|error| error.downcast_ref::<braintrust_sdk_rust::BraintrustError>());
-        let retry = match sdk_error {
-            Some(braintrust_sdk_rust::BraintrustError::Api { status: 401, .. }) => {
-                RetryCondition::Credentials
-            }
-            Some(braintrust_sdk_rust::BraintrustError::Api {
-                status: 403 | 404, ..
-            }) => RetryCondition::Configuration { recheck: true },
-            Some(braintrust_sdk_rust::BraintrustError::Api {
-                status: 408 | 429 | 500..=599,
-                ..
-            })
-            | Some(braintrust_sdk_rust::BraintrustError::Http(_))
-            | Some(braintrust_sdk_rust::BraintrustError::Network(_))
-            | Some(braintrust_sdk_rust::BraintrustError::ChannelClosed)
-            | None => RetryCondition::Transient,
-            Some(_) => RetryCondition::Configuration { recheck: false },
+            .find_map(|error| error.downcast_ref::<BraintrustError>());
+        // Delivery rejections carry the API status. Attachment uploads fail
+        // with the API client's HTTP error, which carries the same status.
+        let status = match sdk_error {
+            Some(BraintrustError::Api { status, .. }) => Some(*status),
+            _ => cause
+                .chain()
+                .find_map(|error| error.downcast_ref::<HttpError>())
+                .map(|error| error.status.as_u16()),
+        };
+        let retry = match (status, sdk_error) {
+            (Some(401), _) => RetryCondition::Credentials,
+            (Some(403 | 404), _) => RetryCondition::Configuration { recheck: true },
+            (Some(408 | 429 | 500..=599), _)
+            | (
+                _,
+                Some(
+                    BraintrustError::Http(_)
+                    | BraintrustError::Network(_)
+                    | BraintrustError::ChannelClosed,
+                ),
+            )
+            | (None, None) => RetryCondition::Transient,
+            _ => RetryCondition::Configuration { recheck: false },
         };
         Self { cause, retry }
     }

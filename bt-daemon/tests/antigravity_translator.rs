@@ -126,8 +126,8 @@ fn attached_antigravity_root_merge_preserves_external_identity() {
     let registry = Registry::default_agents();
     let mut translator = registry.create("antigravity", "conversation-1");
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "conversation-1".into(),
         config: Some(
