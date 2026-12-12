@@ -1301,8 +1301,8 @@ fn grok_late_update_completes_an_evicted_tool_without_reinserting_it() {
 #[test]
 fn grok_attached_session_merges_keep_the_external_parent() {
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     let attached = SessionCtx {
         session_id: "grok-session".into(),
         config: Some(

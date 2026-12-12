@@ -550,8 +550,8 @@ fn pi_additional_metadata_reaches_roots_without_overriding_session_fields() {
     let registry = Registry::default_agents();
     let mut translator = registry.create("pi", "pi-session");
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
         config: Some(

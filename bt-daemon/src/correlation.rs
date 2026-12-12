@@ -238,7 +238,7 @@ impl CorrelationRegistry {
                 continue;
             };
             tools.insert(
-                span_id,
+                span_id.into(),
                 ActiveTool {
                     components: snapshot.components,
                     route: snapshot.route,
@@ -277,7 +277,11 @@ impl CorrelationRegistry {
                 continue;
             }
             if let Some(span) = state.session_spans.get_mut(key) {
-                if row.span_id == span.components.span_id.as_deref().unwrap_or_default()
+                if span
+                    .components
+                    .span_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == row.span_id)
                     && !(matches!(op, SpanOp::Merge(_)) && is_rename_only(row))
                 {
                     // Terminal root merges close the session as a possible
@@ -303,15 +307,17 @@ impl CorrelationRegistry {
                 && is_session_span
                 && !state.session_spans.contains_key(key)
             {
-                state.session_spans.insert(
-                    key.to_string(),
-                    ActiveTool {
-                        components: span_components(config, row),
-                        route: route.clone(),
-                        active: true,
-                    },
-                );
-                changed = true;
+                if let Some(components) = span_components(config, row) {
+                    state.session_spans.insert(
+                        key.to_string(),
+                        ActiveTool {
+                            components,
+                            route: route.clone(),
+                            active: true,
+                        },
+                    );
+                    changed = true;
+                }
             }
             if row.end_ms.is_some() {
                 if let Some(tools) = state.active_tools.get_mut(key) {
@@ -327,7 +333,9 @@ impl CorrelationRegistry {
             if !matches!(op, SpanOp::Insert(_)) {
                 continue;
             }
-            let components = span_components(config, row);
+            let Some(components) = span_components(config, row) else {
+                continue;
+            };
             state
                 .active_tools
                 .entry(key.to_string())
@@ -631,12 +639,14 @@ fn to_link(tool: &ActiveTool) -> ParentLink {
     ParentLink { route }
 }
 
-fn span_components(config: &SessionConfig, row: &SpanRow) -> SpanComponents {
+/// The exported reference a child session uses to attach below `row`. `None`
+/// when the row's ids are not valid SDK ids, so it cannot be a parent.
+fn span_components(config: &SessionConfig, row: &SpanRow) -> Option<SpanComponents> {
     let mut object_type = SpanObjectType::ProjectLogs;
     let mut object_id = None;
     let mut compute_object_metadata_args = None;
     let mut propagated_event = None;
-    let mut effective_root = row.root_span_id.clone();
+    let mut effective_root = None;
     match config.destination.as_ref() {
         Some(TraceDestination::ProjectLogs {
             project_id,
@@ -661,22 +671,31 @@ fn span_components(config: &SessionConfig, row: &SpanRow) -> SpanComponents {
             object_id = components.object_id.clone();
             compute_object_metadata_args = components.compute_object_metadata_args.clone();
             propagated_event = components.propagated_event.clone();
-            if let Some(root) = &components.root_span_id {
-                effective_root = root.clone();
-            }
+            effective_root = components.root_span_id.clone();
         }
         None => {}
     }
-    SpanComponents {
-        object_type,
-        object_id,
-        compute_object_metadata_args,
-        row_id: Some(row.span_id.clone()),
-        span_id: Some(row.span_id.clone()),
-        root_span_id: Some(effective_root),
-        span_parents: (!row.parent_span_ids.is_empty()).then(|| row.parent_span_ids.clone()),
-        propagated_event,
-    }
+    let mut components = SpanComponents::new(object_type);
+    components.object_id = object_id;
+    components.compute_object_metadata_args = compute_object_metadata_args;
+    components.row_id = Some(row.span_id.parse().ok()?);
+    components.span_id = Some(row.span_id.parse().ok()?);
+    components.root_span_id = Some(match effective_root {
+        Some(root) => root,
+        None => row.root_span_id.parse().ok()?,
+    });
+    components.span_parents = if row.parent_span_ids.is_empty() {
+        None
+    } else {
+        Some(
+            row.parent_span_ids
+                .iter()
+                .map(|id| id.parse().ok())
+                .collect::<Option<_>>()?,
+        )
+    };
+    components.propagated_event = propagated_event;
+    Some(components)
 }
 
 /// Whether a merge only renames its span, as session-title updates do.
@@ -800,7 +819,7 @@ mod tests {
         let Some(TraceDestination::ParentSpan { components }) = link.route.destination else {
             panic!("missing parent destination");
         };
-        components.span_id.unwrap()
+        components.span_id.unwrap().into()
     }
 
     #[test]
@@ -886,7 +905,7 @@ mod tests {
                 matches!(
                     &route.destination,
                     Some(TraceDestination::ParentSpan { components })
-                        if components.span_id.as_deref() == Some("tool")
+                        if components.span_id.as_ref().map(|id| id.as_str()) == Some("tool")
                 )
                 .then(|| route.clone())
             }),

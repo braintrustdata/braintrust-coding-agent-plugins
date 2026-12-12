@@ -130,16 +130,19 @@ fn import_parent_components(args: &ImportArgs) -> anyhow::Result<Option<SpanComp
         _ => None,
     };
 
-    let components = SpanComponents {
-        object_type: object_type.into(),
-        object_id,
-        compute_object_metadata_args,
-        row_id: None,
-        span_id: Some(span_id.to_string()),
-        root_span_id: Some(root_span_id.to_string()),
-        span_parents: None,
-        propagated_event: None,
-    };
+    let mut components = SpanComponents::new(object_type.into());
+    components.object_id = object_id;
+    components.compute_object_metadata_args = compute_object_metadata_args;
+    components.span_id = Some(
+        span_id
+            .parse()
+            .map_err(|error| anyhow::anyhow!("invalid --parent-span-id: {error}"))?,
+    );
+    components.root_span_id = Some(
+        root_span_id
+            .parse()
+            .map_err(|error| anyhow::anyhow!("invalid --parent-root-span-id: {error}"))?,
+    );
     components
         .to_parent_span_info()
         .map_err(|error| anyhow::anyhow!("invalid parent identifiers: {error}"))?;
@@ -846,8 +849,14 @@ mod tests {
 
         let components = import_parent_components(&args).unwrap().unwrap();
         assert_eq!(components.object_type, SpanObjectType::ProjectLogs);
-        assert_eq!(components.span_id.as_deref(), Some("span-1"));
-        assert_eq!(components.root_span_id.as_deref(), Some("root-1"));
+        assert_eq!(
+            components.span_id.as_ref().map(|id| id.as_str()),
+            Some("span-1")
+        );
+        assert_eq!(
+            components.root_span_id.as_ref().map(|id| id.as_str()),
+            Some("root-1")
+        );
         assert_eq!(
             components
                 .compute_object_metadata_args

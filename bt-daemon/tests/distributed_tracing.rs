@@ -465,8 +465,14 @@ async fn mixed_recursive_hierarchy_survives_a_restart_at_every_spawn_boundary() 
                 _ => None,
             })
             .unwrap_or_else(|| panic!("durable recursive level {level}: child not attached"));
-        assert_eq!(components.span_id.as_deref(), Some(tool.span_id.as_str()));
-        assert_eq!(components.root_span_id.as_deref(), Some(root_id.as_str()));
+        assert_eq!(
+            components.span_id.as_ref().map(|id| id.as_str()),
+            Some(tool.span_id.as_str())
+        );
+        assert_eq!(
+            components.root_span_id.as_ref().map(|id| id.as_str()),
+            Some(root_id.as_str())
+        );
     }
 }
 
@@ -740,8 +746,14 @@ async fn mixed_agents_link_recursively_through_every_generation() {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("recursive level {level}: child not attached"));
-        assert_eq!(components.span_id.as_deref(), Some(tool.span_id.as_str()));
-        assert_eq!(components.root_span_id.as_deref(), Some(root_id.as_str()));
+        assert_eq!(
+            components.span_id.as_ref().map(|id| id.as_str()),
+            Some(tool.span_id.as_str())
+        );
+        assert_eq!(
+            components.root_span_id.as_ref().map(|id| id.as_str()),
+            Some(root_id.as_str())
+        );
     }
 
     shutdown_daemon(&socket).await.unwrap();
@@ -1026,7 +1038,7 @@ async fn session_fallback_survives_daemon_restart() {
         .iter()
         .any(|config| match &config.destination {
             Some(TraceDestination::ParentSpan { components }) =>
-                components.span_id.as_deref() == Some(root.span_id.as_str()),
+                components.span_id.as_ref().map(|id| id.as_str()) == Some(root.span_id.as_str()),
             _ => false,
         }));
 
@@ -3196,8 +3208,8 @@ fn test_host() -> HostInfo {
 fn external_parent() -> TraceDestination {
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
     components.object_id = Some("external-project".into());
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     TraceDestination::ParentSpan { components }
 }
 
@@ -3338,12 +3350,12 @@ fn assert_pair_linked(
     });
     let attached = attached.unwrap_or_else(|| panic!("{label}: child sink was never attached"));
     assert_eq!(
-        attached.span_id.as_deref(),
+        attached.span_id.as_ref().map(|id| id.as_str()),
         Some(parent_tool.span_id.as_str()),
         "{label}: sink attachment chose a different parent"
     );
     assert_eq!(
-        attached.root_span_id.as_deref(),
+        attached.root_span_id.as_ref().map(|id| id.as_str()),
         Some(parent_root.root_span_id.as_str()),
         "{label}: sink attachment chose a different trace root"
     );
