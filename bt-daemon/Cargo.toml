@@ -25,7 +25,7 @@ expect_used = "deny"
 
 [dependencies]
 # Keep this pinned exactly, matching the dependency policy used by `bt`.
-braintrust-sdk-rust = { git = "https://github.com/braintrustdata/braintrust-sdk-rust", rev = "12e809bbc4d9fb251c5ccd58254f4b03fbfe93b1" }
+braintrust-sdk-rust = { git = "https://github.com/braintrustdata/braintrust-sdk-rust", rev = "949e3a85633b0dfc1397879e16dd4d109908b8af" }
 base64 = "0.22"
 mime_guess = "2"
 notify = "8.2"
