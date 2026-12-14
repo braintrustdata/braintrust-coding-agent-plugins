@@ -570,8 +570,8 @@ async fn attached_trace_children_keep_the_external_root() {
     let mut config = session_config(&base);
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
     components.object_id = Some("proj-parent".into());
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     config.destination = Some(TraceDestination::ParentSpan { components });
     sink.configure(&config);
     sink.emit(&[SpanOp::Insert(row(
@@ -606,8 +606,8 @@ async fn exported_parent_preserves_object_root_and_propagated_event() {
     let mut config = session_config(&base);
     let mut components = SpanComponents::new(SpanObjectType::Experiment);
     components.object_id = Some("exp-parent".into());
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     components.propagated_event = Some(serde_json::Map::from_iter([(
         "tenant".into(),
         json!("acme"),
@@ -666,8 +666,8 @@ async fn legacy_merge_preserves_origin_without_losing_attached_context() {
     let mut config = session_config(&base);
     let mut components = SpanComponents::new(SpanObjectType::Experiment);
     components.object_id = Some("exp-parent".into());
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     components.propagated_event = Some(serde_json::Map::from_iter([
         ("tenant".into(), json!("acme")),
         (
@@ -753,10 +753,18 @@ async fn braintrust_sink_delivers_spans_to_collector() {
         .find(|row| row["span_id"] == "rootspan1")
         .unwrap();
     assert_eq!(root["span_attributes"]["name"], "codex: sess-1");
+    // Deterministic translator ids are the row, span and trace identity, so
+    // journal replay rewrites the same rows in the same trace.
+    assert_eq!(root["id"], "rootspan1");
+    assert_eq!(root["root_span_id"], "rootspan1");
+    assert!(root.get("span_parents").is_none_or(Value::is_null));
+    assert_eq!(root["span_attributes"]["type"], "task");
     let tool = rows
         .iter()
         .find(|row| row["span_id"] == "toolspan1")
         .unwrap();
+    assert_eq!(tool["id"], "toolspan1");
+    assert_eq!(tool["span_attributes"]["type"], "tool");
     assert_eq!(tool["root_span_id"], "rootspan1");
     assert_eq!(tool["span_parents"], json!(["rootspan1"]));
     assert_eq!(tool["input"], json!({"command": "ls"}));

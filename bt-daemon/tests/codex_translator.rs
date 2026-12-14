@@ -915,8 +915,8 @@ fn codex_attached_root_uses_the_external_trace_root() {
     let mut translator = Registry::default_agents().create("codex", "attached");
     let mut ctx = configured_ctx("attached", json!({}));
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     ctx.config.as_mut().unwrap().destination = Some(TraceDestination::ParentSpan { components });
 
     let rows = reduce(
@@ -2209,8 +2209,8 @@ fn codex_root_source_merge_after_stop_keeps_external_parent() {
     write_transcript(&transcript);
     let path = transcript.to_str().unwrap();
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "attached-session".into(),
         config: Some(SessionConfig {

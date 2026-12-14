@@ -496,8 +496,8 @@ fn opencode_additional_metadata_reaches_roots_without_overriding_session_fields(
     let registry = Registry::default_agents();
     let mut translator = registry.create("opencode", "root-session");
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "root-session".into(),
         config: Some(
@@ -915,8 +915,8 @@ fn opencode_idle_root_merge_keeps_external_parent() {
     let registry = Registry::default_agents();
     let mut translator = registry.create("opencode", "root-session");
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "root-session".into(),
         config: Some(
@@ -2011,8 +2011,8 @@ fn opencode_v2_ignores_malformed_unknown_cancelled_and_replayed_events() {
 fn opencode_v2_routes_resumed_nested_sessions_under_external_parent() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "root-session".into(),
         config: Some(
