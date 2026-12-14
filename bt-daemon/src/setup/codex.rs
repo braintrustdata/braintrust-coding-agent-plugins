@@ -85,7 +85,16 @@ fn list_plugins(runner: &mut dyn CommandRunner) -> anyhow::Result<InstalledPlugi
 
 impl Setup for Codex {
     fn enable(&self, runner: &mut dyn CommandRunner) -> anyhow::Result<()> {
-        MARKETPLACE.reconcile(runner)?;
+        // Codex can replace a stale local registration directly. Listing first
+        // fails when that registration points to a missing marketplace.
+        runner.run(
+            "codex",
+            &["plugin", "marketplace", "add", MARKETPLACE_SOURCE],
+        )?;
+        runner.run(
+            "codex",
+            &["plugin", "marketplace", "upgrade", MARKETPLACE_NAME],
+        )?;
         // Adding is idempotent and reconciles the installed cache to the refreshed
         // marketplace snapshot.
         runner.run("codex", &["plugin", "add", PLUGIN])
@@ -124,60 +133,24 @@ mod tests {
     use crate::setup::common::test_support::FakeRunner;
 
     #[test]
-    fn installs_from_the_published_marketplace_when_missing() {
-        let mut runner = FakeRunner::new([serde_json::json!({"marketplaces": []})]);
+    fn installs_or_replaces_the_marketplace_without_listing_it() {
+        let mut runner = FakeRunner::new([]);
 
         Codex.enable(&mut runner).unwrap();
 
-        assert!(
-            runner.called("codex plugin marketplace add braintrustdata/braintrust-codex-plugin")
+        assert_eq!(
+            runner.calls,
+            [
+                "codex plugin marketplace add braintrustdata/braintrust-codex-plugin",
+                "codex plugin marketplace upgrade braintrust-codex-plugins",
+                "codex plugin add trace-codex@braintrust-codex-plugins",
+            ]
         );
-        assert!(runner.called("codex plugin add trace-codex@braintrust-codex-plugins"));
-    }
-
-    #[test]
-    fn refreshes_the_published_marketplace_and_plugin() {
-        let mut runner = FakeRunner::new([serde_json::json!({
-            "marketplaces": [{
-                "name": MARKETPLACE_NAME,
-                "marketplaceSource": {
-                    "sourceType": "github",
-                    "source": MARKETPLACE_SOURCE
-                }
-            }]
-        })]);
-
-        Codex.enable(&mut runner).unwrap();
-
-        assert!(runner.called("codex plugin marketplace upgrade braintrust-codex-plugins"));
-        assert!(runner.called("codex plugin add trace-codex@braintrust-codex-plugins"));
-        assert!(!runner.called("codex plugin marketplace remove braintrust-codex-plugins"));
-    }
-
-    #[test]
-    fn replaces_a_same_name_local_marketplace() {
-        let mut runner = FakeRunner::new([serde_json::json!({
-            "marketplaces": [{
-                "name": MARKETPLACE_NAME,
-                "marketplaceSource": {"sourceType": "local", "source": "/tmp/stale"}
-            }]
-        })]);
-
-        Codex.enable(&mut runner).unwrap();
-
-        assert!(runner.called("codex plugin marketplace remove braintrust-codex-plugins"));
-        assert!(
-            runner.called("codex plugin marketplace add braintrustdata/braintrust-codex-plugin")
-        );
-        assert!(runner.called("codex plugin add trace-codex@braintrust-codex-plugins"));
     }
 
     #[test]
     fn update_repairs_a_missing_plugin() {
-        let mut runner = FakeRunner::new([
-            serde_json::json!({"installed": []}),
-            serde_json::json!({"marketplaces": []}),
-        ]);
+        let mut runner = FakeRunner::new([serde_json::json!({"installed": []})]);
 
         Codex.update(&mut runner).unwrap();
 
