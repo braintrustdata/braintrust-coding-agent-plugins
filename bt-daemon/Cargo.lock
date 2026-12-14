@@ -272,7 +272,7 @@ dependencies = [
 [[package]]
 name = "braintrust-api-client"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/braintrustdata/braintrust-sdk-rust?rev=82c4c26e6394e08ffaf839fdc2816c512c4fb1dc#82c4c26e6394e08ffaf839fdc2816c512c4fb1dc"
+source = "git+https://github.com/braintrustdata/braintrust-sdk-rust?rev=f1ffb98673b95ac59a748a45b22e1ba2ddfebbeb#f1ffb98673b95ac59a748a45b22e1ba2ddfebbeb"
 dependencies = [
  "anyhow",
  "backoff",
@@ -298,7 +298,7 @@ dependencies = [
 [[package]]
 name = "braintrust-sdk-rust"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/braintrustdata/braintrust-sdk-rust?rev=82c4c26e6394e08ffaf839fdc2816c512c4fb1dc#82c4c26e6394e08ffaf839fdc2816c512c4fb1dc"
+source = "git+https://github.com/braintrustdata/braintrust-sdk-rust?rev=f1ffb98673b95ac59a748a45b22e1ba2ddfebbeb#f1ffb98673b95ac59a748a45b22e1ba2ddfebbeb"
 dependencies = [
  "anyhow",
  "async-trait",
