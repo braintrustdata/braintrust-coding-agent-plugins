@@ -8,6 +8,7 @@
 
 use async_trait::async_trait;
 use braintrust_sdk_rust::{SpanComponents, SpanObjectType};
+use bt_daemon::storage_inspect::record_undispatched_event;
 use bt_daemon::wire::{AuthSelection, BackendAuth, Envelope, SessionRoute, TraceDestination};
 use bt_daemon::{
     flush_session, forward_envelope, run_serve, run_status, shutdown_daemon, source_journal_path,
@@ -559,6 +560,7 @@ async fn newer_capture_replays_unacknowledged_root_with_its_journaled_plugin_ver
     let tmp = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(tmp.path(), &server, "bt1").await;
     let session = "unacknowledged-history";
+    daemon.flush(session).await;
     let birth = event(
         session,
         "claude-code",
@@ -567,13 +569,11 @@ async fn newer_capture_replays_unacknowledged_root_with_its_journaled_plugin_ver
         Some("native1"),
         1_000,
     );
-    // Seed the capture-before-dispatch crash window after startup recovery has
-    // finished. The newer live event, not startup, must trigger history replay.
-    let journal = source_journal_path(&tmp.path().join("data"), "claude-code", session);
-    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
-    let mut raw = serde_json::to_vec(&birth.redacted()).unwrap();
-    raw.push(b'\n');
-    std::fs::write(journal, raw).unwrap();
+    // A newer live event must replay the durable history left by an earlier
+    // capture that never entered the ingress queue.
+    record_undispatched_event(&tmp.path().join("data"), &birth)
+        .await
+        .unwrap();
     daemon
         .send(&event(
             session,

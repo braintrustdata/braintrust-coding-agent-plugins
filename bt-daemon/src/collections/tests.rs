@@ -147,6 +147,18 @@ async fn legacy_import_keeps_byte_positions_expands_pi_history_and_deletes_the_f
 }
 
 #[tokio::test]
+async fn migrate_legacy_journals_without_removing_the_directory_used_by_capture() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = source_journal_path(temp.path(), "debug", "session");
+    let bytes =
+        line(&json!({"source":"debug","session_id":"session","event":"e","ts_ms":1,"payload":{}}));
+    write_legacy(&path, &bytes).await;
+    assert_eq!(SessionStorage::all(temp.path()).await.unwrap().len(), 1);
+    assert!(!path.exists(), "migration must remove the imported file");
+    assert!(path.parent().unwrap().is_dir());
+}
+
+#[tokio::test]
 async fn an_unreadable_legacy_journal_is_retained_until_it_can_be_imported() {
     let temp = tempfile::tempdir().unwrap();
     let path = source_journal_path(temp.path(), "debug", "session");

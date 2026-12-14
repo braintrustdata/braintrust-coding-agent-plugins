@@ -10,11 +10,12 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(super) struct CaptureBuffer {
     pub(super) events: VecDeque<PendingEvent>,
-    pub(super) evicted: HashMap<(String, String), EvictedRange>,
+    pub(super) evicted: HashMap<(String, String), CaptureRange>,
+    pub(super) deferred: HashMap<(String, String), CaptureRange>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct EvictedRange {
+pub(super) struct CaptureRange {
     pub(super) from: u64,
     pub(super) through: u64,
 }
@@ -26,7 +27,7 @@ impl CaptureBuffer {
                 self.evicted
                     .entry((oldest.env.source.clone(), oldest.env.session_id.clone()))
                     .and_modify(|range| range.through = range.through.max(oldest.journal_through))
-                    .or_insert(EvictedRange {
+                    .or_insert(CaptureRange {
                         from: oldest.replay_through,
                         through: oldest.journal_through,
                     });
@@ -37,7 +38,7 @@ impl CaptureBuffer {
 }
 
 pub(super) enum CaptureWork {
-    Evicted(HashMap<(String, String), EvictedRange>),
+    Evicted(HashMap<(String, String), CaptureRange>),
     Event(Box<PendingEvent>),
     Finished,
 }
@@ -58,7 +59,7 @@ impl Daemon {
 pub(super) async fn drain_capture_buffer(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
     loop {
         match daemon.next_capture_work() {
-            CaptureWork::Evicted(bounds) => replay_evicted(daemon, &bounds).await?,
+            CaptureWork::Evicted(bounds) => replay_capture_ranges(daemon, &bounds).await?,
             CaptureWork::Event(event) => {
                 daemon
                     .source_input_for(&event.env.source, &event.env.session_id)
@@ -76,11 +77,11 @@ pub(super) async fn drain_capture_buffer(daemon: &Arc<Daemon>) -> anyhow::Result
     }
 }
 
-/// Read frozen evicted ranges in source order, merging by event timestamp as
+/// Read frozen capture ranges in source order, merging by event timestamp as
 /// startup recovery does. Rebuild decoder context before each range.
-pub(super) async fn replay_evicted(
+pub(super) async fn replay_capture_ranges(
     daemon: &Arc<Daemon>,
-    bounds: &HashMap<(String, String), EvictedRange>,
+    bounds: &HashMap<(String, String), CaptureRange>,
 ) -> anyhow::Result<()> {
     let mut ready = Vec::new();
     for ((source, session_id), range) in bounds {
@@ -89,7 +90,7 @@ pub(super) async fn replay_evicted(
             .await?
             .read(range.from, range.through);
         if let Some((timestamp, event)) =
-            next_evicted_event(daemon, &mut reader, range.through).await?
+            next_captured_event(daemon, &mut reader, range.through).await?
         {
             ready.push((timestamp, event, reader, range.through));
         }
@@ -102,14 +103,14 @@ pub(super) async fn replay_evicted(
     {
         let (_, event, mut reader, through) = ready.swap_remove(index);
         dispatch_ingress_event(daemon, event).await;
-        if let Some((timestamp, event)) = next_evicted_event(daemon, &mut reader, through).await? {
+        if let Some((timestamp, event)) = next_captured_event(daemon, &mut reader, through).await? {
             ready.push((timestamp, event, reader, through));
         }
     }
     Ok(())
 }
 
-async fn next_evicted_event(
+async fn next_captured_event(
     daemon: &Daemon,
     reader: &mut crate::collections::EventReader,
     through: u64,
@@ -344,9 +345,9 @@ pub(super) fn is_session_start(source: &str, event: &str) -> bool {
 }
 
 impl Daemon {
+    /// The RPC connection holds the capture gate through acknowledgement.
     pub(super) async fn capture_event(&self, mut env: Envelope) -> Result<bool, String> {
-        let _capture_guard = self.capture_gate.read().await;
-        if self.quiescing.load(Ordering::SeqCst) {
+        if self.shutting_down.load(Ordering::SeqCst) {
             return Ok(false);
         }
         env.source = self
@@ -357,13 +358,15 @@ impl Daemon {
         self.touch();
         let lock = self.session_lock(&env.source, &env.session_id);
         let _guard = lock.lock().await;
+        let defer = self.quiescing.load(Ordering::SeqCst);
         hydrate_transcript_reference(&self.data_dir, &mut env).await;
-        self.journal_and_enqueue(env).await
+        self.journal_capture(env, defer).await
     }
 
-    /// Caller holds the source-session capture lock; frozen observations enter
-    /// the same durable queue as hooks without reacquiring that lock.
-    pub(super) async fn journal_and_enqueue(&self, env: Envelope) -> Result<bool, String> {
+    /// Caller holds the source-session capture lock. During drain, a late hook
+    /// and any following transcript observations stay in the journal until
+    /// the daemon can dispatch them in the next drain pass.
+    pub(super) async fn journal_capture(&self, env: Envelope, defer: bool) -> Result<bool, String> {
         let events = self
             .storage_for(&env.source, &env.session_id)
             .await
@@ -376,14 +379,31 @@ impl Daemon {
             // Already captured: acknowledge without delivering it twice.
             return Ok(true);
         };
-        let (replay_through, journal_through) = (appended.before, appended.through);
-        let event = PendingEvent {
-            env,
-            replay_through,
-            journal_through,
-            settings_through: None,
-        };
-        self.capture_buffer.lock().push(event);
+        {
+            let mut buffer = self.capture_buffer.lock();
+            if self.quiescing.load(Ordering::SeqCst) {
+                let key = (env.source.clone(), env.session_id.clone());
+                // The final transcript poll can append after a late hook. It
+                // must leave that same journal suffix for the next pass.
+                if defer || buffer.deferred.contains_key(&key) {
+                    buffer
+                        .deferred
+                        .entry(key)
+                        .and_modify(|range| range.through = appended.through)
+                        .or_insert(CaptureRange {
+                            from: appended.before,
+                            through: appended.through,
+                        });
+                    return Ok(true);
+                }
+            }
+            buffer.push(PendingEvent {
+                env,
+                replay_through: appended.before,
+                journal_through: appended.through,
+                settings_through: None,
+            });
+        }
         match self.ingress_tx.try_send(IngressMsg::Wake) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
