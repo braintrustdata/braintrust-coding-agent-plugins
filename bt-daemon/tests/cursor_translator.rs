@@ -432,8 +432,8 @@ fn synthetic_denial_and_missing_tool_end_preserve_native_outcome() {
 fn synthetic_attached_session_preserves_external_identity_across_all_merges() {
     let mut h = Harness::new("test-session");
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     h.ctx.config = Some(
         SessionRoute {
             destination: Some(TraceDestination::ParentSpan { components }),

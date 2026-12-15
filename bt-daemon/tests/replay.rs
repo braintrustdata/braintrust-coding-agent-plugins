@@ -358,15 +358,12 @@ async fn attached_import_summary_reports_the_effective_parent_root() {
             org_id: None,
         },
         destination: Some(TraceDestination::ParentSpan {
-            components: SpanComponents {
-                object_type: SpanObjectType::ProjectLogs,
-                object_id: Some("project-id".into()),
-                compute_object_metadata_args: None,
-                row_id: None,
-                span_id: Some("0123456789abcdef".into()),
-                root_span_id: Some(parent_root.into()),
-                span_parents: None,
-                propagated_event: None,
+            components: {
+                let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
+                components.object_id = Some("project-id".into());
+                components.span_id = Some("0123456789abcdef".parse().unwrap());
+                components.root_span_id = Some(parent_root.parse().unwrap());
+                components
             },
         }),
         flush_mode: FlushMode::FireAndForget,

@@ -1378,23 +1378,23 @@ async fn opencode_v2_subagent_is_nested() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // The model can title the parent before its first upload. Find the
+    // session root by its trace identity, which survives title updates.
+    let is_root = |row: &Value| row["span_id"].is_string() && row["span_id"] == row["root_span_id"];
     let rows = world
         .wait_for_trace_rows_matching(|rows| {
-            rows.iter()
-                .any(|row| row["span_attributes"]["name"] == "OpenCode")
+            rows.iter().any(is_root)
                 && rows
                     .iter()
                     .any(|row| row["metadata"]["is_subagent"] == true)
         })
         .await;
-    let root = rows
-        .iter()
-        .find(|r| r["span_attributes"]["name"] == "OpenCode")
-        .expect("root span");
+    let root = rows.iter().find(|row| is_root(row)).expect("root span");
     let child = rows
         .iter()
         .find(|r| r["metadata"]["is_subagent"] == true)
         .expect("child session span");
+    assert_ne!(child["span_id"], root["span_id"]);
     assert_eq!(child["root_span_id"], root["root_span_id"]);
     assert!(child["span_parents"]
         .as_array()

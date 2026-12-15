@@ -622,8 +622,8 @@ async fn attached_provisional_root_keeps_birth_snapshot_until_work_after_restart
     std::fs::write(&transcript, format!("{metadata}\n")).unwrap();
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
     components.object_id = Some("proj-1".into());
-    components.span_id = Some("external-parent".into());
-    components.root_span_id = Some("external-root".into());
+    components.span_id = Some("external-parent".parse().unwrap());
+    components.root_span_id = Some("external-root".parse().unwrap());
     let mut birth = event(
         session,
         "codex",

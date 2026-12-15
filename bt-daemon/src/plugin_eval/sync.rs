@@ -223,19 +223,13 @@ async fn import_run_trace(
     root_span_id: &str,
     transcript: &PathBuf,
 ) -> anyhow::Result<()> {
+    let mut components = SpanComponents::new(SpanObjectType::Experiment);
+    components.object_id = Some(experiment_id.to_owned());
+    components.row_id = Some(root_span_id.parse()?);
+    components.span_id = Some(root_span_id.parse()?);
+    components.root_span_id = Some(root_span_id.parse()?);
     let mut import = target.import.clone();
-    import.route.destination = Some(TraceDestination::ParentSpan {
-        components: SpanComponents {
-            object_type: SpanObjectType::Experiment,
-            object_id: Some(experiment_id.to_owned()),
-            compute_object_metadata_args: None,
-            row_id: Some(root_span_id.to_owned()),
-            span_id: Some(root_span_id.to_owned()),
-            root_span_id: Some(root_span_id.to_owned()),
-            span_parents: None,
-            propagated_event: None,
-        },
-    });
+    import.route.destination = Some(TraceDestination::ParentSpan { components });
     import_transcripts(
         std::slice::from_ref(transcript),
         target.transcript_source,
