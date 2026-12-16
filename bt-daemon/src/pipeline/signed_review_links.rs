@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::sync::LazyLock;
 
 static RETRIGGER_URL: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
-    Regex::new(r#"(?i:https://app\.greptile\.com)/api/retrigger\?[^\s<>"'\x60)\]}]+"#)
+    Regex::new(r#"(?i:https://app\.greptile\.com)/api/retrigger\?[^\s<>"'\x60)\]}\\]+"#)
 });
 
 /// Keep Greptile's review action URL out of prompts and model input history.
@@ -63,6 +63,21 @@ mod tests {
                 "https://app.greptile.com/reviews/123",
                 "https://app.greptile.com.example.test/api/retrigger?id=123&sig=fake"
             ])
+        );
+    }
+
+    #[test]
+    fn keeps_json_encoded_tool_arguments_valid() {
+        let args = json!({
+            "command": r#"Read "https://app.greptile.com/api/retrigger?id=123&sig=fake" and continue"#
+        });
+        let mut input = json!({"function": {"arguments": args.to_string()}});
+        redact(&mut input).unwrap();
+        let args: Value =
+            serde_json::from_str(input["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            args["command"],
+            r#"Read "[redacted Greptile review link]" and continue"#
         );
     }
 }
