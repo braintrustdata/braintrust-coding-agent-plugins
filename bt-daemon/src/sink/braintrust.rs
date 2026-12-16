@@ -245,6 +245,15 @@ impl BraintrustSink {
         }
         if let Some(start) = row.start_ms {
             builder = builder.start_time(ms_to_secs(start));
+            // "created" is the date used in logs queries, independently of
+            // the metrics used to compute elapsed time. Zero also appears in
+            // legacy transcripts as a sentinel for an unknown start.
+            if let Some(created) = (start > 0)
+                .then(|| chrono::DateTime::from_timestamp_millis(start))
+                .flatten()
+            {
+                builder = builder.created_at(created);
+            }
         }
         self.open.insert(row.span_id.clone(), builder.build());
         Ok(())
@@ -839,6 +848,81 @@ mod tests {
     use crate::translate::OriginSnapshot;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn transcript_session_and_model_usage_keep_their_historical_dates() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/logs3"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let mut sink =
+            BraintrustSinkFactory::new(BraintrustSinkConfig::default()).create_sink("codex");
+        sink.configure(&SessionConfig {
+            auth: crate::wire::BackendAuth {
+                token: "sk-test".into(),
+                api_url: Some(server.uri()),
+                app_url: Some(server.uri()),
+                org_id: Some("org-test".into()),
+                ..Default::default()
+            },
+            destination: Some(TraceDestination::ProjectLogs {
+                project_id: Some("proj-test".into()),
+                project_name: None,
+            }),
+            flush_mode: Default::default(),
+            additional_metadata: None,
+            tags: Default::default(),
+            span_plugins: Vec::new(),
+        });
+
+        let session_start = 1_704_153_599_000;
+        sink.emit(&[
+            SpanOp::Insert(SpanRow {
+                span_id: "root".into(),
+                root_span_id: "root".into(),
+                start_ms: Some(session_start),
+                ..Default::default()
+            }),
+            SpanOp::Insert(SpanRow {
+                span_id: "request".into(),
+                root_span_id: "root".into(),
+                parent_span_ids: vec!["root".into()],
+                span_type: SpanType::Llm,
+                start_ms: Some(session_start + 1000),
+                end_ms: Some(session_start + 2000),
+                metrics: Some(json!({"completion_tokens": 8})),
+                ..Default::default()
+            }),
+        ])
+        .await
+        .unwrap();
+        sink.flush().await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let rows = requests
+            .iter()
+            .filter(|request| request.url.path() == "/logs3")
+            .flat_map(|request| {
+                serde_json::from_slice::<Value>(&request.body).unwrap()["rows"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        let session = rows.iter().find(|row| row["id"] == "root").unwrap();
+        assert_eq!(session["created"], "2024-01-01T23:59:59Z");
+        let model = rows.iter().find(|row| row["id"] == "request").unwrap();
+        assert_eq!(model["created"], "2024-01-02T00:00:00Z");
+        assert_eq!(model["metrics"]["completion_tokens"].as_f64(), Some(8.0));
+    }
 
     #[tokio::test]
     async fn flush_reports_a_merge_rejected_before_the_flush() {
