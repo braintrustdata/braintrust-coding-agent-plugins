@@ -486,30 +486,26 @@ fn codex_promptless_reply_links_to_interrupted_request() {
 
 #[test]
 fn codex_promptless_handoff_reply_uses_interrupted_history() {
-    for (has_coverage, latest_status, new_prompt, expected) in [
+    let delta = Some("delta_since_target_last_seen");
+    let full = Some("full_thread_summary");
+    let last_request = Some("Most recent historical request");
+    for (strategy, latest_status, new_prompt, expected) in [
+        (delta, "interrupted", None, last_request),
+        (full, "interrupted", None, last_request),
+        (delta, "completed", None, None),
         (
-            true,
-            "interrupted",
-            None,
-            Some("Most recent historical request"),
-        ),
-        (true, "completed", None, None),
-        (
-            true,
+            delta,
             "interrupted",
             Some("A new request"),
             Some("A new request"),
         ),
-        (false, "interrupted", None, None),
+        (None, "interrupted", None, None),
     ] {
         let mut records = Vec::new();
-        if has_coverage {
+        if let Some(strategy) = strategy {
             records.push((
                 "response_item",
-                codex_user_message(
-                    "Context handoff (delta_since_target_last_seen):
-Example coverage.",
-                ),
+                codex_user_message(&format!("Context handoff ({strategy}):\nExample coverage.")),
             ));
         }
         for (item, status, prompt) in [

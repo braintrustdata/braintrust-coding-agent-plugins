@@ -200,7 +200,9 @@ impl Scope {
         if self.kind != ScopeKind::Main || !self.open_turns.is_empty() {
             return;
         }
-        if text.starts_with("Context handoff (delta_since_target_last_seen):\n") {
+        if text.starts_with("Context handoff (delta_since_target_last_seen):\n")
+            || text.starts_with("Context handoff (full_thread_summary):\n")
+        {
             self.pending_continuation = Some(TurnContinuation::Handoff { prompt_text: None });
         } else if let Some((header, body)) = text.split_once('\n').filter(|(header, _)| {
             header.starts_with("[Historical user; user_message; ") && header.ends_with(']')
