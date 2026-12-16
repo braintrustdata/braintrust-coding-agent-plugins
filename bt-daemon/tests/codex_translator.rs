@@ -431,6 +431,151 @@ fn codex_turn_aborted_closes_open_work_as_interrupted() {
 }
 
 #[test]
+fn codex_promptless_reply_links_to_interrupted_request() {
+    for (model, new_prompt) in [
+        ("test-model", None),
+        ("replacement-model", None),
+        ("test-model", Some("A new request")),
+    ] {
+        let mut records = vec![
+            (
+                "event_msg",
+                json!({"type":"task_started","turn_id":"original"}),
+            ),
+            (
+                "turn_context",
+                json!({"turn_id":"original","model":"test-model"}),
+            ),
+            (
+                "response_item",
+                codex_user_message("The interrupted request"),
+            ),
+            (
+                "event_msg",
+                json!({"type":"turn_aborted","turn_id":"original","reason":"interrupted"}),
+            ),
+            (
+                "event_msg",
+                json!({"type":"task_started","turn_id":"resumed"}),
+            ),
+            ("turn_context", json!({"turn_id":"resumed","model":model})),
+        ];
+        if let Some(prompt) = new_prompt {
+            records.push(("response_item", codex_user_message(prompt)));
+        }
+        records.extend([
+            ("event_msg", json!({"type":"task_complete","turn_id":"resumed","last_agent_message":"A reply"})),
+            ("event_msg", json!({"type":"task_started","turn_id":"unrelated"})),
+            ("event_msg", json!({"type":"task_complete","turn_id":"unrelated","last_agent_message":"Another reply"})),
+        ]);
+        let rows = replay_codex_request_records(records);
+        let original = find(&rows, SpanType::Task, "turn: original");
+        let resumed = find(&rows, SpanType::Task, "turn: resumed");
+        assert_eq!(resumed.output, Some(json!("A reply")));
+        assert_eq!(
+            resumed.input,
+            Some(json!(new_prompt.unwrap_or("The interrupted request")))
+        );
+        assert_eq!(
+            resumed.metadata.as_ref().unwrap()["resumed_from_turn_span_id"],
+            new_prompt.map_or_else(|| json!(original.span_id), |_| Value::Null)
+        );
+        assert_eq!(find(&rows, SpanType::Task, "turn: unrelated").input, None);
+    }
+}
+
+#[test]
+fn codex_promptless_handoff_reply_uses_interrupted_history() {
+    for (has_coverage, latest_status, new_prompt, expected) in [
+        (
+            true,
+            "interrupted",
+            None,
+            Some("Most recent historical request"),
+        ),
+        (true, "completed", None, None),
+        (
+            true,
+            "interrupted",
+            Some("A new request"),
+            Some("A new request"),
+        ),
+        (false, "interrupted", None, None),
+    ] {
+        let mut records = Vec::new();
+        if has_coverage {
+            records.push((
+                "response_item",
+                codex_user_message(
+                    "Context handoff (delta_since_target_last_seen):
+Example coverage.",
+                ),
+            ));
+        }
+        for (item, status, prompt) in [
+            ("older", "interrupted", "An older request"),
+            ("latest", latest_status, "Most recent historical request"),
+        ] {
+            records.push((
+                "response_item",
+                codex_user_message(&format!("[Historical user; user_message; thread=source; run=run; provider-thread=prior-provider; item={item}; status=completed; run-status={status}]
+{prompt}")),
+            ));
+        }
+        records.push((
+            "event_msg",
+            json!({"type":"task_started","turn_id":"handoff"}),
+        ));
+        if let Some(prompt) = new_prompt {
+            records.push(("response_item", codex_user_message(prompt)));
+        }
+        records.push((
+            "event_msg",
+            json!({"type":"task_complete","turn_id":"handoff","last_agent_message":"A reply"}),
+        ));
+        let rows = replay_codex_request_records(records);
+        let handoff = find(&rows, SpanType::Task, "turn: handoff");
+        assert_eq!(handoff.input, expected.map(|prompt| json!(prompt)));
+        assert_eq!(handoff.output, Some(json!("A reply")));
+    }
+}
+
+fn codex_user_message(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    })
+}
+
+fn replay_codex_request_records(records: Vec<(&str, Value)>) -> HashMap<String, SpanRow> {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    append(
+        &transcript,
+        json!({"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"s"}}),
+    );
+    for (i, (kind, payload)) in records.into_iter().enumerate() {
+        append(
+            &transcript,
+            json!({"timestamp": format!("2026-01-01T00:00:{:02}Z", i + 1), "type": kind, "payload": payload}),
+        );
+    }
+    let mut translator = Registry::default_agents().create("codex", "s");
+    let ctx = SessionCtx {
+        session_id: "s".into(),
+        config: None,
+    };
+    let ops = translator
+        .handle(
+            &envelope("s", "SessionStart", transcript.to_str().unwrap(), json!({})),
+            &ctx,
+        )
+        .unwrap();
+    reduce(ops)
+}
+
+#[test]
 fn codex_root_preserves_canonical_source_across_lifecycle_events() {
     let tmp = tempfile::tempdir().unwrap();
 
