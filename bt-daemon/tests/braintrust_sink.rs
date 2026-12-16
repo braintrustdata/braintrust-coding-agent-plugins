@@ -56,6 +56,7 @@ fn row(
         span_type: ty,
         start_ms: Some(start),
         end_ms: end,
+        finished_without_end: false,
         input: None,
         output: None,
         metadata: None,

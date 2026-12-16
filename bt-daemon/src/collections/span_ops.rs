@@ -157,6 +157,7 @@ pub(crate) fn metadata_only(op: &SpanOp) -> SpanOp {
         span_type: row.span_type,
         start_ms: row.start_ms,
         end_ms: row.end_ms,
+        finished_without_end: row.finished_without_end,
         metadata: row.metadata.clone(),
         origin: row.origin.clone(),
         is_turn: row.is_turn,
