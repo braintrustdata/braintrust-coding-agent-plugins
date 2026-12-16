@@ -158,6 +158,8 @@ struct ClaudeTranslator {
     /// Hierarchy for enriching earlier turns when their native attachments arrive late.
     #[serde(default)]
     turn_identities: RecentMap<String, (String, String)>,
+    #[serde(default)]
+    turn_starts: RecentMap<String, i64>,
     user_turn_ends: RecentMap<String, i64>,
     #[serde(default)]
     activity_bounds: ActivityBounds,
@@ -244,6 +246,7 @@ impl ClaudeTranslator {
             agent_origins: RecentMap::default(),
             span_owners: RecentMap::default(),
             turn_identities: RecentMap::default(),
+            turn_starts: RecentMap::default(),
             user_turn_ends: RecentMap::default(),
             activity_bounds: ActivityBounds::default(),
             tool_seq: 0,
@@ -564,6 +567,7 @@ impl ClaudeTranslator {
         }));
         self.turn_identities
             .insert(id.clone(), (self.root_span_id.clone(), parent_id.clone()));
+        self.turn_starts.insert(id.clone(), event.ts_ms);
         self.span_owners.insert(id.clone(), owner);
         let turn_id = Arc::new(id.clone());
         if let Some(prompt_id) = event.payload.get("prompt_id").and_then(Value::as_str) {
@@ -1131,7 +1135,7 @@ impl ClaudeTranslator {
             return None;
         };
         if matches!(pending.history, PendingHistory::Main) {
-            self.observe_record_turns(&records, ops);
+            self.observe_record_turns(&records, &pending.parent, ops);
         }
         let history = match &mut pending.history {
             PendingHistory::Main => std::mem::take(&mut self.main_history),
@@ -1181,33 +1185,24 @@ impl ClaudeTranslator {
         self.requested_skills.clear();
         self.emitted_requests.clear();
         self.emitted_tools.clear();
-        self.prompt_turns = RecentMap::default();
         self.transcript_skill_commands = RecentMap::default();
         self.turn_skill_requests = RecentMap::default();
         self.pending_prompts.clear();
-        self.record_turns = RecentMap::default();
         self.request_turns = RecentMap::default();
         self.tool_turns = RecentMap::default();
+        // A resumed transcript can append descendants of older prompts.
+        // Keep their bounded identity maps, but reset the current transcript position.
         self.main_record_turn = None;
     }
 
     // Hooks carry prompt_id only after the first user input, and older Claude
     // versions omit it. Without it, match prompts in submission order, then
     // retain transcript identities so repeats cannot consume another turn.
-    fn user_record_turn(
-        &mut self,
-        record: &Value,
-        row: &TranscriptEnvelope,
-    ) -> Option<Arc<String>> {
-        let prompt_id = record.get("promptId").and_then(Value::as_str);
+    fn user_record_turn(&mut self, row: &TranscriptEnvelope) -> Option<Arc<String>> {
+        let prompt_id = row.prompt_id.as_deref();
         let mut owner = prompt_id
             .and_then(|id| self.prompt_turns.get(id))
-            .or_else(|| {
-                record
-                    .get("uuid")
-                    .and_then(Value::as_str)
-                    .and_then(|id| self.record_turns.get(id))
-            })
+            .or_else(|| row.uuid.as_ref().and_then(|id| self.record_turns.get(id)))
             .cloned();
         if let Some(index) = self.pending_prompts.iter().position(|pending| {
             if let Some(owner) = &owner {
@@ -1230,26 +1225,36 @@ impl ClaudeTranslator {
 
     // Hooks may precede their native records by an entire execution. Resolve
     // each user record before propagating its owner through record ancestry.
-    fn observe_record_turns(&mut self, records: &[Value], ops: &mut Vec<SpanOp>) {
+    fn observe_record_turns(&mut self, records: &[Value], parent: &str, ops: &mut Vec<SpanOp>) {
         for record in records {
-            let user_prompt = TranscriptEnvelope::deserialize(record)
-                .ok()
-                .filter(|row| row.is_user_prompt() && !row.queue_transcript_only);
-            if let Some(row) = &user_prompt {
-                self.main_record_turn = self.user_record_turn(record, row);
+            let Ok(row) = TranscriptEnvelope::deserialize(record) else {
+                continue;
+            };
+            let user_prompt = row.is_user_prompt() && !row.queue_transcript_only;
+            if user_prompt {
+                self.main_record_turn = self.user_record_turn(&row);
             }
-            let owner = if user_prompt.is_some() {
+            let owner = if user_prompt {
                 self.main_record_turn.clone()
             } else {
-                record
-                    .get("parentUuid")
-                    .and_then(Value::as_str)
+                row.uuid
+                    .as_ref()
                     .and_then(|id| self.record_turns.get(id))
+                    .or_else(|| {
+                        row.parent_uuid
+                            .as_ref()
+                            .and_then(|id| self.record_turns.get(id))
+                    })
+                    .or_else(|| {
+                        row.prompt_id
+                            .as_ref()
+                            .and_then(|id| self.prompt_turns.get(id))
+                    })
                     .cloned()
-                    .or_else(|| self.main_record_turn.clone())
+                    .or_else(|| self.unlinked_record_turn(&row, record, parent))
             };
             let Some(owner) = owner else { continue };
-            if let Some(row) = user_prompt {
+            if user_prompt {
                 if let Some(prompt_id) = &row.prompt_id {
                     if let Some((name, _)) = row.skill_command() {
                         self.transcript_skill_commands
@@ -1317,22 +1322,40 @@ impl ClaudeTranslator {
                 }
             }
 
-            if let Some(uuid) = record.get("uuid").and_then(Value::as_str) {
-                self.record_turns.insert(uuid.to_owned(), owner.clone());
-            }
             if let Some(request_id) = assistant_request_id(record) {
                 self.request_turns.insert(request_id, owner.clone());
-                if let Some(blocks) = record.pointer("/message/content").and_then(Value::as_array) {
-                    for block in blocks {
-                        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                            if let Some(id) = block.get("id").and_then(Value::as_str) {
-                                self.tool_turns.insert(id.to_owned(), owner.clone());
-                            }
-                        }
-                    }
+                for id in row.tool_use_ids() {
+                    self.tool_turns.insert(id.to_owned(), owner.clone());
                 }
             }
+            if let Some(uuid) = row.uuid {
+                self.record_turns.insert(uuid, owner);
+            }
         }
+    }
+
+    fn unlinked_record_turn(
+        &self,
+        row: &TranscriptEnvelope,
+        record: &Value,
+        parent: &str,
+    ) -> Option<Arc<String>> {
+        // An unresolved native link is evidence against using the latest turn.
+        if row.parent_uuid.is_some() || row.prompt_id.is_some() {
+            return None;
+        }
+        let timestamp = parse_timestamp_ms(record);
+        // Legacy transcripts may omit native links. A matched prompt supplies
+        // context unless the record predates that prompt. With no matched
+        // prompt, the hook's parent is usable only with a matching timestamp.
+        if let Some(turn) = &self.main_record_turn {
+            let start = self.turn_starts.get(turn.as_str());
+            return timestamp
+                .zip(start)
+                .is_none_or(|(timestamp, start)| timestamp >= *start)
+                .then(|| turn.clone());
+        }
+        (timestamp? >= *self.turn_starts.get(parent)?).then(|| Arc::new(parent.to_owned()))
     }
 
     fn emit_parsed(
@@ -1356,7 +1379,11 @@ impl ClaudeTranslator {
                 };
                 let mut row = call.into_row(
                     ids::span_id(&self.session_id, &span_key),
-                    self.root_span_id.clone(),
+                    self.turn_identities
+                        .get(parent)
+                        .map(|(root, _)| root)
+                        .unwrap_or(&self.root_span_id)
+                        .clone(),
                     parent.to_string(),
                 );
                 row.turn_span_id = self.owner_of(parent);
@@ -1383,18 +1410,22 @@ impl ClaudeTranslator {
                 )));
             } else {
                 let span_key = format!("tool:{}", tool.call_id);
-                let parent = if scope == "main" {
+                let (parent, root) = if scope == "main" {
                     self.tool_turns
                         .get(&tool.call_id)
-                        .map(|id| id.as_str())
-                        .unwrap_or(parent)
+                        .and_then(|id| {
+                            self.turn_identities
+                                .get(id.as_str())
+                                .map(|(root, _)| (id.as_str(), root))
+                        })
+                        .unwrap_or((&self.session_span_id, &self.root_span_id))
                 } else {
-                    parent
+                    (parent, &self.root_span_id)
                 };
                 let requested = self.skill_requests_for(parent);
                 let mut row = tool.into_row(
                     ids::span_id(&self.session_id, &span_key),
-                    self.root_span_id.clone(),
+                    root.clone(),
                     parent.to_string(),
                     requested,
                 );

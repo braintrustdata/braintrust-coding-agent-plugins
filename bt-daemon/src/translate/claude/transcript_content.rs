@@ -19,6 +19,8 @@ pub(super) struct TranscriptBlock {
     #[serde(rename = "type", default, skip_serializing_if = "Field::is_missing")]
     pub(super) kind: Field<String>,
     #[serde(default, skip_serializing_if = "Field::is_missing")]
+    pub(super) id: Field<String>,
+    #[serde(default, skip_serializing_if = "Field::is_missing")]
     pub(super) text: Field<String>,
     #[serde(flatten)]
     pub(super) result: TranscriptToolResult,

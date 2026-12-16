@@ -2824,6 +2824,83 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
 }
 
 #[test]
+fn claude_recovered_tools_keep_their_origin_across_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("main.jsonl");
+    let before_resume = [
+        json!({"type":"user","uuid":"user-a","promptId":"prompt-a","message":{"content":"first"}}),
+        json!({"type":"assistant","uuid":"answer-a","parentUuid":"user-a","message":{"id":"request-a","content":[{"type":"text","text":"first answer"}]}}),
+    ];
+    let after_resume = [
+        json!({"type":"user","uuid":"user-b","promptId":"prompt-b","message":{"content":"second"}}),
+        json!({"type":"assistant","uuid":"answer-b","parentUuid":"user-b","message":{"id":"request-b","content":[{"type":"tool_use","id":"current","name":"Read","input":{}}]}}),
+        json!({"type":"assistant","uuid":"late-a","parentUuid":"answer-a","message":{"id":"request-late-a","content":[{"type":"tool_use","id":"ancestry","name":"Read","input":{}}]}}),
+        json!({"type":"user","uuid":"result-a","parentUuid":"late-a","message":{"content":[{"type":"tool_result","tool_use_id":"ancestry","content":"file contents"}]}}),
+        json!({"type":"assistant","uuid":"late-prompt-a","promptId":"prompt-a","parentUuid":"unavailable","message":{"id":"request-late-prompt-a","content":[{"type":"tool_use","id":"prompt-id","name":"Read","input":{}}]}}),
+        json!({"type":"assistant","uuid":"unmapped","parentUuid":"not-recorded","message":{"id":"request-unmapped","content":[{"type":"tool_use","id":"unmapped","name":"Read","input":{}}]}}),
+        json!({"type":"assistant","timestamp":"1970-01-01T00:00:15Z","message":{"id":"request-legacy","content":[{"type":"tool_use","id":"legacy","name":"Read","input":{}}]}}),
+    ];
+    let contents = before_resume
+        .iter()
+        .chain(&after_resume)
+        .map(|record| format!("{record}\n"))
+        .collect::<String>();
+    let before_end: usize = before_resume
+        .iter()
+        .map(|row| row.to_string().len() + 1)
+        .sum();
+    std::fs::write(&path, &contents).unwrap();
+    let frozen = |through| {
+        json!({
+            "transcript_path": path,
+            "_bt_claude_transcript_mirrors": {
+                path.to_str().unwrap(): {"path":path,"mirror":path,"through":through}
+            }
+        })
+    };
+    let mut first = frozen(0);
+    first["prompt"] = json!("first");
+    first["prompt_id"] = json!("prompt-a");
+    let mut second = frozen(before_end);
+    second["prompt"] = json!("second");
+    second["prompt_id"] = json!("prompt-b");
+    let rows = replay_continuation_events(
+        vec![
+            ("UserPromptSubmit", 10_000, first),
+            ("Stop", 20_000, frozen(before_end)),
+            ("SessionEnd", 30_000, frozen(before_end)),
+            ("UserPromptSubmit", 40_000, second),
+            ("Stop", 50_000, frozen(contents.len())),
+        ],
+        false,
+    );
+
+    let first = rows.values().find(|row| row.name == "Turn 1").unwrap();
+    let second = rows.values().find(|row| row.name == "Turn 2").unwrap();
+    assert_ne!(first.root_span_id, second.root_span_id);
+    for (call, owner) in [
+        ("ancestry", first),
+        ("prompt-id", first),
+        ("current", second),
+    ] {
+        let tool = tool_span(&rows, call);
+        assert_eq!(tool.parent_span_ids, vec![owner.span_id.clone()], "{call}");
+        assert_eq!(tool.root_span_id, owner.root_span_id, "{call}");
+        assert_eq!(tool.turn_span_id.as_ref(), Some(&owner.span_id), "{call}");
+    }
+    assert_eq!(
+        tool_span(&rows, "ancestry").output,
+        Some(json!("file contents"))
+    );
+    for call in ["unmapped", "legacy"] {
+        let tool = tool_span(&rows, call);
+        assert_eq!(tool.parent_span_ids, vec![second.root_span_id.clone()]);
+        assert_eq!(tool.root_span_id, second.root_span_id);
+        assert_eq!(tool.turn_span_id, None);
+    }
+}
+
+#[test]
 fn claude_late_native_handback_records_belong_to_the_continuation() {
     let handback =
         "<task-notification><task-id>worker</task-id><summary>Done</summary></task-notification>";
