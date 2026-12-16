@@ -58,6 +58,11 @@ or `bt trace doctor <agent>` for configuration, authentication, and recent
 session diagnostics. Hook exit codes can be observed by the caller while the
 coding agent decides whether to continue its turn.
 
+Run `bt trace doctor` without an agent to inspect every agent with saved user
+tracing settings, including disabled or invalid settings. Shared project settings
+are included in each report but do not identify an agent on their own. If
+`BRAINTRUST_DAEMON_CONFIG` overrides the settings path, specify the agent.
+
 ## Project-scoped tracing
 
 Each developer installs the agent integration once. To trace only repositories

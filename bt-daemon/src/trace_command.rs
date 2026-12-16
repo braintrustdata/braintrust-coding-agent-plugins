@@ -62,9 +62,9 @@ pub struct StopArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct DoctorArgs {
-    /// Coding agent whose tracing configuration should be inspected.
+    /// Coding agent to inspect; omit to inspect all agents with saved settings.
     #[arg(value_enum)]
-    pub agent: DoctorAgent,
+    pub agent: Option<DoctorAgent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -421,11 +421,20 @@ mod tests {
             let cli = Cli::try_parse_from(["bt", "doctor", agent]).unwrap();
             assert!(matches!(
                 cli.trace.command,
-                TraceCommand::Doctor(DoctorArgs { agent }) if agent == expected
+                TraceCommand::Doctor(DoctorArgs { agent: Some(agent) }) if agent == expected
             ));
             assert_eq!(expected.identity().id, source);
             assert_eq!(expected.identity().display_name, display_name);
         }
+    }
+
+    #[test]
+    fn doctor_accepts_no_agent() {
+        let cli = Cli::try_parse_from(["bt", "doctor"]).unwrap();
+        assert!(matches!(
+            cli.trace.command,
+            TraceCommand::Doctor(DoctorArgs { agent: None })
+        ));
     }
 
     #[test]
