@@ -794,23 +794,92 @@ fn codex_stop_closes_turn_before_late_task_complete() {
         session_id: "s".into(),
         config: None,
     };
-    let mut ops = tr
-        .handle(
-            &envelope(
-                "s",
-                "Stop",
-                tpath,
-                json!({ "last_assistant_message": "done" }),
-            ),
-            &ctx,
-        )
-        .unwrap();
+    let mut stop = envelope(
+        "s",
+        "Stop",
+        tpath,
+        json!({ "last_assistant_message": "done" }),
+    );
+    stop.ts_ms = 1_767_225_604_000;
+    let mut ops = tr.handle(&stop, &ctx).unwrap();
     ops.extend(tr.flush(&ctx).unwrap());
     let rows = reduce(ops);
 
     let turn = find(&rows, SpanType::Task, "turn: t1");
-    assert_eq!(turn.end_ms, Some(0), "Stop hook closes the active turn");
+    assert_eq!(
+        turn.end_ms,
+        Some(stop.ts_ms),
+        "Stop hook closes the active turn"
+    );
     assert_eq!(turn.output, Some(json!("done")));
+}
+
+#[test]
+fn codex_stop_preserves_reply_when_end_precedes_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    append(
+        &transcript,
+        json!({ "timestamp": "2026-01-01T00:00:02Z", "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "t1" } }),
+    );
+    let mut stop = envelope(
+        "s",
+        "Stop",
+        transcript.to_str().unwrap(),
+        json!({ "last_assistant_message": "done" }),
+    );
+    stop.ts_ms = 1_767_225_601_999;
+    let mut translator = Registry::default_agents().create("codex", "s");
+    let ctx = SessionCtx {
+        session_id: "s".into(),
+        config: None,
+    };
+    let rows = reduce(translator.handle(&stop, &ctx).unwrap());
+    let turn = find(&rows, SpanType::Task, "turn: t1");
+    assert_eq!(turn.start_ms, Some(1_767_225_602_000));
+    assert_eq!(turn.end_ms, None);
+    assert_eq!(turn.output, Some(json!("done")));
+}
+
+fn write_transcript_with_unanswered_turn(path: &std::path::Path, thread_id: &str) {
+    for record in [
+        json!({ "timestamp": "2026-01-01T00:00:01Z", "type": "session_meta",
+                "payload": { "id": thread_id, "cwd": "/x/app" } }),
+        json!({ "timestamp": "2026-01-01T00:00:02Z", "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "answered" } }),
+        json!({ "timestamp": "2026-01-01T00:00:03Z", "type": "event_msg",
+                "payload": { "type": "task_complete", "turn_id": "answered",
+                             "last_agent_message": "done" } }),
+        json!({ "timestamp": "2026-01-01T00:00:04Z", "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "unanswered" } }),
+    ] {
+        append(path, record);
+    }
+}
+
+#[test]
+fn codex_finalize_omits_end_for_turn_started_after_last_reply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("rollout.jsonl");
+    write_transcript_with_unanswered_turn(&transcript, "s");
+    let mut translator = Registry::default_agents().create("codex", "s");
+    let ctx = SessionCtx {
+        session_id: "s".into(),
+        config: None,
+    };
+    let start = envelope("s", "SessionStart", transcript.to_str().unwrap(), json!({}));
+    let mut ops = translator.handle(&start, &ctx).unwrap();
+    ops.extend(translator.finalize(&ctx).unwrap());
+    let rows = reduce(ops);
+
+    assert_eq!(
+        find(&rows, SpanType::Task, "turn: answered").end_ms,
+        Some(1_767_225_603_000)
+    );
+    let unanswered = find(&rows, SpanType::Task, "turn: unanswered");
+    assert_eq!(unanswered.start_ms, Some(1_767_225_604_000));
+    assert_eq!(unanswered.end_ms, None);
 }
 
 #[test]
@@ -954,19 +1023,14 @@ fn late_task_complete_is_correlated_by_turn_id() {
     let mut ops = translator
         .handle(&envelope("s", "SessionStart", path, json!({})), &ctx)
         .unwrap();
-    ops.extend(
-        translator
-            .handle(
-                &envelope(
-                    "s",
-                    "Stop",
-                    path,
-                    json!({ "turn_id": "t1", "last_assistant_message": "one" }),
-                ),
-                &ctx,
-            )
-            .unwrap(),
+    let mut stop = envelope(
+        "s",
+        "Stop",
+        path,
+        json!({ "turn_id": "t1", "last_assistant_message": "one" }),
     );
+    stop.ts_ms = 1_767_225_602_500;
+    ops.extend(translator.handle(&stop, &ctx).unwrap());
 
     // t2 begins before Codex appends t1's delayed task_complete.
     append(
@@ -1577,18 +1641,14 @@ fn codex_compaction_relabels_turn_and_adds_compaction_llm() {
             .unwrap(),
     );
     // PostCompact closes the compaction turn and supplies the trigger.
-    ops.extend(
-        tr.handle(
-            &envelope(
-                "s",
-                "PostCompact",
-                tpath,
-                json!({ "turn_id": "t1", "trigger": "auto" }),
-            ),
-            &ctx,
-        )
-        .unwrap(),
+    let mut post_compact = envelope(
+        "s",
+        "PostCompact",
+        tpath,
+        json!({ "turn_id": "t1", "trigger": "auto" }),
     );
+    post_compact.ts_ms = 1_767_225_606_000;
+    ops.extend(tr.handle(&post_compact, &ctx).unwrap());
     assert_merges_preserve_insert_identity(&ops);
     // Compaction discovered only during catch-up opened as a turn, so its
     // synthetic llm span follows that turn's ownership.
@@ -2130,6 +2190,37 @@ fn codex_subagent_with_malformed_optional_type_nests_under_spawning_turn() {
     // subagent's llm is its own model, under its turn.
     let sub_llm = find(&rows, SpanType::Llm, "gpt-5.5-mini");
     assert_eq!(sub_llm.parent_span_ids, vec![sub_turn.span_id.clone()]);
+}
+
+#[test]
+fn codex_subagent_stop_omits_end_for_turn_started_after_last_reply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("subagent.jsonl");
+    write_transcript_with_unanswered_turn(&transcript, "a1");
+    let path = transcript.to_str().unwrap();
+    let mut translator = Registry::default_agents().create("codex", "s");
+    let ctx = SessionCtx {
+        session_id: "s".into(),
+        config: None,
+    };
+    let start = envelope("s", "SubagentStart", path, json!({ "agent_id": "a1" }));
+    let mut ops = translator.handle(&start, &ctx).unwrap();
+    let mut stop = envelope(
+        "s",
+        "SubagentStop",
+        path,
+        json!({ "agent_id": "a1", "agent_transcript_path": path }),
+    );
+    stop.ts_ms = 1_767_225_605_000;
+    ops.extend(translator.handle(&stop, &ctx).unwrap());
+    let rows = reduce(ops);
+
+    let subagent = find(&rows, SpanType::Task, "subagent: a1");
+    assert_eq!(subagent.end_ms, Some(1_767_225_603_000));
+    let unanswered = find(&rows, SpanType::Task, "turn: unanswered");
+    assert_eq!(unanswered.parent_span_ids, vec![subagent.span_id.clone()]);
+    assert_eq!(unanswered.start_ms, Some(1_767_225_604_000));
+    assert_eq!(unanswered.end_ms, None);
 }
 
 #[test]
