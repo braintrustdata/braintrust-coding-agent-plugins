@@ -461,8 +461,8 @@ fn daemon_warnings(
     warnings
 }
 
-async fn doctor_output(host: &TraceHostContext, args: DoctorArgs) -> DoctorCommandOutput {
-    let source = args.agent.identity().id;
+async fn doctor_output(host: &TraceHostContext, agent: DoctorAgent) -> DoctorCommandOutput {
+    let source = agent.identity().id;
     let resolved = std::env::current_dir().and_then(|cwd| {
         crate::settings::AgentSettings::load_for_directory(source, &cwd)
             .map_err(std::io::Error::other)
@@ -478,7 +478,7 @@ async fn doctor_output(host: &TraceHostContext, args: DoctorArgs) -> DoctorComma
     let socket = paths::socket_path(None);
     let mut output = doctor_output_at(
         host,
-        args,
+        agent,
         &socket,
         paths::agent_settings_path(source, None),
         settings,
@@ -522,14 +522,37 @@ async fn doctor_output(host: &TraceHostContext, args: DoctorArgs) -> DoctorComma
     output
 }
 
+fn configured_doctor_agents(settings_path: impl Fn(&str) -> PathBuf) -> Vec<DoctorAgent> {
+    use clap::ValueEnum;
+    DoctorAgent::value_variants()
+        .iter()
+        .copied()
+        .filter(|agent| settings_path(agent.identity().id).exists())
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_discovers_saved_settings_even_when_disabled_or_invalid() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = |source: &str| temp.path().join(format!("{source}.json"));
+    assert!(configured_doctor_agents(path).is_empty());
+    std::fs::write(path("codex"), r#"{"trace_to_braintrust":false}"#).unwrap();
+    std::fs::write(path("claude"), "invalid json").unwrap();
+    assert_eq!(
+        configured_doctor_agents(path),
+        vec![DoctorAgent::Codex, DoctorAgent::Claude]
+    );
+}
+
 async fn doctor_output_at(
     host: &TraceHostContext,
-    args: DoctorArgs,
+    agent: DoctorAgent,
     socket: &Path,
     settings_path: PathBuf,
     settings: crate::settings::AgentSettings,
 ) -> DoctorCommandOutput {
-    let source = args.agent.identity().id;
+    let source = agent.identity().id;
     let settings_present = settings_path.exists();
     let enabled = settings.tracing_enabled();
     let mut warnings = Vec::new();
@@ -566,7 +589,7 @@ async fn doctor_output_at(
     }
     if enabled
         && matches!(
-            args.agent,
+            agent,
             DoctorAgent::Claude
                 | DoctorAgent::OpenCode
                 | DoctorAgent::Pi
@@ -579,12 +602,12 @@ async fn doctor_output_at(
                 .into(),
         );
     }
-    if enabled && args.agent == DoctorAgent::Codex {
+    if enabled && agent == DoctorAgent::Codex {
         if let Err(error) = crate::codex_hooks::diagnose().await {
             warnings.push(format!("{error:#}"));
         }
     }
-    if let Some(warning) = plugin_activation_warning(args.agent, enabled) {
+    if let Some(warning) = plugin_activation_warning(agent, enabled) {
         warnings.push(warning.into());
     }
     match tokio::task::spawn_blocking(move || crate::setup::update_warning(source)).await {
@@ -592,7 +615,7 @@ async fn doctor_output_at(
         Ok(None) => {}
         Err(error) => warnings.push(format!("{source} version inspection failed: {error}")),
     }
-    if args.agent == DoctorAgent::Muse {
+    if agent == DoctorAgent::Muse {
         warnings.extend(crate::setup::muse::muse_doctor_warnings(
             &paths::muse_config_dir(),
         ));
@@ -663,12 +686,7 @@ async fn doctor_output_at(
         }
         _ => false,
     };
-    warnings.extend(daemon_warnings(
-        args.agent,
-        &auth,
-        &daemon,
-        resolves_locally,
-    ));
+    warnings.extend(daemon_warnings(agent, &auth, &daemon, resolves_locally));
 
     let plugin_diagnostics = match crate::plugin_diagnostics::read(&paths::data_dir(None)) {
         Ok(diagnostics) => {
@@ -687,7 +705,7 @@ async fn doctor_output_at(
 
     DoctorCommandOutput {
         source: source.into(),
-        display_name: args.agent.identity().display_name.into(),
+        display_name: agent.identity().display_name.into(),
         settings_path,
         system_settings_path: system_settings_path.unwrap_or_default(),
         global_span_plugins,
@@ -927,10 +945,24 @@ pub async fn run_trace_with_matches(
             TraceCommandOutput::status(run_status(status_args).await?),
             host.output_format,
         ),
-        TraceCommand::Doctor(doctor_args) => print_output(
-            TraceCommandOutput::doctor(doctor_output(&host, doctor_args).await),
+        TraceCommand::Doctor(DoctorArgs { agent: Some(agent) }) => print_output(
+            TraceCommandOutput::doctor(doctor_output(&host, agent).await),
             host.output_format,
         ),
+        TraceCommand::Doctor(DoctorArgs { agent: None }) => {
+            if crate::env::var_os(paths::SETTINGS_ENV).is_some() {
+                anyhow::bail!(
+                    "specify an agent for `bt trace doctor` when BRAINTRUST_DAEMON_CONFIG is set"
+                );
+            }
+            let agents =
+                configured_doctor_agents(|source| paths::agent_settings_path(source, None));
+            let reports = futures::future::join_all(
+                agents.into_iter().map(|agent| doctor_output(&host, agent)),
+            )
+            .await;
+            print_output(TraceCommandOutput::doctor_all(reports), host.output_format)
+        }
         TraceCommand::Stop(stop_args) => {
             let socket = paths::socket_path(stop_args.socket.as_deref());
             let stopped = crate::client::stop_daemon(&socket).await?;
@@ -1913,7 +1945,7 @@ mod tests {
             // or a managed run's invocation settings.
             doctor_output_at(
                 &host,
-                DoctorArgs { agent },
+                agent,
                 &self.socket,
                 self._dir.path().join("braintrust.json"),
                 crate::settings::AgentSettings::default(),
@@ -2173,9 +2205,7 @@ mod tests {
 
         let output = doctor_output_at(
             &test_host(Arc::new(RecordingHost::new(None, None))),
-            DoctorArgs {
-                agent: DoctorAgent::Codex,
-            },
+            DoctorAgent::Codex,
             &socket,
             temp.path().join("braintrust.json"),
             crate::settings::AgentSettings::default(),
@@ -2198,9 +2228,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let output = doctor_output_at(
             &test_host(Arc::new(RecordingHost::new(None, None))),
-            DoctorArgs {
-                agent: DoctorAgent::Codex,
-            },
+            DoctorAgent::Codex,
             &test_endpoint(temp.path()),
             temp.path().join("braintrust.json"),
             crate::settings::AgentSettings::default(),

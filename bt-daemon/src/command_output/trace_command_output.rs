@@ -12,6 +12,10 @@ use std::path::PathBuf;
 pub enum TraceCommandOutput {
     Status(StatusCommandOutput),
     Doctor(Box<DoctorCommandOutput>),
+    #[serde(rename = "doctor")]
+    DoctorAll {
+        agents: Vec<DoctorCommandOutput>,
+    },
     Install(InstallCommandOutput),
     Enable(InstallCommandOutput),
     Disable(InstallCommandOutput),
@@ -32,6 +36,10 @@ impl TraceCommandOutput {
 
     pub fn doctor(output: DoctorCommandOutput) -> Self {
         Self::Doctor(Box::new(output))
+    }
+
+    pub(crate) fn doctor_all(agents: Vec<DoctorCommandOutput>) -> Self {
+        Self::DoctorAll { agents }
     }
 
     pub fn install(
@@ -164,6 +172,14 @@ impl TraceCommandOutput {
         match self {
             Self::Status(output) => output.render_human(),
             Self::Doctor(output) => output.render_human(),
+            Self::DoctorAll { agents } if agents.is_empty() => Ok(
+                "No agent tracing settings found. Run `bt trace install <agent>` to configure tracing, or `bt trace doctor <agent>` to inspect an agent.".into(),
+            ),
+            Self::DoctorAll { agents } => agents
+                .iter()
+                .map(DoctorCommandOutput::render_human)
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|reports| reports.join("\n\n")),
             Self::Install(output) => Ok(output.render_install()),
             Self::Enable(output) => Ok(output.render_enable()),
             Self::Disable(output) => Ok(output.render_disable()),

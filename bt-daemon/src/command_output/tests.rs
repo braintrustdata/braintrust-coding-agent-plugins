@@ -247,4 +247,29 @@ fn doctor_json_is_structured_and_contains_no_credentials() {
         value["plugin_diagnostics"][0]["exception"],
         "Error: raw secret\n    at redact (redact.mjs:1)"
     );
+
+    let TraceCommandOutput::Doctor(report) = output else {
+        panic!("expected doctor report");
+    };
+    let mut second = (*report).clone();
+    second.source = "claude".into();
+    second.display_name = "Claude Code".into();
+    let all = TraceCommandOutput::doctor_all(vec![*report, second]);
+    let json: serde_json::Value =
+        serde_json::from_str(&all.render(OutputFormat::Json).unwrap()).unwrap();
+    assert_eq!(json["command"], "doctor");
+    assert_eq!(json["agents"][0]["source"], "codex");
+    assert_eq!(json["agents"][1]["source"], "claude");
+    let human = all.render(OutputFormat::Human).unwrap();
+    assert!(human.contains("Braintrust tracing doctor: Codex"));
+    assert!(human.contains("Braintrust tracing doctor: Claude Code"));
+
+    let empty = TraceCommandOutput::doctor_all(Vec::new());
+    assert!(empty
+        .render(OutputFormat::Human)
+        .unwrap()
+        .contains("No agent tracing settings found"));
+    let json: serde_json::Value =
+        serde_json::from_str(&empty.render(OutputFormat::Json).unwrap()).unwrap();
+    assert_eq!(json["agents"], serde_json::json!([]));
 }
