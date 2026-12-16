@@ -1483,7 +1483,8 @@ impl CodexTranslator {
         }
         self.close_tools_for_turn(scope, &turn_id, Some(ts), interruption_reason, ops);
         let turn = scope.open_turns.remove(turn_index);
-        scope.last_turn_end_ms = Some(ts);
+        let end_ms = (ts >= turn.start_ms).then_some(ts);
+        scope.last_turn_end_ms = end_ms.or(scope.last_turn_end_ms);
         let output = str_field(payload, "last_agent_message")
             .or_else(|| str_field(payload, "last_assistant_message"))
             .map(|s| json!(s));
@@ -1496,7 +1497,7 @@ impl CodexTranslator {
             span_id: turn.span_id,
             root_span_id: self.effective_root_span_id.clone(),
             parent_span_ids: vec![scope.turn_parent_span_id.clone()],
-            end_ms: Some(ts),
+            end_ms,
             output,
             metadata,
             ..Default::default()
@@ -1727,7 +1728,7 @@ impl CodexTranslator {
                 span_id: turn.span_id,
                 root_span_id: self.effective_root_span_id.clone(),
                 parent_span_ids: vec![scope.turn_parent_span_id.clone()],
-                end_ms,
+                end_ms: end_ms.filter(|end| *end >= turn.start_ms),
                 ..Default::default()
             }));
         }
