@@ -36,7 +36,7 @@ hook processes or JavaScript plugins.
 
 The daemon resolves credentials in its own process. A hook may start it under
 a different credential store or environment than the user's shell, for example
-when a packaged Windows desktop app virtualizes `%APPDATA%`. `bt trace doctor`
+when a packaged Windows desktop app virtualizes `%APPDATA%`. `bt trace doctor <agent>`
 therefore reports the local view and asks the running daemon to resolve the
 same route through `auth.diagnose`. It also shows the latest session errors the
 daemon recorded, and warns when the two views disagree.
@@ -440,7 +440,7 @@ creating duplicate traces.
 
 Authentication, configuration, or plugin failures can delay uploads. The daemon
 retries when credentials or settings change, or after a retry delay for temporary
-failures. Run `bt trace doctor` to see what needs attention. Delivery to each
+failures. Run `bt trace doctor <agent>` to see what needs attention. Delivery to each
 destination recovers independently. To send older, completed session history to a
 new destination, use transcript import.
 
