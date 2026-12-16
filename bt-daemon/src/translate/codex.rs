@@ -112,7 +112,7 @@ struct OpenTurn {
     input_source: Option<TurnInputSource>,
     native_prompt_seen: bool,
     #[serde(default)]
-    prompt_text: Option<String>,
+    request: Option<TurnRequest>,
     #[serde(default)]
     continuation: Option<TurnContinuation>,
 }
@@ -121,11 +121,29 @@ struct OpenTurn {
 enum TurnContinuation {
     Interrupted {
         span_id: String,
-        prompt_text: Option<String>,
+        request: Option<TurnRequest>,
     },
     Handoff {
         prompt_text: Option<String>,
     },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum TurnRequest {
+    Text(String),
+    // Keep normalized multimodal input intact, including native extension
+    // blocks that the transcript parser preserves verbatim.
+    Multimodal(Vec<Value>),
+}
+
+impl From<TurnRequest> for Value {
+    fn from(request: TurnRequest) -> Value {
+        match request {
+            TurnRequest::Text(text) => Value::String(text),
+            TurnRequest::Multimodal(parts) => Value::Array(parts),
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
@@ -963,7 +981,7 @@ impl CodexTranslator {
             explicit_skill_names: Vec::new(),
             input_source: None,
             native_prompt_seen: false,
-            prompt_text: None,
+            request: None,
             continuation: if is_turn {
                 scope.pending_continuation.take()
             } else {
@@ -1008,7 +1026,8 @@ impl CodexTranslator {
                     turn.input_source = Some(TurnInputSource::Native);
                 }
             }
-            turn.prompt_text = Some(text.clone());
+            turn.request = Some(TurnRequest::Text(text.clone()));
+            turn.continuation = None;
             // Explicit skill mentions in the selected prompt (e.g. `$skill`,
             // `/skills name`) are user intent. Native injected context is
             // filtered before reaching this point, so it cannot contribute
@@ -1059,7 +1078,7 @@ impl CodexTranslator {
         &mut self,
         scope: &mut Scope,
         text: &str,
-        content: Value,
+        content: Vec<Value>,
         ops: &mut Vec<SpanOp>,
     ) {
         if is_injected_user_context(text) {
@@ -1072,7 +1091,8 @@ impl CodexTranslator {
             }
             turn.native_prompt_seen = true;
             turn.input_source.get_or_insert(TurnInputSource::Native);
-            turn.prompt_text = (!text.is_empty()).then(|| text.to_owned());
+            turn.request = Some(TurnRequest::Multimodal(content.clone()));
+            turn.continuation = None;
             for name in explicit_skill_names(text) {
                 push_unique(&mut turn.explicit_skill_names, name);
             }
@@ -1080,7 +1100,7 @@ impl CodexTranslator {
                 span_id: turn.span_id.clone(),
                 root_span_id: self.effective_root_span_id.clone(),
                 parent_span_ids: vec![turn_parent_span_id],
-                input: Some(content),
+                input: Some(Value::Array(content)),
                 metadata: explicit_skill_metadata(&turn.explicit_skill_names),
                 ..Default::default()
             }));
@@ -1148,7 +1168,10 @@ impl CodexTranslator {
             scope.record_between_turns_user_message(&text);
             self.record_injected_skills(scope, &text, ops);
         }
-        let content = multimodal_content.clone().unwrap_or_else(|| json!(text));
+        let content = multimodal_content
+            .clone()
+            .map(Value::Array)
+            .unwrap_or_else(|| json!(text));
         let msg = json!({ "role": role, "content": content });
         if role == "assistant" {
             self.ensure_llm(scope, None, ts, ops);
@@ -1555,19 +1578,16 @@ impl CodexTranslator {
             scope.pending_continuation = if turn.input_source.is_some() {
                 Some(TurnContinuation::Interrupted {
                     span_id: turn.span_id.clone(),
-                    prompt_text: turn.prompt_text,
+                    request: turn.request,
                 })
             } else {
                 turn.continuation
             };
-        } else if turn.input_source.is_none() && interruption_reason.is_none() && output.is_some() {
+        } else if turn.input_source.is_none() && interruption_reason.is_none() {
             match turn.continuation {
-                Some(TurnContinuation::Interrupted {
-                    span_id,
-                    prompt_text,
-                }) => {
+                Some(TurnContinuation::Interrupted { span_id, request }) => {
                     metadata = Some(json!({ "resumed_from_turn_span_id": span_id }));
-                    input = prompt_text.map(Value::String);
+                    input = request.map(Value::from);
                 }
                 Some(TurnContinuation::Handoff { prompt_text }) => {
                     input = prompt_text.map(Value::String);
@@ -1892,7 +1912,7 @@ fn basename(path: &str) -> String {
         .to_string()
 }
 
-fn message_content(payload: &Value) -> (String, Option<Value>) {
+fn message_content(payload: &Value) -> (String, Option<Vec<Value>>) {
     let Some(parts) = payload.get("content").and_then(Value::as_array) else {
         return (String::new(), None);
     };
@@ -1945,7 +1965,7 @@ fn message_content(payload: &Value) -> (String, Option<Value>) {
             }
         })
         .collect::<Vec<_>>();
-    (text, Some(Value::Array(content)))
+    (text, Some(content))
 }
 
 fn llm_output(items: &[Value]) -> Value {

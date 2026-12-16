@@ -536,6 +536,96 @@ fn codex_promptless_handoff_reply_uses_interrupted_history() {
     }
 }
 
+#[test]
+fn codex_resumed_request_preserves_multimodal_input_without_a_terminal_message() {
+    let image = json!({"type":"input_image", "file_id":"file-example"});
+    for content in [
+        vec![image.clone()],
+        vec![
+            json!({"type":"input_text","text":"Read the image"}),
+            image.clone(),
+        ],
+    ] {
+        let rows = replay_codex_request_records(vec![
+            (
+                "event_msg",
+                json!({"type":"task_started","turn_id":"original"}),
+            ),
+            (
+                "response_item",
+                json!({"type":"message","role":"user","content":content}),
+            ),
+            (
+                "event_msg",
+                json!({"type":"turn_aborted","turn_id":"original","reason":"interrupted"}),
+            ),
+            (
+                "event_msg",
+                json!({"type":"task_started","turn_id":"resumed"}),
+            ),
+            (
+                "response_item",
+                json!({
+                    "type":"message", "role":"assistant",
+                    "content":[{"type":"output_text","text":"I read the image."}]
+                }),
+            ),
+            (
+                "event_msg",
+                json!({"type":"task_complete","turn_id":"resumed"}),
+            ),
+        ]);
+        let original = find(&rows, SpanType::Task, "turn: original");
+        let resumed = find(&rows, SpanType::Task, "turn: resumed");
+        assert!(original.input.as_ref().is_some_and(Value::is_array));
+        assert_eq!(resumed.input, original.input);
+        assert_eq!(
+            resumed.metadata.as_ref().unwrap()["resumed_from_turn_span_id"],
+            original.span_id
+        );
+        assert!(rows.values().any(|row| row.span_type == SpanType::Llm
+            && row.parent_span_ids.contains(&resumed.span_id)
+            && row
+                .output
+                .as_ref()
+                .is_some_and(|output| output.to_string().contains("I read the image."))));
+    }
+}
+
+#[test]
+fn codex_compaction_does_not_restore_a_superseded_request() {
+    let rows = replay_codex_request_records(vec![
+        (
+            "event_msg",
+            json!({"type":"task_started","turn_id":"original"}),
+        ),
+        ("response_item", codex_user_message("Old request")),
+        (
+            "event_msg",
+            json!({"type":"turn_aborted","turn_id":"original","reason":"interrupted"}),
+        ),
+        ("event_msg", json!({"type":"task_started","turn_id":"new"})),
+        ("response_item", codex_user_message("Replacement request")),
+        ("compacted", json!({"replacement_history":[]})),
+        ("event_msg", json!({"type":"task_complete","turn_id":"new"})),
+        (
+            "event_msg",
+            json!({"type":"task_started","turn_id":"following"}),
+        ),
+        (
+            "event_msg",
+            json!({"type":"task_complete","turn_id":"following","last_agent_message":"A reply"}),
+        ),
+    ]);
+    let following = find(&rows, SpanType::Task, "turn: following");
+    assert!(following.input.is_none());
+    assert!(following
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("resumed_from_turn_span_id"))
+        .is_none());
+}
+
 fn codex_user_message(text: &str) -> Value {
     json!({
         "type": "message",
