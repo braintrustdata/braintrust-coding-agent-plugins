@@ -86,7 +86,7 @@ impl MessageHistory {
                         let index = calls.len();
                         calls.push(LlmCall::new(
                             request_id.clone(),
-                            parse_timestamp_ms(record).unwrap_or(0),
+                            parse_timestamp_ms(record),
                             if self.fork_context_prefix {
                                 Vec::new()
                             } else {

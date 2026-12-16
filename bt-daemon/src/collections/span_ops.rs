@@ -176,7 +176,7 @@ pub(super) fn save_metadata(db: &Connection, op: &SpanOp, observation: bool) -> 
             params![row.span_id, Json(origin)],
         )?;
     }
-    if row.end_ms.is_some() {
+    if row.is_finished() {
         db.execute(
             &format!("UPDATE origins SET ended_ms={NOW_MS} WHERE span_id=?"),
             [&row.span_id],

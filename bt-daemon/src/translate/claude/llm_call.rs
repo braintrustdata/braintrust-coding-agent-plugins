@@ -10,8 +10,8 @@ pub(super) struct LlmCall {
     pub(super) request_id: String,
     pub(super) inherited: bool,
     model: String,
-    start_ms: i64,
-    end_ms: i64,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
     input: Vec<Value>,
     text: Vec<String>,
     #[serde(default)]
@@ -32,7 +32,7 @@ pub(super) struct LlmCall {
 impl LlmCall {
     pub(super) fn new(
         request_id: String,
-        start_ms: i64,
+        start_ms: Option<i64>,
         input: Vec<Value>,
         inherited: bool,
     ) -> Self {
@@ -59,7 +59,10 @@ impl LlmCall {
     }
 
     pub(super) fn observe(&mut self, record: &Value) {
-        self.end_ms = parse_timestamp_ms(record).unwrap_or(self.end_ms);
+        if let Some(timestamp) = parse_timestamp_ms(record) {
+            self.start_ms.get_or_insert(timestamp);
+            self.end_ms = self.end_ms.max(Some(timestamp));
+        }
         if record
             .get("isApiErrorMessage")
             .and_then(Value::as_bool)
@@ -222,14 +225,21 @@ impl LlmCall {
         if let Some(status) = self.api_error_status {
             metadata.insert("api_error_status".into(), json!(status));
         }
+        // A native assistant record is an observation of the response. A
+        // single timestamp identifies when it occurred but gives no duration.
+        let end_ms = self
+            .start_ms
+            .zip(self.end_ms)
+            .and_then(|(start, end)| (end > start).then_some(end));
         SpanRow {
             span_id,
             root_span_id,
             parent_span_ids: vec![parent],
             name: self.model.clone(),
             span_type: SpanType::Llm,
-            start_ms: Some(self.start_ms),
-            end_ms: Some(self.end_ms),
+            start_ms: self.start_ms,
+            end_ms,
+            finished_without_end: end_ms.is_none(),
             input: Some(Value::Array(self.input)),
             output: Some(output),
             metadata: Some(Value::Object(metadata)),
@@ -237,5 +247,34 @@ impl LlmCall {
             error: self.error,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_call_keeps_its_event_time_without_a_measured_end() {
+        let mut call = LlmCall::new("request".into(), Some(1000), Vec::new(), false);
+        call.observe(&json!({
+            "timestamp": "1970-01-01T00:00:01.000Z",
+            "message": {"usage": {"output_tokens": 5}}
+        }));
+        let row = call.into_row("span".into(), "root".into(), "turn".into());
+        assert_eq!(row.start_ms, Some(1000));
+        assert_eq!(row.end_ms, None);
+        assert!(row.is_finished());
+        assert_eq!(row.metrics.unwrap()["completion_tokens"], 5);
+    }
+
+    #[test]
+    fn completed_call_keeps_distinct_response_timestamps() {
+        let mut call = LlmCall::new("request".into(), Some(1000), Vec::new(), false);
+        call.observe(&json!({"timestamp": "1970-01-01T00:00:02.000Z"}));
+        let row = call.into_row("span".into(), "root".into(), "turn".into());
+        assert_eq!(row.start_ms, Some(1000));
+        assert_eq!(row.end_ms, Some(2000));
+        assert!(row.is_finished());
     }
 }

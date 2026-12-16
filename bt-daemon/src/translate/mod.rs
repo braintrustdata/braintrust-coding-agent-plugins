@@ -101,6 +101,9 @@ pub struct SpanRow {
     pub start_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_ms: Option<i64>,
+    /// The operation is terminal even though the source lacks an end timestamp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finished_without_end: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +145,12 @@ pub struct SpanRow {
     /// weak references so completed spans do not keep their snapshots resident.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<std::sync::Arc<OriginSnapshot>>,
+}
+
+impl SpanRow {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.end_ms.is_some() || self.finished_without_end
+    }
 }
 
 /// A span operation. `Insert` creates (or replaces) a row; `Merge` updates an
