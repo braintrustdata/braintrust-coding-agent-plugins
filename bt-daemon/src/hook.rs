@@ -316,16 +316,16 @@ async fn capture_hook(
         #[derive(serde::Serialize)]
         #[serde(rename_all = "camelCase")]
         struct HookOutput {
-            system_message: &'static str,
+            system_message: String,
         }
 
         let system_message = match warning {
-            wire::HookWarning::Credentials => {
-                "Braintrust tracing is waiting for credentials. Check `bt trace doctor`; if your saved login expired, run `bt login`."
-            }
-            wire::HookWarning::Delivery => {
-                "Braintrust tracing has undelivered data. Run `bt trace status` for details."
-            }
+            wire::HookWarning::Credentials => format!(
+                "Braintrust tracing is waiting for credentials. Check `bt trace doctor {}`; if your saved login expired, run `bt login`.",
+                args.source
+            ),
+            wire::HookWarning::Delivery =>
+                "Braintrust tracing has undelivered data. Run `bt trace status` for details.".to_string(),
         };
         println!("{}", serde_json::to_string(&HookOutput { system_message })?);
     }
