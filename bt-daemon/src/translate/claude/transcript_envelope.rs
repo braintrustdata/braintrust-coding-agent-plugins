@@ -40,6 +40,14 @@ pub(crate) struct TranscriptEnvelope {
     is_meta: bool,
     #[serde(rename = "promptId")]
     pub(crate) prompt_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    pub(super) uuid: Option<String>,
+    #[serde(
+        rename = "parentUuid",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    pub(super) parent_uuid: Option<String>,
     #[serde(rename = "queueTranscriptOnly", default)]
     pub(super) queue_transcript_only: bool,
     #[serde(rename = "isApiErrorMessage")]
@@ -109,6 +117,17 @@ impl TranscriptEnvelope {
         blocks.iter().filter_map(|block| {
             (block.kind.as_deref() == Some("tool_result")).then_some(&block.result)
         })
+    }
+
+    pub(super) fn tool_use_ids(&self) -> impl Iterator<Item = &str> {
+        let blocks = match self.content() {
+            Some(TranscriptContent::Blocks(blocks)) => blocks.as_slice(),
+            _ => &[],
+        };
+        blocks
+            .iter()
+            .filter(|block| block.kind.as_deref() == Some("tool_use"))
+            .filter_map(|block| block.id.as_deref())
     }
 }
 
