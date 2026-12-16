@@ -1034,7 +1034,7 @@ impl Producer {
             let insert = matches!(op, SpanOp::Insert(_));
             let row = op.row_mut();
             if let Some(input) = &mut row.input {
-                super::signed_review_links::redact(input);
+                super::signed_review_links::redact(input)?;
             }
             let origin = self
                 .origins
