@@ -103,6 +103,7 @@ pub(super) fn detach_attachments(op: &mut SpanOp) -> anyhow::Result<(Vec<u8>, Ve
         );
     }
     let mut stored = op.clone();
+    stored.row_mut().message_history = None;
     let blobs = stored
         .row_mut()
         .attachments
@@ -271,6 +272,7 @@ pub(crate) struct StagedOp {
 
 pub(super) struct StagedRecord {
     pub value: Vec<u8>,
+    pub messages: Option<crate::translate::Messages>,
     pub blobs: Vec<Attachment>,
     pub metadata: SpanOp,
     /// Encoded size including attachment bytes.
@@ -281,17 +283,29 @@ impl StagedOp {
     /// Capture inline media as attachments and encode the op. A failed op is
     /// returned so its caller keeps every output it was given.
     pub fn new(mut op: SpanOp) -> Result<Self, Box<(SpanOp, anyhow::Error)>> {
+        // Media extraction needs a mutable input and a complete per-op blob list.
+        if op
+            .row()
+            .message_history
+            .as_ref()
+            .is_some_and(|m| m.has_media())
+        {
+            op.row_mut().expand_input();
+        }
+        let messages = op.row().message_history.clone();
         let (value, blobs) = match detach_attachments(&mut op) {
             Ok(encoded) => encoded,
             Err(error) => return Err(Box::new((op, error))),
         };
-        let bytes = blobs.iter().fold(value.len(), |bytes, blob| {
-            bytes.saturating_add(blob.data.len())
-        });
+        let bytes = blobs.iter().fold(
+            value.len() + messages.as_ref().map_or(0, |m| m.field_bytes()),
+            |bytes, blob| bytes.saturating_add(blob.data.len()),
+        );
         let metadata = super::metadata_only(&op);
         Ok(Self {
             op,
             stored: Arc::new(StagedRecord {
+                messages,
                 value,
                 blobs,
                 metadata,

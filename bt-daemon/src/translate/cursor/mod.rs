@@ -83,7 +83,9 @@ impl TranslatorFactory for crate::agents::Cursor {
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
-    messages: VecDeque<Value>,
+    messages: VecDeque<Arc<Value>>,
+    #[serde(skip)]
+    snapshot: super::Messages,
     bytes: usize,
     truncated: bool,
 }
@@ -95,16 +97,19 @@ impl History {
             return;
         }
         self.bytes += size;
-        self.messages.push_back(message);
+        self.messages.push_back(Arc::new(message));
         while self.messages.len() > MAX_HISTORY_MESSAGES || self.bytes > MAX_HISTORY_BYTES {
             if let Some(old) = self.messages.pop_front() {
+                self.snapshot = Default::default();
                 self.bytes -= old.to_string().len();
                 self.truncated = true;
             }
         }
     }
-    fn value(&self) -> Value {
-        json!(self.messages)
+    fn snapshot(&mut self) -> super::Messages {
+        self.snapshot
+            .append(self.messages.range(self.snapshot.len()..).cloned());
+        self.snapshot.clone()
     }
 }
 
@@ -562,7 +567,7 @@ impl CursorTranslator {
             SpanType::Llm,
         );
         row.start_ms = Some(start);
-        row.input = Some(self.history.value());
+        row.message_history = Some(self.history.snapshot());
         row.metadata = Some(
             json!({"input_reconstructed":true,"start_time_estimated":true,"model_call_grouping":"observable_output_and_tool_boundaries",
             "model":self.model,"model_params":self.model_params,"history_truncated":self.history.truncated,"usage_scope":"unverified"}),
@@ -1010,7 +1015,9 @@ impl CursorTranslator {
             if copy.ended {
                 for message in &mut self.history.messages {
                     if message.get("tool_call_id").and_then(Value::as_str) == Some(id) {
-                        message["content"] = json!(tool_result_content(Some(output)));
+                        self.history.snapshot = Default::default();
+                        Arc::make_mut(message)["content"] =
+                            json!(tool_result_content(Some(output)));
                     }
                 }
                 self.history.bytes = self

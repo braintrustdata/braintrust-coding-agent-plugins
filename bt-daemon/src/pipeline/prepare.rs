@@ -140,6 +140,9 @@ impl ConfiguredTranslator {
         }
     }
     fn apply(&mut self, mut ops: Vec<SpanOp>, ctx: &crate::translate::SessionCtx) -> Vec<SpanOp> {
+        for op in &mut ops {
+            op.row_mut().expand_input();
+        }
         if let Some(config) = &ctx.config {
             self.prepare.apply(&mut ops, config);
         }

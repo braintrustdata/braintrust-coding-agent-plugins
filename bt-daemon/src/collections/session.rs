@@ -206,7 +206,12 @@ impl SessionStorage {
                 let mut positions = Vec::with_capacity(staged.len());
                 for record in &staged {
                     save_metadata(tx, &record.metadata, observation)?;
-                    let history = super::span_history::insert(tx, &record.value, &mut previous)?;
+                    let history = super::span_history::insert(
+                        tx,
+                        &record.value,
+                        record.messages.as_ref(),
+                        &mut previous,
+                    )?;
                     let position = tx.last_insert_rowid() as u64;
                     store_attachments(tx, position, &record.blobs)?;
                     positions.push((position, record.bytes, history));

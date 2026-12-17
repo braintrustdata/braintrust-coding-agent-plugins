@@ -394,12 +394,16 @@ impl NativeSession {
 #[derive(Default, Serialize, Deserialize)]
 struct MessageHistory {
     entries: Vec<HistoryEntry>,
+    #[serde(skip)]
+    snapshot: super::Messages,
+    #[serde(skip)]
+    frozen_entries: usize,
     pending_compaction: Option<CompactionBoundary>,
 }
 #[derive(Serialize, Deserialize)]
 struct HistoryEntry {
     message_id: String,
-    values: Vec<Value>,
+    values: Vec<Arc<Value>>,
 }
 #[derive(Serialize, Deserialize)]
 struct CompactionBoundary {
@@ -407,26 +411,56 @@ struct CompactionBoundary {
 }
 
 impl MessageHistory {
-    fn active(&self) -> Vec<Value> {
-        self.entries
-            .iter()
-            .flat_map(|entry| entry.values.iter().cloned())
-            .collect()
+    fn reset(&mut self) {
+        self.snapshot = Default::default();
+        self.frozen_entries = 0;
+    }
+
+    fn snapshot(&mut self, system: Option<&str>, summary: bool) -> super::Messages {
+        let end = if summary {
+            self.pending_compaction
+                .as_ref()
+                .and_then(|b| b.tail_start_id.as_deref())
+                .and_then(|id| self.entries.iter().position(|e| e.message_id == id))
+                .unwrap_or(self.entries.len())
+        } else {
+            self.entries.len()
+        };
+        if end < self.frozen_entries {
+            self.reset();
+        }
+        if self.snapshot.len() == 0 {
+            if let Some(system) = system {
+                self.snapshot
+                    .push(json!({"role":"system","content":system}));
+            }
+        }
+        self.snapshot.append(
+            self.entries[self.frozen_entries..end]
+                .iter()
+                .flat_map(|entry| entry.values.iter().cloned()),
+        );
+        self.frozen_entries = end;
+        self.snapshot.clone()
     }
 
     fn upsert(&mut self, message_id: &str, values: Vec<Value>) {
-        if let Some(entry) = self
+        let values = values.into_iter().map(Arc::new).collect();
+        if let Some(index) = self
             .entries
-            .iter_mut()
-            .find(|entry| entry.message_id == message_id)
+            .iter()
+            .position(|entry| entry.message_id == message_id)
         {
-            entry.values = values;
-            return;
+            if index < self.frozen_entries {
+                self.reset();
+            }
+            self.entries[index].values = values;
+        } else {
+            self.entries.push(HistoryEntry {
+                message_id: message_id.to_string(),
+                values,
+            });
         }
-        self.entries.push(HistoryEntry {
-            message_id: message_id.to_string(),
-            values,
-        });
     }
 
     fn ensure(&mut self, message_id: &str) {
@@ -443,6 +477,7 @@ impl MessageHistory {
     }
 
     fn remove(&mut self, message_id: &str) {
+        self.reset();
         self.entries.retain(|entry| entry.message_id != message_id);
     }
 
@@ -451,25 +486,6 @@ impl MessageHistory {
         // provider-visible conversational history we expose on later spans.
         self.remove(message_id);
         self.pending_compaction = Some(CompactionBoundary { tail_start_id });
-    }
-
-    fn compaction_input(&self) -> Vec<Value> {
-        let Some(tail_start_id) = self
-            .pending_compaction
-            .as_ref()
-            .and_then(|boundary| boundary.tail_start_id.as_deref())
-        else {
-            return self.active();
-        };
-        let end = self
-            .entries
-            .iter()
-            .position(|entry| entry.message_id == tail_start_id)
-            .unwrap_or(self.entries.len());
-        self.entries[..end]
-            .iter()
-            .flat_map(|entry| entry.values.iter().cloned())
-            .collect()
     }
 
     fn begin_compacted(&mut self, message_id: &str, summary: Value) {
@@ -486,10 +502,11 @@ impl MessageHistory {
             })
             .map(|start| self.entries.drain(start..).collect::<Vec<_>>())
             .unwrap_or_default();
+        self.reset();
         self.entries.clear();
         self.entries.push(HistoryEntry {
             message_id: message_id.to_string(),
-            values: vec![summary],
+            values: vec![Arc::new(summary)],
         });
         self.entries.extend(kept);
     }
@@ -833,7 +850,7 @@ impl OpenCodeTranslator {
     fn system_prompt(&mut self, event: &Envelope) -> Vec<SpanOp> {
         if let Some(sid) = native_session_id(&event.payload) {
             if let Some(state) = self.sessions.get_mut(&sid) {
-                state.system_prompt = event
+                let prompt = event
                     .payload
                     .pointer("/output/system")
                     .and_then(Value::as_array)
@@ -843,6 +860,10 @@ impl OpenCodeTranslator {
                             .collect::<Vec<_>>()
                             .join("\n\n")
                     });
+                if state.system_prompt != prompt {
+                    state.history.reset();
+                    state.system_prompt = prompt;
+                }
             }
         }
         Vec::new()
@@ -1015,12 +1036,10 @@ impl OpenCodeTranslator {
                 }));
             }
         }
-        let mut input = Vec::new();
-        if let Some(system) = &state.system_prompt {
-            input.push(json!({"role":"system","content":system}))
-        }
+        let input = state
+            .history
+            .snapshot(state.system_prompt.as_deref(), info.summary);
         if info.summary {
-            input.extend(state.history.compaction_input());
             state.history.begin_compacted(
                 mid,
                 json!({
@@ -1030,7 +1049,6 @@ impl OpenCodeTranslator {
                 }),
             );
         } else {
-            input.extend(state.history.active());
             state.history.upsert(mid, history_values);
         }
         let parent = match &turn {
@@ -1062,7 +1080,7 @@ impl OpenCodeTranslator {
                 .as_ref()
                 .and_then(|time| time.completed)
                 .or(Some(ts_ms)),
-            input: Some(Value::Array(input)),
+            message_history: Some(input),
             output: Some(Value::Array(vec![assistant])),
             metadata: Some(metadata),
             metrics: Some(
