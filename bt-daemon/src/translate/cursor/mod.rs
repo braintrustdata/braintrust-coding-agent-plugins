@@ -91,13 +91,14 @@ struct History {
 }
 impl History {
     fn push(&mut self, message: Value) {
+        let message = crate::attachments::history_message(message);
         let size = message.to_string().len();
         if size > MAX_HISTORY_BYTES {
             self.truncated = true;
             return;
         }
         self.bytes += size;
-        self.messages.push_back(Arc::new(message));
+        self.messages.push_back(message);
         while self.messages.len() > MAX_HISTORY_MESSAGES || self.bytes > MAX_HISTORY_BYTES {
             if let Some(old) = self.messages.pop_front() {
                 self.snapshot = Default::default();
@@ -1016,8 +1017,9 @@ impl CursorTranslator {
                 for message in &mut self.history.messages {
                     if message.get("tool_call_id").and_then(Value::as_str) == Some(id) {
                         self.history.snapshot = Default::default();
-                        Arc::make_mut(message)["content"] =
-                            json!(tool_result_content(Some(output)));
+                        let mut updated = message.as_ref().clone();
+                        updated["content"] = json!(tool_result_content(Some(output)));
+                        *message = crate::attachments::history_message(updated);
                     }
                 }
                 self.history.bytes = self

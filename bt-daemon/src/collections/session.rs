@@ -7,7 +7,7 @@ use super::span_ops::{
     StagedOp, Translated,
 };
 use super::store::{select, One, SessionStorage, NOW_MS};
-use crate::pipeline::live::{Record, SharedOp};
+use crate::pipeline::live::Record;
 use crate::translate::SpanOp;
 use rusqlite::params;
 use std::{
@@ -164,8 +164,8 @@ impl SessionStorage {
     /// then receive the committed operations. An input that is already
     /// handed over is left unchanged. Returns the published tail.
     ///
-    /// Inline media become attachments: routes receive them with their bytes,
-    /// and storage keeps one copy of each until no op references it.
+    /// Routes receive attachment locations. Each blob stays on disk until
+    /// all operations referencing it have been acknowledged.
     pub async fn commit_translation(&self, translated: Translated) -> anyhow::Result<u64> {
         let ops = translated
             .ops
@@ -173,6 +173,7 @@ impl SessionStorage {
             .map(|op| StagedOp::new(op).map_err(|failed| failed.1))
             .collect::<anyhow::Result<Vec<_>>>()?;
         self.hand_over(&mut Handoff {
+            history_blobs: Vec::new(),
             input: translated.input,
             observation: translated.observation,
             ops,
@@ -191,6 +192,7 @@ impl SessionStorage {
     pub async fn hand_over(&self, handoff: &mut Handoff) -> anyhow::Result<u64> {
         let staged = handoff.ops.iter().map(StagedOp::record).collect::<Vec<_>>();
         let roots = encode_roots(&handoff.roots)?;
+        let history_blobs = handoff.history_blobs.clone();
         let (input, observation) = (handoff.input, handoff.observation);
         let (state, drain) = (handoff.state.clone(), handoff.drain.clone());
         let mut previous = self.channel().history.previous();
@@ -203,6 +205,11 @@ impl SessionStorage {
                 if input <= through {
                     return Ok((tail, Vec::new()));
                 }
+                // Position zero is reserved for the translator checkpoint.
+                // A later input can reuse media after all current routes catch up.
+                for blobs in &history_blobs {
+                    store_attachments(tx, 0, blobs)?;
+                }
                 let mut positions = Vec::with_capacity(staged.len());
                 for record in &staged {
                     save_metadata(tx, &record.metadata, observation)?;
@@ -214,9 +221,24 @@ impl SessionStorage {
                     )?;
                     let position = tx.last_insert_rowid() as u64;
                     store_attachments(tx, position, &record.blobs)?;
-                    positions.push((position, record.bytes, history));
+                    let mut bytes = record.bytes;
+                    for digest in &record.references {
+                        let len: usize = tx.query_row(
+                            "SELECT length(data) FROM attachment_blobs
+                             JOIN operation_attachments USING(digest) WHERE position=0 AND digest=?",
+                            [digest],
+                            |row| row.get(0),
+                        )?;
+                        tx.execute(
+                            "INSERT INTO operation_attachments(position,digest) VALUES(?,?)",
+                            params![position, digest],
+                        )?;
+                        bytes = bytes.saturating_add(len);
+                    }
+                    let has_attachments = !record.blobs.is_empty() || !record.references.is_empty();
+                    positions.push((position, bytes, history, has_attachments));
                 }
-                let new_tail = positions.last().map_or(tail, |(position, _, _)| *position);
+                let new_tail = positions.last().map_or(tail, |(position, ..)| *position);
                 if !positions.is_empty() {
                     // Heads that had caught up start waiting for this output now.
                     tx.execute(
@@ -244,25 +266,33 @@ impl SessionStorage {
                     )?;
                     super::event_history::remove_through(tx, input)?;
                 }
+                // Keep the union of the durable continuation and the in-progress
+                // drain. A reset or compaction releases obsolete checkpoint pins.
+                tx.execute(
+                    "DELETE FROM operation_attachments WHERE position=0 AND NOT EXISTS (
+                        SELECT 1 FROM checkpoint WHERE instr(continuation, CAST(digest AS BLOB))>0
+                        OR instr(drain, CAST(digest AS BLOB))>0
+                        OR instr(roots, CAST(digest AS BLOB))>0)",
+                    [],
+                )?;
                 prune(tx)?;
                 super::store::touch(tx)?;
                 Ok((new_tail, positions))
             })
             .await?;
-        if let Some(history) = positions.iter().rev().find_map(|(_, _, h)| h.as_ref()) {
+        handoff.history_blobs.clear();
+        if let Some(history) = positions.iter().rev().find_map(|(_, _, h, _)| h.as_ref()) {
             self.channel().history.remember(history);
         }
         let records = positions
             .into_iter()
             .zip(std::mem::take(&mut handoff.ops))
-            .map(|((position, bytes, history), op)| Record {
+            .map(|((position, bytes, history, has_attachments), op)| Record {
                 position,
                 bytes,
-                op: match history {
-                    Some(h) => h.share(op.into_op()),
-                    None => SharedOp::new(op.into_op()),
-                },
-            });
+                op: self.queued(position, op.into_op(), history, has_attachments),
+            })
+            .collect::<Vec<_>>();
         self.channel().publish(tail, records).await;
         Ok(tail)
     }

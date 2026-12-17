@@ -12,7 +12,7 @@ pub(super) struct HistoryMessage {
 impl HistoryMessage {
     pub(super) fn new(value: Value, source_uuid: Option<String>) -> Self {
         Self {
-            value: Arc::new(value),
+            value: crate::attachments::history_message(value),
             source_uuids: source_uuid.into_iter().collect(),
         }
     }
@@ -20,7 +20,7 @@ impl HistoryMessage {
         &self.value
     }
     pub(super) fn update(&mut self, value: Value, source_uuid: Option<String>) {
-        self.value = Arc::new(value);
+        self.value = crate::attachments::history_message(value);
         if let Some(source_uuid) = source_uuid {
             if !self.source_uuids.contains(&source_uuid) {
                 self.source_uuids.push(source_uuid);

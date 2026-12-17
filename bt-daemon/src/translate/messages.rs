@@ -22,6 +22,7 @@ struct Chunk {
     len: usize,
     bytes: usize,
     media: bool,
+    references: bool,
 }
 
 impl Drop for Chunk {
@@ -50,9 +51,12 @@ impl Messages {
         let len = self.len() + values.len();
         let media = self.has_media() || values.iter().any(|v| crate::attachments::contains(v));
         // Each appended item adds its JSON and a comma except the first.
+        let mut references = self.has_references();
         let mut bytes = self.array_bytes() - usize::from(self.len() == 0);
         for value in &values {
-            bytes += value.to_string().len() + 1;
+            let encoded = value.to_string();
+            references |= encoded.contains(r#""_bt_attachment""#);
+            bytes += encoded.len() + 1;
         }
         self.0 = Some(Arc::new(Chunk {
             parent: self.clone(),
@@ -60,22 +64,30 @@ impl Messages {
             len,
             bytes,
             media,
+            references,
         }));
     }
 
     pub(crate) fn push(&mut self, value: Value) {
+        let value = crate::attachments::history_message(value);
         if let Some(tail) = self.0.as_mut().and_then(Arc::get_mut) {
-            tail.bytes += 1 + value.to_string().len();
+            let encoded = value.to_string();
+            tail.references |= encoded.contains(r#""_bt_attachment""#);
+            tail.bytes += 1 + encoded.len();
             tail.media |= crate::attachments::contains(&value);
             tail.len += 1;
-            tail.values.push(Arc::new(value));
+            tail.values.push(value);
         } else {
-            self.append([Arc::new(value)]);
+            self.append([value]);
         }
     }
 
     pub(crate) fn field_bytes(&self) -> usize {
         self.array_bytes() + r#","input":"#.len()
+    }
+
+    pub(crate) fn has_references(&self) -> bool {
+        self.0.as_ref().is_some_and(|c| c.references)
     }
 
     pub(crate) fn has_media(&self) -> bool {

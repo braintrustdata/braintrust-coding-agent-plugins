@@ -1724,7 +1724,7 @@ impl CodexTranslator {
         scope.message_history.append(
             compaction_history(payload, replacement.as_ref())
                 .into_iter()
-                .map(Arc::new),
+                .map(crate::attachments::history_message),
         );
         let _ = (turn_span, name);
         scope.open_llm = Some(OpenLlm {

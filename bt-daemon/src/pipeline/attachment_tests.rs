@@ -127,8 +127,13 @@ async fn upload_sessions(
         .unwrap();
     let config: SessionConfig = serde_json::from_value(json!({"auth":{"token":"test-key","org_id":"org","api_url":server.uri(),"app_url":server.uri()},"destination":{"type":"project_logs","project_name":"attachments"}})).unwrap();
     sink.configure(&config);
-    for op in session.stored().await {
-        sink.emit(&[op]).await.unwrap();
+    for record in session
+        .read_after(0, usize::MAX, std::time::Duration::MAX)
+        .await
+        .unwrap()
+    {
+        assert!(record.op.row().attachments.is_empty());
+        sink.emit_shared(&[record.op]).await.unwrap();
     }
     sink.flush().await.unwrap();
     if repeat {
@@ -265,6 +270,32 @@ async fn codex_uploads_prompt_files_and_json_tool_images() {
             .collect::<String>(),
     )
     .unwrap();
+    let fixture = super::translation::tests::SourceFixture::new("codex").await;
+    let session = &fixture.options.storage;
+    let mut subscriber = session.subscribe(&Default::default()).await.unwrap();
+    let through = fixture
+        .write(
+            &event("codex", "SessionStart", 0, json!({"transcript_path":path})),
+            true,
+        )
+        .await;
+    fixture.process(through).await;
+    let state = String::from_utf8(session.continuation().await.unwrap().unwrap()).unwrap();
+    assert!(state.contains("_bt_attachment"));
+    let mut found = false;
+    while let Some(record) = subscriber.live.try_recv() {
+        assert!(record.op.row().attachments.is_empty());
+        if record.op.row().span_type == crate::translate::SpanType::Llm {
+            let ready = record.op.for_send().await.unwrap();
+            found |= ready
+                .row()
+                .attachments
+                .iter()
+                .any(|a| a.data == b"pdf bytes");
+        }
+    }
+    assert!(found);
+    fixture.source.shutdown().await;
     let rows = upload(
         "codex",
         vec![event(

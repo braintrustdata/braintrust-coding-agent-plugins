@@ -445,7 +445,10 @@ impl MessageHistory {
     }
 
     fn upsert(&mut self, message_id: &str, values: Vec<Value>) {
-        let values = values.into_iter().map(Arc::new).collect();
+        let values = values
+            .into_iter()
+            .map(crate::attachments::history_message)
+            .collect();
         if let Some(index) = self
             .entries
             .iter()

@@ -5,7 +5,7 @@
 //! replay idempotent.
 
 use super::{Sink, SinkFactory};
-use crate::translate::{SpanOp, SpanRow, SpanType};
+use crate::translate::{CowSpanOp, SpanOp, SpanRow, SpanType};
 use crate::wire::{SessionConfig, TraceDestination};
 use braintrust_sdk_rust::api::backend::{
     extensions::{AttachmentRequest, AttachmentUploadStatus},
@@ -116,8 +116,9 @@ struct AttachmentConflict {
 }
 
 impl AttachmentUploads {
-    async fn upload(&mut self, request: &AttachmentRequest, data: &[u8]) -> anyhow::Result<()> {
-        if let Err(error) = self.backend.upload_attachment(request, data.to_vec()).await {
+    async fn upload(&mut self, request: &AttachmentRequest, data: Vec<u8>) -> anyhow::Result<()> {
+        let size = data.len() as u64;
+        if let Err(error) = self.backend.upload_attachment(request, data).await {
             let duplicate = error.downcast_ref::<HttpError>().is_some_and(|http| {
                 http.status.as_u16() == 409
                     && serde_json::from_str::<AttachmentConflict>(&http.body)
@@ -131,7 +132,7 @@ impl AttachmentUploads {
             // a completed status and an object of the expected size.
             let metadata = self.backend.get_attachment(request).await?;
             if !matches!(metadata.status, AttachmentUploadStatus::Done)
-                || metadata.content_length != Some(data.len() as u64)
+                || metadata.content_length != Some(size)
             {
                 return Err(error);
             }
@@ -159,7 +160,7 @@ struct BraintrustSink {
     open: HashMap<String, SpanHandle>,
     /// Roots marked by translators as provisional, keyed by their local span
     /// id. Each is exported only once direct descendant work arrives.
-    pending_roots: HashMap<String, Vec<SpanOp>>,
+    pending_roots: HashMap<String, Vec<CowSpanOp>>,
     /// Root span id of the trace that most recently received a row, which
     /// is also that root's deterministic row id in Braintrust.
     delivered_root: Option<String>,
@@ -347,10 +348,50 @@ impl BraintrustSink {
         Ok(components)
     }
 
-    async fn emit_op(&mut self, op: &SpanOp) -> anyhow::Result<()> {
+    async fn emit_one(&mut self, op: &SpanOp, shared: Option<&CowSpanOp>) -> anyhow::Result<u64> {
+        let retain = || {
+            shared
+                .cloned()
+                .unwrap_or_else(|| CowSpanOp::new(op.clone()))
+        };
+        let mut n = 0;
+        let op_id = op_span_id(op);
+        if let Some(pending) = self.pending_roots.get_mut(op_id) {
+            pending.push(retain());
+            return Ok(n);
+        }
+        if let Some(root_id) = direct_pending_parent(op, &self.pending_roots) {
+            let pending = self
+                .pending_roots
+                .remove(&root_id)
+                .ok_or_else(|| anyhow::anyhow!("pending root {root_id} is missing"))?;
+            for pending_op in pending {
+                self.emit_op(&pending_op, Some(&pending_op)).await?;
+                n += 1;
+            }
+        }
+        if is_provisional_root(op) {
+            self.pending_roots.insert(op_id.to_string(), vec![retain()]);
+            return Ok(n);
+        }
+        self.emit_op(op, shared).await?;
+        n += 1;
+        let root = op_root_span_id(op);
+        if self.delivered_root.as_deref() != Some(root) {
+            self.delivered_root = Some(root.to_string());
+        }
+
+        Ok(n)
+    }
+
+    async fn emit_op(&mut self, op: &SpanOp, shared: Option<&CowSpanOp>) -> anyhow::Result<()> {
+        let stored = match shared {
+            Some(op) => op.load_attachments().await?,
+            None => None,
+        };
         let (SpanOp::Insert(row) | SpanOp::Merge(row)) = op;
         let prepared;
-        let op = if row.attachments.is_empty() {
+        let op = if stored.is_none() && row.attachments.is_empty() {
             op
         } else {
             let creds = self
@@ -379,14 +420,14 @@ impl BraintrustSink {
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("missing attachment upload client"))?;
             let mut references = HashMap::new();
-            for attachment in &row.attachments {
+            for attachment in stored.unwrap_or_else(|| row.attachments.clone()) {
                 let key = uuid::Uuid::new_v5(
                     &uuid::Uuid::NAMESPACE_URL,
                     format!("{api}/{}/{}", creds.org_id, attachment.digest).as_bytes(),
                 )
                 .to_string();
                 let reference =
-                    crate::attachments::AttachmentReference::uploaded(key.clone(), attachment);
+                    crate::attachments::AttachmentReference::uploaded(key.clone(), &attachment);
                 if !uploads.completed.contains(&key) {
                     uploads
                         .upload(
@@ -396,11 +437,11 @@ impl BraintrustSink {
                                 attachment.content_type.clone(),
                                 creds.org_id.clone(),
                             ),
-                            &attachment.data,
+                            attachment.data,
                         )
                         .await?;
                 }
-                references.insert(attachment.digest.clone(), reference);
+                references.insert(attachment.digest, reference);
             }
             let mut row = row.clone();
             for value in [&mut row.input, &mut row.output].into_iter().flatten() {
@@ -506,34 +547,17 @@ impl Sink for BraintrustSink {
     }
 
     async fn emit(&mut self, ops: &[SpanOp]) -> anyhow::Result<u64> {
-        let mut n = 0u64;
+        let mut n = 0;
         for op in ops {
-            let op_id = op_span_id(op);
-            if let Some(pending) = self.pending_roots.get_mut(op_id) {
-                pending.push(op.clone());
-                continue;
-            }
-            if let Some(root_id) = direct_pending_parent(op, &self.pending_roots) {
-                let pending = self
-                    .pending_roots
-                    .remove(&root_id)
-                    .ok_or_else(|| anyhow::anyhow!("pending root {root_id} is missing"))?;
-                for pending_op in pending {
-                    self.emit_op(&pending_op).await?;
-                    n += 1;
-                }
-            }
-            if is_provisional_root(op) {
-                self.pending_roots
-                    .insert(op_id.to_string(), vec![op.clone()]);
-                continue;
-            }
-            self.emit_op(op).await?;
-            n += 1;
-            let root = op_root_span_id(op);
-            if self.delivered_root.as_deref() != Some(root) {
-                self.delivered_root = Some(root.to_string());
-            }
+            n += self.emit_one(op, None).await?;
+        }
+        Ok(n)
+    }
+
+    async fn emit_shared(&mut self, ops: &[CowSpanOp]) -> anyhow::Result<u64> {
+        let mut n = 0;
+        for op in ops {
+            n += self.emit_one(op, Some(op)).await?;
         }
         Ok(n)
     }
@@ -608,7 +632,7 @@ fn encode_url_component(value: &str) -> String {
 
 fn direct_pending_parent(
     op: &SpanOp,
-    pending_roots: &HashMap<String, Vec<SpanOp>>,
+    pending_roots: &HashMap<String, Vec<CowSpanOp>>,
 ) -> Option<String> {
     let row = match op {
         SpanOp::Insert(row) | SpanOp::Merge(row) => row,

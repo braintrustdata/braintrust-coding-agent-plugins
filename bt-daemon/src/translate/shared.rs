@@ -2,13 +2,19 @@
 use super::SpanOp;
 use std::sync::{Arc, LazyLock, Weak};
 
-enum Payload {
+#[derive(Clone)]
+struct Payload {
+    op: Operation,
+    attachments: Option<(crate::collections::SessionStorage, u64)>,
+}
+
+enum Operation {
     Ready(SpanOp),
     Deferred(LazyLock<SpanOp, Box<dyn FnOnce() -> SpanOp + Send + Sync>>),
 }
 
-impl Payload {
-    fn op(&self) -> &SpanOp {
+impl Operation {
+    fn get(&self) -> &SpanOp {
         match self {
             Self::Ready(op) => op,
             Self::Deferred(op) => op,
@@ -16,9 +22,9 @@ impl Payload {
     }
 }
 
-impl Clone for Payload {
+impl Clone for Operation {
     fn clone(&self) -> Self {
-        Self::Ready(self.op().clone())
+        Self::Ready(self.get().clone())
     }
 }
 
@@ -40,15 +46,50 @@ impl std::fmt::Debug for CowSpanOp {
 }
 impl CowSpanOp {
     pub fn new(op: SpanOp) -> Self {
-        Self(Arc::new(Payload::Ready(op)))
+        Self(Arc::new(Payload {
+            op: Operation::Ready(op),
+            attachments: None,
+        }))
     }
     pub(crate) fn deferred(build: impl FnOnce() -> SpanOp + Send + Sync + 'static) -> Self {
-        Self(Arc::new(Payload::Deferred(LazyLock::new(Box::new(build)))))
+        Self(Arc::new(Payload {
+            op: Operation::Deferred(LazyLock::new(Box::new(build))),
+            attachments: None,
+        }))
     }
+    pub(crate) fn with_attachments(
+        mut self,
+        storage: crate::collections::SessionStorage,
+        position: u64,
+    ) -> Self {
+        Arc::make_mut(&mut self.0).attachments = Some((storage, position));
+        self
+    }
+
+    pub(crate) async fn load_attachments(
+        &self,
+    ) -> anyhow::Result<Option<Vec<crate::attachments::Attachment>>> {
+        match &self.0.attachments {
+            Some((storage, position)) => storage.attachments_at(*position).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Never populate the canonical payload. Routes, retries and the weak
+    /// replay window share only the position of the durable attachment list.
+    pub(crate) async fn for_send(&self) -> anyhow::Result<Self> {
+        let Some(attachments) = self.load_attachments().await? else {
+            return Ok(self.clone());
+        };
+        let mut op = self.as_ref().clone();
+        op.row_mut().attachments = attachments;
+        Ok(Self::new(op))
+    }
+
     pub fn make_mut(&mut self) -> &mut SpanOp {
-        match Arc::make_mut(&mut self.0) {
-            Payload::Ready(op) => op,
-            Payload::Deferred(op) => LazyLock::force_mut(op),
+        match &mut Arc::make_mut(&mut self.0).op {
+            Operation::Ready(op) => op,
+            Operation::Deferred(op) => LazyLock::force_mut(op),
         }
     }
     pub(crate) fn downgrade(&self) -> WeakSpanOp {
@@ -62,7 +103,7 @@ impl From<SpanOp> for CowSpanOp {
 }
 impl AsRef<SpanOp> for CowSpanOp {
     fn as_ref(&self) -> &SpanOp {
-        self.0.op()
+        self.0.op.get()
     }
 }
 impl std::ops::Deref for CowSpanOp {

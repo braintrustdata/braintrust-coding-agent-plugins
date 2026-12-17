@@ -123,6 +123,16 @@ struct Part {
     include_output: bool,
 }
 
+/// Attachments belong to this operation, even if its input is a delta.
+/// No predecessor needs to be loaded to retrieve its descriptors.
+pub(super) fn attachment_list(
+    bytes: &[u8],
+    delta: bool,
+) -> anyhow::Result<Vec<crate::attachments::Attachment>> {
+    let (mut op, _, _) = unpack(bytes, delta)?;
+    Ok(std::mem::take(&mut op.row_mut().attachments))
+}
+
 fn unpack(bytes: &[u8], delta: bool) -> anyhow::Result<(SpanOp, Option<Part>, Option<usize>)> {
     if !delta {
         let mut op = StoredOp::decode(bytes)?;
@@ -684,6 +694,98 @@ mod tests {
         assert_eq!(
             messages.materialize(),
             json!([{"role":"user","content":"data:text/plain;base64,SGk="}])
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_keeps_media_until_reset_and_send_reads_it_lazily() {
+        use super::super::span_ops::{Handoff, StagedOp};
+        use crate::collections::{SessionStorage, Translated};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        let route = crate::wire::SessionRoute::default();
+        let key = serde_json::to_string(&route).unwrap();
+        let storage = SessionStorage::at(&path).await.unwrap();
+        storage.register(&route).await.unwrap();
+        let (messages, blobs) = crate::attachments::capture_history(|| {
+            let mut messages = Messages::default();
+            messages.push(json!({"role":"user","content":"data:text/plain;base64,SGk="}));
+            messages
+        });
+        let stage = |messages: &Messages| {
+            let mut item = op("media", json!([]), None);
+            item.row_mut().input = None;
+            item.row_mut().message_history = Some(messages.clone());
+            StagedOp::new(item).unwrap()
+        };
+        let state = serde_json::to_vec(&messages).unwrap();
+        assert!(!String::from_utf8_lossy(&state).contains("SGk="));
+        storage
+            .hand_over(&mut Handoff {
+                input: 1,
+                ops: vec![stage(&messages)],
+                history_blobs: vec![blobs.into()],
+                state: Some(state.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        storage.remove_through(&key, 0, 1).await.unwrap();
+        drop(storage);
+        let storage = SessionStorage::at(&path).await.unwrap();
+        let mut restored: Messages =
+            serde_json::from_slice(&storage.continuation().await.unwrap().unwrap()).unwrap();
+        let base = stage(&restored);
+        restored.push(json!({"role":"user","content":"again"}));
+        storage
+            .hand_over(&mut Handoff {
+                input: 2,
+                ops: vec![base, stage(&restored)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let queued = storage
+            .read_after(1, usize::MAX, std::time::Duration::MAX)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .op;
+        assert!(queued.row().attachments.is_empty());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row("SELECT history_base FROM ops WHERE position=3", [], |r| r
+                .get::<_, u64>(
+                0
+            ))
+            .unwrap(),
+            2
+        );
+        db.execute("UPDATE attachment_blobs SET data=x'00'", [])
+            .unwrap();
+        assert!(queued.for_send().await.is_err());
+        db.execute("UPDATE attachment_blobs SET data=x'4869'", [])
+            .unwrap();
+        assert_eq!(
+            queued.for_send().await.unwrap().row().attachments[0].data,
+            b"Hi"
+        );
+        assert!(queued.row().attachments.is_empty());
+        storage
+            .commit_translation(Translated {
+                input: 3,
+                state: Some(b"{}".to_vec()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        storage.remove_through(&key, 1, 3).await.unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM attachment_blobs", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
         );
     }
 }
