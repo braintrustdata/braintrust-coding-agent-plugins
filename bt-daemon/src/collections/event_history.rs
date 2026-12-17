@@ -1,10 +1,12 @@
 //! Append deltas between pending events. SQLite owns both the dependency and
 //! its lifetime: a consumed event stays while an unconsumed event builds on it.
+use crate::translate::{messages::same_message, Messages};
 use crate::wire::RedactedEnvelope;
 use anyhow::{ensure, Context};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
+use std::sync::Arc;
 
 // Native hooks already fuse prior responses into the captured history.
 // Limit this optimization to the usual history fields and leave other
@@ -26,40 +28,89 @@ struct StoredDelta<'a> {
     history: Input<Vec<Value>>,
 }
 
+/// The history of the latest appended event, shared as a message chain, so
+/// an append that extends it need not read it back from SQLite. It is only
+/// useful while that event is pending: once translation consumes it, nothing
+/// builds on it, so the cache is dropped with it.
+#[derive(Clone)]
+pub(super) struct LatestEvent {
+    pub id: u64,
+    pub history: EventHistory,
+}
+
+#[derive(Clone)]
+pub(super) struct EventHistory {
+    path: &'static str,
+    stream: (String, String, String),
+    messages: Messages,
+}
+
+impl EventHistory {
+    fn of(event: &RedactedEnvelope) -> Option<(Self, &[Value])> {
+        let (path, input) = HISTORIES
+            .iter()
+            .find_map(|path| Some((*path, event.payload.pointer(path)?.as_array()?)))?;
+        let stream = (
+            event.source.clone(),
+            event.session_id.clone(),
+            event.event.clone(),
+        );
+        Some((
+            Self {
+                path,
+                stream,
+                messages: Messages::default(),
+            },
+            input,
+        ))
+    }
+
+    /// This event's history as a chain sharing the prefix it has in common
+    /// with `previous`. Returns the shared length.
+    fn extend(mut self, input: &[Value], previous: Option<Self>) -> (Self, usize) {
+        let shared = previous.filter(|p| {
+            p.path == self.path
+                && p.stream == self.stream
+                && p.messages.len() <= input.len()
+                && p.messages
+                    .iter()
+                    .zip(input)
+                    .all(|(a, b)| same_message(a, b))
+        });
+        self.messages = shared.map(|p| p.messages).unwrap_or_default();
+        let start = self.messages.len();
+        self.messages
+            .append(input[start..].iter().cloned().map(Arc::new));
+        (self, start)
+    }
+}
+
+/// Encode `event` as a delta of the event before it, if that is smaller.
+/// Returns the history to cache for the next append once this one commits.
 pub(super) fn encode(
     db: &Connection,
     base: u64,
     event: &mut RedactedEnvelope,
     snapshot_bytes: usize,
-) -> anyhow::Result<Option<Vec<u8>>> {
-    let Some((path, input)) = HISTORIES
-        .iter()
-        .find_map(|path| Some((*path, event.payload.pointer(path)?.as_array()?)))
-    else {
-        return Ok(None);
+    cached: Option<LatestEvent>,
+) -> anyhow::Result<(Option<Vec<u8>>, Option<EventHistory>)> {
+    let Some((history, input)) = EventHistory::of(event) else {
+        return Ok((None, None));
     };
-    if input.is_empty() || snapshot_bytes < 1024 {
-        return Ok(None);
-    }
-    let Some(previous) = load(db, base)? else {
-        return Ok(None);
+    let previous = match cached.filter(|latest| latest.id == base) {
+        // Consuming the base deletes it unless a pending event builds on it.
+        Some(latest) => db
+            .query_row("SELECT 1 FROM events WHERE id=?", [base], |_| Ok(()))
+            .optional()?
+            .map(|()| latest.history),
+        None => load(db, base)?
+            .as_ref()
+            .and_then(EventHistory::of)
+            .map(|(previous, input)| previous.extend(input, None).0),
     };
-    if previous.source != event.source
-        || previous.session_id != event.session_id
-        || previous.event != event.event
-    {
-        return Ok(None);
-    }
-    let Some(prefix) = previous.payload.pointer(path).and_then(Value::as_array) else {
-        return Ok(None);
-    };
-    let Some(current_prefix) = input.get(..prefix.len()) else {
-        return Ok(None);
-    };
-    // Compare serialized values to preserve numeric spelling and object order
-    // with the embedding CLI's serde_json features.
-    if prefix.is_empty() || serde_json::to_vec(prefix)? != serde_json::to_vec(current_prefix)? {
-        return Ok(None);
+    let (history, shared) = history.extend(input, previous);
+    if shared == 0 || snapshot_bytes < 1024 {
+        return Ok((None, Some(history)));
     }
     #[derive(Serialize)]
     struct Delta<'a> {
@@ -68,18 +119,24 @@ pub(super) fn encode(
         history: Input<&'a [Value]>,
     }
     let input = std::mem::replace(
-        event.payload.pointer_mut(path).context("missing history")?,
+        event
+            .payload
+            .pointer_mut(history.path)
+            .context("missing history")?,
         Value::Array(Vec::new()),
     );
     let messages = input.as_array().context("missing event messages")?;
     let bytes = serde_json::to_vec(&Delta {
-        path,
+        path: history.path,
         envelope: event,
         history: Input {
-            input_delta: &messages[prefix.len()..],
+            input_delta: &messages[shared..],
         },
     })?;
-    Ok((bytes.len() < snapshot_bytes).then_some(bytes))
+    Ok((
+        (bytes.len() < snapshot_bytes).then_some(bytes),
+        Some(history),
+    ))
 }
 
 type Row = (bool, Vec<u8>, Option<u64>);

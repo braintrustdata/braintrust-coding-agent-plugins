@@ -119,40 +119,51 @@ impl SessionStorage {
             EventRecord::Control(_) => None,
         };
         let stored = Stored::try_from(&record)?;
-        self.write(move |tx| {
-            let tail: u64 = tx.one("SELECT event_tail FROM session WHERE id=1", [])?;
-            if after.is_some_and(|after| tail > after) {
-                return Ok(None);
-            }
-            let Some((digest, mut identity)) = capture else {
-                return insert(tx, tail, stored, None).map(Some);
-            };
-            if tx.execute(
-                &format!("INSERT OR IGNORE INTO captured(digest,at_ms) VALUES(?,{NOW_MS})"),
-                [digest],
-            )? == 0
-            {
-                return Ok(None);
-            }
-            let previous: Option<Json<RedactedEnvelope>> =
-                tx.one("SELECT identity FROM session WHERE id=1", [])?;
-            if let Some(Json(previous)) = previous {
-                retain_references(&mut identity, &previous);
-            }
-            let delta = match &mut record {
-                EventRecord::Event(event) => {
-                    event_history::encode(tx, tail, event, stored.value.len())?
+        let cached = self.channel().latest_event.lock().clone();
+        let (appended, latest) = self
+            .write(move |tx| {
+                let tail: u64 = tx.one("SELECT event_tail FROM session WHERE id=1", [])?;
+                if after.is_some_and(|after| tail > after) {
+                    return Ok((None, None));
                 }
-                EventRecord::Control(_) => None,
-            };
-            let appended = insert(tx, tail, stored, delta)?;
-            tx.execute(
-                "UPDATE session SET identity=? WHERE id=1",
-                [Json(&identity)],
-            )?;
-            Ok(Some(appended))
-        })
-        .await
+                let Some((digest, mut identity)) = capture else {
+                    return Ok((Some(insert(tx, tail, stored, None)?), None));
+                };
+                if tx.execute(
+                    &format!("INSERT OR IGNORE INTO captured(digest,at_ms) VALUES(?,{NOW_MS})"),
+                    [digest],
+                )? == 0
+                {
+                    return Ok((None, None));
+                }
+                let previous: Option<Json<RedactedEnvelope>> =
+                    tx.one("SELECT identity FROM session WHERE id=1", [])?;
+                if let Some(Json(previous)) = previous {
+                    retain_references(&mut identity, &previous);
+                }
+                let (delta, history) = match &mut record {
+                    EventRecord::Event(event) => {
+                        event_history::encode(tx, tail, event, stored.value.len(), cached)?
+                    }
+                    EventRecord::Control(_) => (None, None),
+                };
+                let appended = insert(tx, tail, stored, delta)?;
+                tx.execute(
+                    "UPDATE session SET identity=? WHERE id=1",
+                    [Json(&identity)],
+                )?;
+                let latest = history.map(|history| event_history::LatestEvent {
+                    id: appended.through,
+                    history,
+                });
+                Ok((Some(appended), latest))
+            })
+            .await?;
+        // Cache only committed history; it is keyed by the event's ID.
+        if appended.is_some() {
+            *self.channel().latest_event.lock() = latest;
+        }
+        Ok(appended)
     }
 
     /// The latest captured event with only state-referencing payload fields.

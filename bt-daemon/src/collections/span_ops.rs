@@ -474,6 +474,7 @@ type ReplayWindow = Vec<(u64, crate::translate::WeakSpanOp, usize)>;
 /// In-memory delivery state shared by every handle on one session database.
 pub(super) struct Channel {
     pub(super) history: super::span_history::LiveHistory,
+    pub(super) latest_event: parking_lot::Mutex<Option<super::event_history::LatestEvent>>,
     published: watch::Sender<u64>,
     live: Multiplexer,
     replay: tokio::sync::Mutex<ReplayWindow>,
@@ -485,6 +486,7 @@ impl Channel {
     pub fn new(tail: u64) -> Self {
         Self {
             history: Default::default(),
+            latest_event: Default::default(),
             published: watch::channel(tail).0,
             live: Multiplexer::default(),
             replay: Default::default(),

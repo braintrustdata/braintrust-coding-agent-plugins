@@ -262,6 +262,13 @@ impl SessionStorage {
             })
             .await?;
         handoff.history_blobs.clear();
+        if handoff.drain.is_none() {
+            // A consumed latest event has nothing left building on it.
+            let mut latest = self.channel().latest_event.lock();
+            if latest.as_ref().is_some_and(|event| event.id <= input) {
+                *latest = None;
+            }
+        }
         if let Some(history) = positions.iter().rev().find_map(|(_, _, h)| h.as_ref()) {
             self.channel().history.remember(history);
         }

@@ -745,3 +745,57 @@ async fn pending_history_has_no_periodic_snapshot_limit() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn appends_extend_the_cached_history_without_reading_it_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = SessionStorage::at(&temp.path().join("cache.sqlite"))
+        .await
+        .unwrap();
+    let mut messages = vec![json!({"content":"cached history ".repeat(1024)})];
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        if i == 2 {
+            // A cache miss would have to decode these rows.
+            storage
+                .run(|db| Ok(db.execute("UPDATE events SET value=x'00'", [])?))
+                .await
+                .unwrap();
+        }
+        messages.push(json!({"content":i}));
+        let payload = json!({"messages":messages});
+        let appended = storage
+            .append(&event("debug", "session", "model", payload), None)
+            .await
+            .unwrap()
+            .unwrap();
+        ids.push(appended.through);
+    }
+    let (last, base) = (ids[2], ids[1]);
+    let (value, stored_base): (Vec<u8>, Option<u64>) = storage
+        .run(move |db| {
+            Ok(
+                db.query_row("SELECT value,base FROM events WHERE id=?", [last], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored_base, Some(base));
+    let delta: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    assert_eq!(delta["history"]["input_delta"], json!([{"content":2}]));
+
+    // Once translation consumes the latest event, nothing builds on it.
+    storage
+        .commit_translation(Translated {
+            input: last,
+            observation: true,
+            ops: vec![],
+            roots: Default::default(),
+            state: None,
+        })
+        .await
+        .unwrap();
+    assert!(storage.channel().latest_event.lock().is_none());
+}
