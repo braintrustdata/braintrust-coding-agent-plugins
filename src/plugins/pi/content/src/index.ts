@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.ts";
-import { legacyContinuationFor, type LegacyContinuation } from "./legacy-session.ts";
 import { runningPiPackage } from "./pi-package.ts";
 import { claimManagedTracingInstance, DaemonClient } from "./runtime/daemon-client.ts";
 import { EXTENSION_VERSION } from "./version.ts";
@@ -121,8 +120,6 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
   if (!claimManagedTracingInstance("pi")) return;
 
   let sessionId: string | undefined;
-  let legacyContinuation: LegacyContinuation | undefined;
-  let legacyContinuationSessionId: string | undefined;
   let lastContext: ExtensionContext | undefined;
   let awaitingFirstToken = false;
   let lastStreamingKeepaliveAt = 0;
@@ -154,9 +151,7 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
   // in the extension and let ordinary Pi callbacks return immediately.
   let forwarding = Promise.resolve();
 
-  const updateSession = async (
-    ctx: ExtensionContext,
-  ): Promise<ReturnType<typeof sessionDescriptor>> => {
+  const updateSession = (ctx: ExtensionContext): ReturnType<typeof sessionDescriptor> => {
     lastContext = ctx;
     const descriptor = sessionDescriptor(ctx);
     if (sessionId !== descriptor.sessionId) {
@@ -164,12 +159,6 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
       traceLinkShown = false;
     }
     sessionId = descriptor.sessionId;
-    if (legacyContinuationSessionId !== descriptor.sessionId) {
-      // The legacy file is immutable migration input. Read it asynchronously
-      // once per Pi session before forwarding its first event.
-      legacyContinuation = await legacyContinuationFor(descriptor.sessionFile);
-      legacyContinuationSessionId = descriptor.sessionId;
-    }
     return descriptor;
   };
 
@@ -225,7 +214,7 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
     timestamp = Date.now(),
     extra: JsonObject = {},
   ): Promise<void> => {
-    const descriptor = ctx ? await updateSession(ctx) : undefined;
+    const descriptor = ctx ? updateSession(ctx) : undefined;
     if (!sessionId) return;
     await client.log({
       source: "pi",
@@ -239,7 +228,6 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
         host_name: PI_HOST_NAME,
         session_file: descriptor?.sessionFile,
         native_session_id: descriptor?.nativeSessionId,
-        legacy_resume: legacyContinuation,
         cwd: ctx?.cwd,
         model: nativePayload(ctx?.model),
         ...extra,
@@ -342,8 +330,6 @@ export default function braintrustPiExtension(pi: ExtensionAPI): void {
     clearTimeout(traceLinkPollTimer);
     traceLinkPollTimer = undefined;
     sessionId = undefined;
-    legacyContinuation = undefined;
-    legacyContinuationSessionId = undefined;
     lastContext = undefined;
     if (ctx.hasUI) {
       ctx.ui.setStatus(STATUS_KEY, undefined);

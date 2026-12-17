@@ -1,4 +1,4 @@
-use super::{ClaudeChildReference, Observation, Reference, Snapshot};
+use super::{ClaudeChildReference, Observation, Reference};
 
 /// Decode the known capture protocol once at the envelope boundary. Native
 /// agent data remains in the raw journal and is decoded by its own translator.
@@ -17,8 +17,6 @@ pub(crate) struct TranscriptPayload {
     pub claude_mirrors: Option<std::collections::BTreeMap<String, Reference>>,
     #[serde(rename = "_bt_transcript_observation")]
     pub observation: Option<Observation>,
-    #[serde(rename = "_bt_transcript_snapshot")]
-    pub snapshot: Option<Snapshot>,
     #[serde(rename = "_bt_transcript_replay")]
     pub replay: Option<bool>,
     #[serde(rename = "_bt_import_through_offset")]
@@ -32,36 +30,14 @@ impl TranscriptPayload {
         serde::Deserialize::deserialize(payload)
     }
 
-    /// Modern Claude observations include a map even when capture found no
-    /// readable files. Its presence must prevent a later native-file reread.
+    /// Claude observations include a map even when capture found no readable
+    /// files. Its presence must prevent a later native-file reread.
     pub fn has_claude_capture(&self) -> bool {
-        self.claude_mirrors.is_some()
-            || self.mirror.is_some()
-            || self.snapshot.is_some()
-            || self.replay.is_some()
+        self.claude_mirrors.is_some() || self.replay.is_some()
     }
 
-    /// The latest observation for the poller, including the legacy single
-    /// reference format. Readers still distinguish a modern map's absence
-    /// from a missing entry so captured absence never falls back to live data.
     pub fn claude_reference(&self, path: &str) -> Option<&Reference> {
-        self.claude_mirrors
-            .as_ref()
-            .and_then(|mirrors| mirrors.get(path))
-            .or_else(|| self.matching_mirror(path))
-    }
-
-    pub fn matching_mirror(&self, path: &str) -> Option<&Reference> {
-        self.mirror
-            .as_ref()
-            .filter(|mirror| mirror.matches_path(path))
-    }
-
-    pub fn snapshot_for(&self, path: &str) -> Option<&str> {
-        self.snapshot
-            .as_ref()
-            .filter(|snapshot| snapshot.path == path)
-            .map(|snapshot| snapshot.contents.as_str())
+        self.claude_mirrors.as_ref()?.get(path)
     }
 
     pub fn native_paths(&self) -> impl Iterator<Item = &str> {
@@ -123,32 +99,21 @@ mod tests {
     }
 
     #[test]
-    fn captured_absence_and_legacy_references_keep_their_meaning() {
+    fn captured_absence_keeps_its_meaning() {
         let payload = TranscriptPayload::decode(&json!({
-            "_bt_claude_transcript_mirrors":{},
-            "_bt_transcript_mirror":{"path":"main","mirror":"legacy","through":42},
-            "_bt_transcript_snapshot":{"path":"main","contents":"snapshot"}
+            "_bt_claude_transcript_mirrors":{"main":{"path":"main","mirror":"captured","through":42}}
         }))
         .unwrap();
         assert!(payload.has_claude_capture());
-        assert!(payload
-            .claude_mirrors
-            .as_ref()
-            .unwrap()
-            .get("main")
-            .is_none());
-        // Pollers can reuse a legacy checkpoint; readers still treat the
-        // explicit empty modern capture as absence instead of falling back.
         assert_eq!(
             payload.claude_reference("main").unwrap().captured_prefix(),
-            Some(("legacy", 42))
+            Some(("captured", 42))
         );
         assert!(payload.claude_reference("child").is_none());
-        assert_eq!(payload.snapshot_for("main"), Some("snapshot"));
-        assert_eq!(payload.snapshot_for("child"), None);
-        let absent = TranscriptPayload::decode(&json!({"_bt_transcript_mirror":{}})).unwrap();
+        let absent =
+            TranscriptPayload::decode(&json!({"_bt_claude_transcript_mirrors":{}})).unwrap();
         assert!(absent.has_claude_capture());
-        assert!(absent.mirror.unwrap().captured_prefix().is_none());
+        assert!(absent.claude_reference("main").is_none());
         assert!(!TranscriptPayload::default().has_claude_capture());
     }
 }

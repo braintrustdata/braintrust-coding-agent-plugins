@@ -48,8 +48,6 @@ struct Completed {
 struct MuseTranslator {
     session_id: String,
     root_id: String,
-    effective_root_id: String,
-    external_parent: Option<String>,
     opened: bool,
     root_created: bool,
     session_metadata: SessionMetadata,
@@ -82,8 +80,6 @@ impl MuseTranslator {
         Self {
             session_id: session_id.into(),
             root_id: ids::span_id(session_id, "root"),
-            effective_root_id: String::new(),
-            external_parent: None,
             opened: false,
             session_metadata: SessionMetadata::default(),
             session_version: None,
@@ -108,20 +104,10 @@ impl MuseTranslator {
             return Ok(Vec::new());
         }
         self.opened = true;
-        let attached = ctx
-            .config
-            .as_ref()
-            .map(|c| c.attached_span_ids())
-            .unwrap_or_default();
-        self.external_parent = attached.0;
-        self.effective_root_id = attached
-            .1
-            .or_else(|| self.external_parent.clone())
-            .unwrap_or_else(|| self.root_id.clone());
         if self.root_created {
             return Ok(Vec::new());
         }
-        let authored = serde_json::to_value(RootMetadata {
+        let metadata = serde_json::to_value(RootMetadata {
             source: "muse",
             session_id: &ctx.session_id,
             username: local_username(),
@@ -129,26 +115,14 @@ impl MuseTranslator {
             adapter_version: e.plugin_version.as_deref(),
             session: &self.session_metadata,
         })?;
-        // Arbitrary user metadata is an intentional JSON merge boundary.
-        let mut metadata = ctx
-            .config
-            .as_ref()
-            .and_then(|c| c.additional_metadata.as_ref())
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if let Value::Object(authored) = authored {
-            metadata.extend(authored);
-        }
         self.root_created = true;
         Ok(vec![SpanOp::Insert(SpanRow {
             span_id: self.root_id.clone(),
-            root_span_id: self.effective_root_id.clone(),
-            parent_span_ids: self.external_parent.clone().into_iter().collect(),
+            root_span_id: self.root_id.clone(),
             name: "Muse Code".into(),
             span_type: SpanType::Task,
             start_ms: Some(e.ts_ms),
-            metadata: Some(Value::Object(metadata)),
+            metadata: Some(metadata),
             ..Default::default()
         })])
     }
@@ -208,7 +182,7 @@ impl MuseTranslator {
                 closed.insert(key);
                 out.push(SpanOp::Merge(SpanRow {
                     span_id: open.id,
-                    root_span_id: self.effective_root_id.clone(),
+                    root_span_id: self.root_id.clone(),
                     parent_span_ids: open.parents,
                     turn_span_id: open.turn_span_id,
                     end_ms: Some(ts),
@@ -245,7 +219,7 @@ impl MuseTranslator {
         let identity = format!("unpaired:{}:{}:{}", e.event, e.ts_ms, e.payload);
         Ok(SpanOp::Insert(SpanRow {
             span_id: ids::span_id(&self.session_id, &identity),
-            root_span_id: self.effective_root_id.clone(),
+            root_span_id: self.root_id.clone(),
             parent_span_ids: vec![self.root_id.clone()],
             name: e.event.clone(),
             span_type: SpanType::Task,
@@ -267,7 +241,7 @@ impl MuseTranslator {
             id,
             SpanRow {
                 span_id: ids::span_id(&self.session_id, &format!("llm:{id}")),
-                root_span_id: self.effective_root_id.clone(),
+                root_span_id: self.root_id.clone(),
                 parent_span_ids: vec![parent.clone()],
                 turn_span_id: (parent != self.root_id).then_some(parent),
                 name: model
@@ -316,7 +290,7 @@ impl MuseTranslator {
             .transpose()?;
         let open = Self::reopen(&mut self.llms, &self.completed_llms, id, &output);
         let mut closed = Self::close(
-            &self.effective_root_id,
+            &self.root_id,
             &mut self.llms,
             id,
             e.ts_ms,
@@ -360,7 +334,7 @@ impl MuseTranslator {
         let error = hook.body.outcome.error_message();
         let open = Self::reopen(&mut self.turns, &self.completed_turns, id, &output);
         let mut out = Self::close(
-            &self.effective_root_id,
+            &self.root_id,
             &mut self.turns,
             id,
             e.ts_ms,
@@ -383,7 +357,7 @@ impl MuseTranslator {
             self.last_completed_turn = Some(id.into());
             out.push(SpanOp::Merge(SpanRow {
                 span_id: self.root_id.clone(),
-                root_span_id: self.effective_root_id.clone(),
+                root_span_id: self.root_id.clone(),
                 output,
                 metrics: Some(serde_json::to_value(&self.usage.totals)?),
                 clear_error: std::mem::take(&mut self.root_retired) && error.is_none(),
@@ -463,7 +437,7 @@ impl AgentTranslator for MuseTranslator {
                         id,
                         SpanRow {
                             span_id: turn_span_id.clone(),
-                            root_span_id: self.effective_root_id.clone(),
+                            root_span_id: self.root_id.clone(),
                             parent_span_ids: vec![self.root_id.clone()],
                             name: "Turn".into(),
                             span_type: SpanType::Task,
@@ -490,7 +464,7 @@ impl AgentTranslator for MuseTranslator {
                     let error = hook.body.outcome.error_message();
                     out.push(SpanOp::Merge(SpanRow {
                         span_id: self.root_id.clone(),
-                        root_span_id: self.effective_root_id.clone(),
+                        root_span_id: self.root_id.clone(),
                         end_ms: Some(e.ts_ms),
                         metadata: if hook.body.reason.is_missing() {
                             None
@@ -548,7 +522,7 @@ impl AgentTranslator for MuseTranslator {
         if self.opened {
             out.push(SpanOp::Merge(SpanRow {
                 span_id: self.root_id.clone(),
-                root_span_id: self.effective_root_id.clone(),
+                root_span_id: self.root_id.clone(),
                 end_ms: Some(self.last_ts),
                 error: Some("Interrupted before completion".into()),
                 ..Default::default()
@@ -588,7 +562,6 @@ mod tests {
     fn context() -> SessionCtx {
         SessionCtx {
             session_id: "muse-fixture-session".into(),
-            config: None,
         }
     }
 

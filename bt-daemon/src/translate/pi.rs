@@ -30,10 +30,7 @@ impl TranslatorFactory for crate::agents::Pi {
         Box::new(PiTranslator {
             session_id: session_id.into(),
             root_span_id: ids::span_id(session_id, "root"),
-            effective_root_span_id: String::new(),
-            external_parent: None,
             opened: false,
-            legacy_root_adopted: false,
             root_model: None,
             root_cwd: None,
             root_name: None,
@@ -85,13 +82,7 @@ struct ToolStart {
 struct PiTranslator {
     session_id: String,
     root_span_id: String,
-    effective_root_span_id: String,
-    external_parent: Option<String>,
     opened: bool,
-    // A legacy state file remains available after migration, so its counters
-    // are initialization input only. Later reopen/replay events must retain
-    // the daemon's accumulated counters and deterministic turn sequence.
-    legacy_root_adopted: bool,
     root_model: Option<String>,
     root_cwd: Option<String>,
     /// The session name last applied to the root span; `None` while it keeps
@@ -132,8 +123,7 @@ impl AgentTranslator for PiTranslator {
     fn handle(&mut self, envelope: &Envelope, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
         self.last_ts = self.last_ts.max(envelope.ts_ms);
         let event = envelope.payload.get("event").unwrap_or(&envelope.payload);
-        // Record the id before opening the root: an adopted legacy root
-        // returns early but still restores this default when a name clears.
+        // Record the id before opening the root, which names itself with it.
         if let Some(id) = SessionIdentity::deserialize(&envelope.payload)
             .ok()
             .and_then(|identity| identity.native_session_id)
@@ -303,7 +293,7 @@ impl PiTranslator {
                     &self.session_id,
                     &format!("llm:{}:{}", self.turn_seq, self.llm_seq),
                 ),
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: vec![turn.clone()],
                 turn_span_id: Some(turn.clone()),
                 name: "llm".into(),
@@ -321,7 +311,7 @@ impl PiTranslator {
             self.total_tools += 1;
             ops.push(SpanOp::Insert(SpanRow {
                 span_id: self.tool_span_id(&call),
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: vec![self.tool_parent(turn, tool.parent_call.as_deref())],
                 turn_span_id: Some(turn.clone()),
                 name: tool.name.clone(),
@@ -347,23 +337,6 @@ impl PiTranslator {
             return Vec::new();
         }
         self.opened = true;
-        if self.legacy_root_adopted {
-            return Vec::new();
-        }
-        if let Some(legacy) = legacy_continuation(&envelope.payload) {
-            self.root_span_id = legacy.root_span_id;
-            self.effective_root_span_id = legacy.trace_root_span_id;
-            self.external_parent = legacy.parent_span_id;
-            self.turn_seq = legacy.total_turns;
-            self.total_tools = legacy.total_tool_calls;
-            self.legacy_root_adopted = true;
-            // The legacy extension already created this root. Re-emitting an
-            // insert could replace its metadata and attachment, so only emit
-            // descendants and terminal aggregate merges from this point on.
-            return Vec::new();
-        }
-        self.external_parent = None;
-        self.effective_root_span_id = self.root_span_id.clone();
         let mut metadata = serde_json::Map::new();
         metadata.insert("session_id".into(), json!(ctx.session_id));
         metadata.insert("source".into(), json!("pi"));
@@ -417,8 +390,7 @@ impl PiTranslator {
         );
         vec![SpanOp::Insert(SpanRow {
             span_id: self.root_span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
-            parent_span_ids: self.external_parent.clone().into_iter().collect(),
+            root_span_id: self.root_span_id.clone(),
             name: self.root_display_name(),
             span_type: SpanType::Task,
             start_ms: Some(envelope.ts_ms),
@@ -451,18 +423,14 @@ impl PiTranslator {
         self.root_name = name;
         Some(SpanOp::Merge(SpanRow {
             span_id: self.root_span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
-            parent_span_ids: self.external_parent.clone().into_iter().collect(),
+            root_span_id: self.root_span_id.clone(),
             name: self.root_display_name(),
             ..Default::default()
         }))
     }
 
     fn root_context_update(&self) -> Option<SpanOp> {
-        if !self.opened
-            || self.legacy_root_adopted
-            || (self.root_model.is_none() && self.root_cwd.is_none())
-        {
+        if !self.opened || (self.root_model.is_none() && self.root_cwd.is_none()) {
             return None;
         }
         let mut metadata = Map::new();
@@ -474,8 +442,7 @@ impl PiTranslator {
         }
         Some(SpanOp::Merge(SpanRow {
             span_id: self.root_span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
-            parent_span_ids: self.external_parent.clone().into_iter().collect(),
+            root_span_id: self.root_span_id.clone(),
             input: Some(json!({"model": self.root_model, "cwd": self.root_cwd})),
             metadata: Some(Value::Object(metadata)),
             ..Default::default()
@@ -534,7 +501,7 @@ impl PiTranslator {
         self.turn = Some((id.clone(), skills));
         ops.push(SpanOp::Insert(SpanRow {
             span_id: id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![self.root_span_id.clone()],
             name: format!("Turn {}", self.turn_seq),
             span_type: SpanType::Task,
@@ -669,7 +636,7 @@ impl PiTranslator {
                 &self.session_id,
                 &format!("llm:{}:{}", self.turn_seq, self.llm_seq),
             ),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![turn.clone()],
             turn_span_id: Some(turn.clone()),
             name: model.clone().unwrap_or_else(|| "llm".into()),
@@ -727,7 +694,7 @@ impl PiTranslator {
         );
         vec![SpanOp::Insert(SpanRow {
             span_id: self.tool_span_id(&id),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![parent],
             turn_span_id: Some(turn.clone()),
             name: name.clone(),
@@ -771,7 +738,7 @@ impl PiTranslator {
         }
         let row = SpanRow {
             span_id: self.tool_span_id(&call),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![self.tool_parent(turn, tracked.parent_call.as_deref())],
             turn_span_id: pending.is_none().then(|| turn.clone()),
             name,
@@ -816,7 +783,7 @@ impl PiTranslator {
         });
         vec![SpanOp::Insert(SpanRow {
             span_id: id,
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![self.root_span_id.clone()],
             name: name.into(),
             span_type: SpanType::Task,
@@ -865,7 +832,7 @@ impl PiTranslator {
         }
         vec![SpanOp::Merge(SpanRow {
             span_id: id,
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![self.root_span_id.clone()],
             end_ms: Some(ts),
             output,
@@ -880,8 +847,7 @@ impl PiTranslator {
         self.branch_summary = None;
         SpanOp::Merge(SpanRow {
             span_id: self.root_span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
-            parent_span_ids: self.external_parent.clone().into_iter().collect(),
+            root_span_id: self.root_span_id.clone(),
             end_ms: Some(ts),
             output: self.last_turn_output.take(),
             metadata: Some(
@@ -891,15 +857,6 @@ impl PiTranslator {
         })
     }
 }
-#[derive(Serialize, Deserialize)]
-struct LegacyContinuation {
-    root_span_id: String,
-    trace_root_span_id: String,
-    parent_span_id: Option<String>,
-    total_turns: u32,
-    total_tool_calls: u32,
-}
-
 /// The native session id the extension adds to every event.
 #[derive(Deserialize)]
 struct SessionIdentity {
@@ -921,35 +878,6 @@ fn present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(deserializer).map(Some)
-}
-
-fn legacy_continuation(payload: &Value) -> Option<LegacyContinuation> {
-    #[derive(Deserialize)]
-    struct ResumePayload {
-        legacy_resume: Option<Resume>,
-    }
-    #[derive(Deserialize)]
-    struct Resume {
-        span: String,
-        trace: Option<String>,
-        parent: Option<String>,
-        turns: u32,
-        tools: u32,
-    }
-    let resume = decode::<ResumePayload>(payload)?.legacy_resume?;
-    if resume.span.is_empty() {
-        return None;
-    }
-    Some(LegacyContinuation {
-        trace_root_span_id: resume
-            .trace
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| resume.span.clone()),
-        root_span_id: resume.span,
-        parent_span_id: resume.parent.filter(|id| !id.is_empty()),
-        total_turns: resume.turns,
-        total_tool_calls: resume.tools,
-    })
 }
 
 /// The request configuration the instrumentation spec allows on LLM spans,

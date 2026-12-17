@@ -25,6 +25,22 @@ fn jsonl(records: &[Value]) -> (String, Vec<u64>) {
     (contents, boundaries)
 }
 
+thread_local! {
+    /// Each test runs on its own thread, so per-thread mirrors keep tests that
+    /// share a native path from racing on one file.
+    static MIRRORS: tempfile::TempDir = tempfile::tempdir().unwrap();
+}
+
+/// Writes the bytes the hook observed where the translator reads them.
+fn captured_transcript(path: &str, contents: &str) -> String {
+    MIRRORS.with(|dir| {
+        let mirror = dir.path().join(path.trim_start_matches('/'));
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        std::fs::write(&mirror, contents).unwrap();
+        mirror.to_str().unwrap().to_owned()
+    })
+}
+
 fn event(
     name: &str,
     ts_ms: i64,
@@ -33,7 +49,10 @@ fn event(
     through: u64,
     extra: Value,
 ) -> Envelope {
-    let full_path = transcript_path.replace("transcript.jsonl", "transcript_full.jsonl");
+    let full_path = captured_transcript(
+        &transcript_path.replace("transcript.jsonl", "transcript_full.jsonl"),
+        transcript,
+    );
     let mut payload = json!({
         "conversationId": "conversation-1",
         "workspacePaths": ["/workspace/demo"],
@@ -45,10 +64,6 @@ fn event(
             "observed_bytes": through,
             "full_path": full_path,
             "full_observed_bytes": through
-        },
-        "_bt_transcript_snapshot": {
-            "path": full_path,
-            "contents": transcript
         }
     });
     if let (Value::Object(payload), Value::Object(extra)) = (&mut payload, extra) {
@@ -130,21 +145,19 @@ fn attached_antigravity_root_merge_preserves_external_identity() {
     components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "conversation-1".into(),
-        config: Some(
-            SessionRoute {
-                destination: Some(TraceDestination::ParentSpan { components }),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
-    let ops = translator
+    let config = SessionRoute {
+        destination: Some(TraceDestination::ParentSpan { components }),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
+    let mut ops = translator
         .handle(
             &event(
                 "Stop",
@@ -157,6 +170,7 @@ fn attached_antigravity_root_merge_preserves_external_identity() {
             &ctx,
         )
         .unwrap();
+    bt_daemon::apply_route("antigravity", &config, &mut ops);
     let rows = reduce(ops);
     let root = rows
         .values()
@@ -204,20 +218,18 @@ fn hooks_and_full_transcript_build_model_and_tool_spans() {
     let mut translator = registry.create("antigravity", "antigravity\u{1f}conversation-1");
     let ctx = SessionCtx {
         session_id: "conversation-1".into(),
-        config: Some(
-            SessionRoute {
-                tags: ["ci".into(), "docs".into()].into_iter().collect(),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
+    let config = SessionRoute {
+        tags: ["ci".into(), "docs".into()].into_iter().collect(),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
     let mut ops = Vec::new();
     ops.extend(
         translator
@@ -288,6 +300,7 @@ fn hooks_and_full_transcript_build_model_and_tool_spans() {
             .unwrap(),
     );
 
+    bt_daemon::apply_route("antigravity", &config, &mut ops);
     assert!(assert_turn_lineage(&ops, |row| row.name.starts_with("Turn ")) >= 3);
     let rows = reduce(ops);
     let root = rows
@@ -343,7 +356,6 @@ fn completed_skill_reads_use_native_tool_identity_and_content() {
     let mut translator = Registry::default_agents().create("antigravity", "conversation-1");
     let ctx = SessionCtx {
         session_id: "conversation-1".into(),
-        config: None,
     };
     let (transcript, boundaries) = jsonl(&[
         json!({"step_index": 1, "type":"VIEW_FILE","status":"COMPLETED",
@@ -380,7 +392,6 @@ fn pre_tool_pair_preserves_start_time_and_reports_failure() {
     let mut translator = registry.create("antigravity", "conversation-2");
     let ctx = SessionCtx {
         session_id: "conversation-2".into(),
-        config: None,
     };
     let mut ops = translator
         .handle(
@@ -484,7 +495,6 @@ fn real_cli_schema_recovers_messages_and_post_only_tool() {
     let mut translator = registry.create("antigravity", "real-conversation");
     let ctx = SessionCtx {
         session_id: "real-conversation".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     ops.extend(
@@ -662,7 +672,6 @@ fn checkpoint_replaces_prior_llm_history() {
     let mut translator = registry.create("antigravity", "checkpoint-conversation");
     let ctx = SessionCtx {
         session_id: "checkpoint-conversation".into(),
-        config: None,
     };
 
     let mut ops = translator
@@ -783,7 +792,6 @@ fn resumed_process_reuses_invocation_zero_without_reparenting_to_turn_one() {
     let mut translator = registry.create("antigravity", "resumed-conversation");
     let ctx = SessionCtx {
         session_id: "resumed-conversation".into(),
-        config: None,
     };
     let mut ops = Vec::new();
 

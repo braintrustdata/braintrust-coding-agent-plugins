@@ -252,7 +252,7 @@ impl MuseTranslator {
         let parent = self.parent(context);
         SpanRow {
             span_id: ids::span_id(&self.session_id, key),
-            root_span_id: self.effective_root_id.clone(),
+            root_span_id: self.root_id.clone(),
             parent_span_ids: vec![parent.clone()],
             turn_span_id: (parent != self.root_id).then_some(parent),
             start_ms: Some(e.ts_ms),
@@ -274,7 +274,7 @@ impl MuseTranslator {
         metadata: Option<Value>,
     ) -> Vec<SpanOp> {
         let mut out = Self::close(
-            &self.effective_root_id,
+            &self.root_id,
             &mut self.events.open,
             key,
             ts,
@@ -450,7 +450,6 @@ mod tests {
             e.session_id = session.into();
             let ctx = SessionCtx {
                 session_id: session.into(),
-                config: None,
             };
             let translator = translators
                 .entry(session.to_owned())
@@ -474,7 +473,6 @@ mod tests {
     fn context() -> SessionCtx {
         SessionCtx {
             session_id: "muse-fixture-session".into(),
-            config: None,
         }
     }
     fn event(name: &str, payload: Value, ts_ms: i64) -> Envelope {

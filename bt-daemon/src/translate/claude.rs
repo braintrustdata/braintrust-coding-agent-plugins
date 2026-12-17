@@ -139,9 +139,7 @@ struct PendingEmission {
 #[derive(Serialize, Deserialize)]
 struct ClaudeTranslator {
     session_id: String,
-    session_span_id: String,
     root_span_id: String,
-    session_parent_span_ids: Vec<String>,
     root_open: bool,
     root_end_ms: Option<i64>,
     root_generation: u32,
@@ -231,9 +229,7 @@ impl ClaudeTranslator {
         let root = ids::span_id(session_id, "root");
         Self {
             session_id: session_id.to_string(),
-            session_span_id: root.clone(),
             root_span_id: root,
-            session_parent_span_ids: Vec::new(),
             root_open: false,
             root_end_ms: None,
             root_generation: 0,
@@ -307,7 +303,6 @@ impl ClaudeTranslator {
             self.turn_limit = None;
             self.last_turn_managed_run_id = None;
             let root = ids::span_id(&self.session_id, &format!("root:{}", self.root_generation));
-            self.session_span_id = root.clone();
             self.root_span_id = root;
             self.root_end_ms = None;
             self.activity_bounds = ActivityBounds::default();
@@ -351,9 +346,8 @@ impl ClaudeTranslator {
             metadata.insert("system_prompt".into(), json!(system_prompt));
         }
         ops.push(SpanOp::Insert(SpanRow {
-            span_id: self.session_span_id.clone(),
+            span_id: self.root_span_id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: self.session_parent_span_ids.clone(),
             name: format!("Claude Code: {workspace}"),
             span_type: SpanType::Task,
             start_ms: Some(if event.event == "PostCompact" {
@@ -423,9 +417,8 @@ impl ClaudeTranslator {
         }
         self.emitted_session_title = Some(title.clone());
         ops.push(SpanOp::Merge(SpanRow {
-            span_id: self.session_span_id.clone(),
+            span_id: self.root_span_id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: self.session_parent_span_ids.clone(),
             name: title.clone(),
             ..Default::default()
         }));
@@ -501,9 +494,7 @@ impl ClaudeTranslator {
                     &self.session_id,
                     &format!("continuation:{}", self.continuation_count),
                 ),
-                owner
-                    .clone()
-                    .unwrap_or_else(|| self.session_span_id.clone()),
+                owner.clone().unwrap_or_else(|| self.root_span_id.clone()),
                 owner,
                 "Continuation: subagent result".to_owned(),
             )
@@ -512,7 +503,7 @@ impl ClaudeTranslator {
             let id = ids::span_id(&self.session_id, &format!("turn:{}", self.turn_count));
             (
                 id.clone(),
-                self.session_span_id.clone(),
+                self.root_span_id.clone(),
                 Some(id),
                 format!("Turn {}", self.turn_count),
             )
@@ -628,7 +619,7 @@ impl ClaudeTranslator {
         ops.push(SpanOp::Merge(SpanRow {
             span_id: id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: vec![self.session_span_id.clone()],
+            parent_span_ids: vec![self.root_span_id.clone()],
             end_ms: Some(end_ms),
             late_merge_key: Some(format!("turn:activity:{end_ms}")),
             ..Default::default()
@@ -729,7 +720,7 @@ impl ClaudeTranslator {
                     .as_ref()
                     .map(|turn| turn.id.clone())
                     .or_else(|| self.last_turn_id.clone())
-                    .unwrap_or_else(|| self.session_span_id.clone()),
+                    .unwrap_or_else(|| self.root_span_id.clone()),
                 user_turn_id: self
                     .turn
                     .as_ref()
@@ -981,7 +972,7 @@ impl ClaudeTranslator {
             .subagents
             .get(&agent_id)
             .map(|agent| vec![agent.parent_span_id.clone()])
-            .unwrap_or_else(|| vec![self.session_span_id.clone()]);
+            .unwrap_or_else(|| vec![self.root_span_id.clone()]);
         let path = hook.agent_transcript_path;
         if let Some(agent) = self.subagents.get_mut(&agent_id) {
             agent.transcript_path = path.clone();
@@ -1418,7 +1409,7 @@ impl ClaudeTranslator {
                                 .get(id.as_str())
                                 .map(|(root, _)| (id.as_str(), root))
                         })
-                        .unwrap_or((&self.session_span_id, &self.root_span_id))
+                        .unwrap_or((&self.root_span_id, &self.root_span_id))
                 } else {
                     (parent, &self.root_span_id)
                 };
@@ -1657,9 +1648,8 @@ impl ClaudeTranslator {
         }
         self.root_end_ms = Some(end_ms);
         ops.push(SpanOp::Merge(SpanRow {
-            span_id: self.session_span_id.clone(),
+            span_id: self.root_span_id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: self.session_parent_span_ids.clone(),
             end_ms: Some(end_ms),
             output: self.last_turn_output.clone(),
             metadata: self
@@ -1702,9 +1692,8 @@ impl ClaudeTranslator {
             ..Default::default()
         }));
         ops.push(SpanOp::Merge(SpanRow {
-            span_id: self.session_span_id.clone(),
+            span_id: self.root_span_id.clone(),
             root_span_id: root_id.clone(),
-            parent_span_ids: self.session_parent_span_ids.clone(),
             metadata: Some(
                 json!({"session_status": "interrupted", "termination_reason": "max_budget_usd"}),
             ),
@@ -1817,9 +1806,8 @@ impl AgentTranslator for ClaudeTranslator {
             if let Some(version) = &self.claude_version {
                 self.claude_version_logged = true;
                 ops.push(SpanOp::Merge(SpanRow {
-                    span_id: self.session_span_id.clone(),
+                    span_id: self.root_span_id.clone(),
                     root_span_id: self.root_span_id.clone(),
-                    parent_span_ids: self.session_parent_span_ids.clone(),
                     metadata: Some(json!({ "claude_code_version": version })),
                     ..Default::default()
                 }));
@@ -1892,7 +1880,7 @@ impl AgentTranslator for ClaudeTranslator {
                     root_span_id: self.root_span_id.clone(),
                     parent_span_ids: vec![turn_span_id
                         .clone()
-                        .unwrap_or_else(|| self.session_span_id.clone())],
+                        .unwrap_or_else(|| self.root_span_id.clone())],
                     turn_span_id,
                     name: "Compaction".into(),
                     span_type: SpanType::Task,
@@ -2231,27 +2219,8 @@ fn read_file_bounded(
     )
 }
 
-fn read_snapshot_bounded(
-    contents: &str,
-    offset: &mut u64,
-    cutoff_ms: Option<i64>,
-    through: Option<u64>,
-) -> Vec<Value> {
-    let len = contents.len() as u64;
-    if *offset > len {
-        *offset = 0;
-    }
-    let mut reader = std::io::BufReader::new(std::io::Cursor::new(contents.as_bytes()));
-    if reader.seek(SeekFrom::Start(*offset)).is_err() {
-        return Vec::new();
-    }
-    let through = through.map(|through| through.min(len));
-    read_buffered_bounded(&mut reader, offset, cutoff_ms, through)
-}
-
-/// Where this event's transcript records should be read from, in preference
-/// order: the daemon's own mirror, then an inline snapshot (older journals),
-/// then the live path.
+/// Where this event's transcript records should be read from: the daemon's
+/// own mirror when capture ran, otherwise the native path.
 fn read_event_records(event: &Envelope, path: &str, offset: &mut u64) -> Vec<Value> {
     let Ok(fields) = TranscriptPayload::decode(&event.payload) else {
         return Vec::new();
@@ -2283,30 +2252,10 @@ fn read_records_for_payload(
         return read_file_bounded(mirror, offset, None, Some(through));
     }
 
-    let mirror = fields.matching_mirror(path);
-    if let Some(mirror) = mirror {
-        if let Some((mirror_path, through)) = mirror.captured_prefix() {
-            // The mirror is byte-identical to the source prefix, so offsets
-            // are interchangeable between them. An import offset is the
-            // tighter bound when present.
-            let through = import_through_offset.unwrap_or(through);
-            let cutoff = import_through_offset.is_none().then_some(event_ts_ms);
-            if std::fs::metadata(mirror_path).is_ok() {
-                return read_file_bounded(mirror_path, offset, cutoff, Some(through));
-            }
-        }
-    }
-
-    // Journals written before transcript mirroring carry the whole file.
-    let snapshot = fields.snapshot_for(path);
-    match (snapshot, import_through_offset) {
-        (Some(contents), through @ Some(_)) => {
-            read_snapshot_bounded(contents, offset, None, through)
-        }
-        (Some(contents), None) => read_snapshot_bounded(contents, offset, Some(event_ts_ms), None),
-        (None, through @ Some(_)) => read_file_bounded(path, offset, None, through),
-        (None, None) if fields.replay == Some(true) => Vec::new(),
-        (None, None) => read_file_bounded(path, offset, Some(event_ts_ms), None),
+    match import_through_offset {
+        Some(through) => read_file_bounded(path, offset, None, Some(through)),
+        None if fields.replay == Some(true) => Vec::new(),
+        None => read_file_bounded(path, offset, Some(event_ts_ms), None),
     }
 }
 
@@ -2518,9 +2467,20 @@ fn turn_input_kind(payload: &Value) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode, parse_rfc3339_timestamp, parse_timestamp_ms, read_snapshot_bounded,
+        decode, parse_rfc3339_timestamp, parse_timestamp_ms, read_buffered_bounded,
         successful_subagent_handback_message, TranscriptEnvelope,
     };
+    use std::io::{Seek, SeekFrom};
+
+    fn read_str(
+        contents: &str,
+        offset: &mut u64,
+        cutoff_ms: Option<i64>,
+    ) -> Vec<serde_json::Value> {
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(contents.as_bytes()));
+        reader.seek(SeekFrom::Start(*offset)).unwrap();
+        read_buffered_bounded(&mut reader, offset, cutoff_ms, None)
+    }
 
     #[test]
     fn transcript_envelope_decodes_native_fixture_rows() {
@@ -2552,11 +2512,10 @@ mod tests {
         });
         let contents = format!("{future_record}\n");
         let mut offset = 0;
-        let records = read_snapshot_bounded(
+        let records = read_str(
             &contents,
             &mut offset,
             Some(parse_rfc3339_timestamp("2026-01-01T00:00:00Z").unwrap()),
-            None,
         );
 
         assert!(records.is_empty());
@@ -2574,16 +2533,13 @@ mod tests {
         let contents = format!("{prefix}{final_row}\r\n");
         let partial = &contents[..prefix.len() + 20];
         let mut offset = 0;
+        assert_eq!(read_str(partial, &mut offset, None), vec![first]);
         assert_eq!(
-            read_snapshot_bounded(partial, &mut offset, None, None),
-            vec![first]
-        );
-        assert_eq!(
-            read_snapshot_bounded(&contents, &mut offset, None, None),
+            read_str(&contents, &mut offset, None),
             vec![final_row],
             "a row split across captures must not be permanently skipped"
         );
-        assert!(read_snapshot_bounded(&contents, &mut offset, None, None).is_empty());
+        assert!(read_str(&contents, &mut offset, None).is_empty());
     }
 
     #[test]

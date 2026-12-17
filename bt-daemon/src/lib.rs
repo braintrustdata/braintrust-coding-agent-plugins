@@ -80,6 +80,11 @@ pub use hook_executable::delegate_hook_executable;
 #[doc(hidden)]
 pub use journal::source_journal_path;
 pub use managed_run::{run_traced, run_traced_with_host};
+/// Route preparation applied to canonical translator output, for integration
+/// tests that check attachment, route metadata and tags.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use pipeline::prepare::apply_route;
 pub use plugin_diagnostics::PluginDiagnostic;
 pub use plugin_eval::{
     EvalArgs, EvalArm, EvalSource, EvalSyncSummary, SyncedDataset, SyncedExperiment,

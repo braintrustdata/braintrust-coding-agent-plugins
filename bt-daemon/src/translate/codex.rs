@@ -71,9 +71,7 @@ impl TranslatorFactory for crate::agents::Codex {
         let root_span_id = ids::span_id(session_id, "root");
         Box::new(CodexTranslator {
             session_id: session_id.to_string(),
-            root_span_id: root_span_id.clone(),
-            effective_root_span_id: root_span_id,
-            external_parent_span_id: None,
+            root_span_id,
             root_opened: false,
             main_root_start_ms: None,
             first_observed_ms: None,
@@ -280,9 +278,6 @@ struct CodexTranslator {
     session_id: String,
     /// The daemon-owned session row. Child spans always parent to this id.
     root_span_id: String,
-    /// The destination trace root, which may be supplied by an attached parent.
-    effective_root_span_id: String,
-    external_parent_span_id: Option<String>,
     root_opened: bool,
     main_root_start_ms: Option<i64>,
     first_observed_ms: Option<i64>,
@@ -496,7 +491,7 @@ impl CodexTranslator {
 
     fn scope_root_parent_span_ids(&self, scope: &Scope) -> Vec<String> {
         match scope.kind {
-            ScopeKind::Main => self.external_parent_span_id.clone().into_iter().collect(),
+            ScopeKind::Main => Vec::new(),
             ScopeKind::Subagent => vec![scope
                 .spawning_turn_span_id
                 .clone()
@@ -551,8 +546,7 @@ impl CodexTranslator {
         };
         ops.push(SpanOp::Merge(SpanRow {
             span_id: self.root_span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
-            parent_span_ids: self.external_parent_span_id.clone().into_iter().collect(),
+            root_span_id: self.root_span_id.clone(),
             name: name.clone(),
             late_merge_key: Some(format!("session:name:{ts_ms}")),
             ..Default::default()
@@ -574,8 +568,7 @@ impl CodexTranslator {
             .and_then(|scope| scope.model.clone());
         ops.push(SpanOp::Merge(SpanRow {
             span_id: self.root_span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
-            parent_span_ids: self.external_parent_span_id.clone().into_iter().collect(),
+            root_span_id: self.root_span_id.clone(),
             input: Some(json!({
                 "model": model,
                 "cwd": self.root_cwd,
@@ -609,7 +602,7 @@ impl CodexTranslator {
                 .unwrap_or_else(|| vec![self.root_span_id.clone()]);
             ops.push(SpanOp::Merge(SpanRow {
                 span_id,
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids,
                 metadata: Some(json!({ "compaction": { "trigger": trigger } })),
                 ..Default::default()
@@ -784,7 +777,7 @@ impl CodexTranslator {
                             };
                             ops.push(SpanOp::Merge(SpanRow {
                                 span_id: scope.turn_parent_span_id.clone(),
-                                root_span_id: self.effective_root_span_id.clone(),
+                                root_span_id: self.root_span_id.clone(),
                                 parent_span_ids: self.scope_root_parent_span_ids(scope),
                                 input: Some(input),
                                 metadata: Some(metadata),
@@ -796,7 +789,7 @@ impl CodexTranslator {
                         }) {
                             ops.push(SpanOp::Merge(SpanRow {
                                 span_id: turn.span_id.clone(),
-                                root_span_id: self.effective_root_span_id.clone(),
+                                root_span_id: self.root_span_id.clone(),
                                 parent_span_ids: vec![scope.turn_parent_span_id.clone()],
                                 metadata: Some(json!({ "model": m })),
                                 ..Default::default()
@@ -890,7 +883,7 @@ impl CodexTranslator {
                 scope.root_created = true;
                 ops.push(SpanOp::Insert(SpanRow {
                     span_id: self.root_span_id.clone(),
-                    root_span_id: self.effective_root_span_id.clone(),
+                    root_span_id: self.root_span_id.clone(),
                     parent_span_ids: self.scope_root_parent_span_ids(scope),
                     name,
                     span_type: SpanType::Task,
@@ -917,7 +910,7 @@ impl CodexTranslator {
                     .unwrap_or_else(|| self.root_span_id.clone());
                 ops.push(SpanOp::Insert(SpanRow {
                     span_id: scope.turn_parent_span_id.clone(),
-                    root_span_id: self.effective_root_span_id.clone(),
+                    root_span_id: self.root_span_id.clone(),
                     parent_span_ids: vec![parent],
                     turn_span_id: scope.owner_turn_span_id.clone(),
                     name: format!("subagent: {agent_id}"),
@@ -959,7 +952,7 @@ impl CodexTranslator {
         }
         ops.push(SpanOp::Insert(SpanRow {
             span_id: span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![scope.turn_parent_span_id.clone()],
             name: format!("turn: {turn_id}"),
             span_type: SpanType::Task,
@@ -1037,7 +1030,7 @@ impl CodexTranslator {
             }
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: turn.span_id.clone(),
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: vec![turn_parent_span_id],
                 input: Some(json!(text)),
                 metadata: explicit_skill_metadata(&turn.explicit_skill_names),
@@ -1067,7 +1060,7 @@ impl CodexTranslator {
         }
         ops.push(SpanOp::Merge(SpanRow {
             span_id: turn.span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![turn_parent_span_id],
             metadata: explicit_skill_metadata(&turn.explicit_skill_names),
             ..Default::default()
@@ -1098,7 +1091,7 @@ impl CodexTranslator {
             }
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: turn.span_id.clone(),
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: vec![turn_parent_span_id],
                 input: Some(Value::Array(content)),
                 metadata: explicit_skill_metadata(&turn.explicit_skill_names),
@@ -1137,7 +1130,7 @@ impl CodexTranslator {
         let turn_id = turn.turn_id.clone();
         ops.push(SpanOp::Insert(SpanRow {
             span_id: span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             turn_span_id: self.turn_owners.get(&turn_span).cloned(),
             parent_span_ids: vec![turn_span],
             name,
@@ -1301,7 +1294,7 @@ impl CodexTranslator {
         let polling_session = command_poll_session(&tool_name, input.as_ref());
         ops.push(SpanOp::Insert(SpanRow {
             span_id: span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             turn_span_id: self.turn_owners.get(&turn_span).cloned(),
             parent_span_ids: vec![turn_span],
             name: tool_name.clone(),
@@ -1374,7 +1367,7 @@ impl CodexTranslator {
                         ops.push(SpanOp::Merge(SpanRow {
                             span_id: original.span_id,
                             name,
-                            root_span_id: self.effective_root_span_id.clone(),
+                            root_span_id: self.root_span_id.clone(),
                             parent_span_ids: self.turn_parent_span_ids(&original.turn_id),
                             late_merge_key: Some(format!("codex:skill-completed:{call_id}")),
                             metadata: Some(Value::Object(metadata)),
@@ -1402,7 +1395,7 @@ impl CodexTranslator {
         ops.push(SpanOp::Merge(SpanRow {
             span_id: tool.span_id.clone(),
             name,
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: self.turn_parent_span_ids(&tool.turn_id),
             end_ms: Some(ts),
             output,
@@ -1472,7 +1465,7 @@ impl CodexTranslator {
         };
         ops.push(SpanOp::Merge(SpanRow {
             span_id: llm.span_id,
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: self.turn_parent_span_ids(&llm.turn_id),
             end_ms: Some(end),
             output,
@@ -1547,7 +1540,7 @@ impl CodexTranslator {
             };
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: llm.span_id,
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: vec![turn_span_id],
                 end_ms: Some(if interruption_reason.is_some() && !has_open_tool {
                     ts.max(llm.start_ms)
@@ -1599,7 +1592,7 @@ impl CodexTranslator {
         ops.push(SpanOp::Merge(SpanRow {
             span_id: turn.span_id,
             input,
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![scope.turn_parent_span_id.clone()],
             end_ms,
             output,
@@ -1634,7 +1627,7 @@ impl CodexTranslator {
                 }
                 ops.push(SpanOp::Merge(SpanRow {
                     span_id: tool.span_id,
-                    root_span_id: self.effective_root_span_id.clone(),
+                    root_span_id: self.root_span_id.clone(),
                     parent_span_ids: parent_span_ids.clone(),
                     end_ms: Some(end_ms.map_or_else(
                         || tool.start_ms.saturating_add(MAX_OPEN_TOOL_SPAN_MS),
@@ -1684,7 +1677,7 @@ impl CodexTranslator {
         // Relabel the turn as a compaction span.
         ops.push(SpanOp::Merge(SpanRow {
             span_id: turn_span.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             parent_span_ids: vec![scope.turn_parent_span_id.clone()],
             name: "compaction".to_string(),
             span_type: SpanType::Task,
@@ -1708,7 +1701,7 @@ impl CodexTranslator {
             .unwrap_or_else(|| "compaction".to_string());
         ops.push(SpanOp::Insert(SpanRow {
             span_id: span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
+            root_span_id: self.root_span_id.clone(),
             turn_span_id: self.turn_owners.get(&turn_span).cloned(),
             parent_span_ids: vec![turn_span.clone()],
             name: name.clone(),
@@ -1753,8 +1746,7 @@ impl CodexTranslator {
         let output = main_scope.and_then(|scope| scope.last_turn_output.clone());
         ops.push(SpanOp::Merge(SpanRow {
             span_id: self.root_span_id.clone(),
-            root_span_id: self.effective_root_span_id.clone(),
-            parent_span_ids: self.external_parent_span_id.clone().into_iter().collect(),
+            root_span_id: self.root_span_id.clone(),
             end_ms: Some(end_ms),
             output,
             late_merge_key: Some(format!("session:stop:{end_ms}")),
@@ -1785,7 +1777,7 @@ impl CodexTranslator {
             // End the subagent root span.
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: scope.turn_parent_span_id.clone(),
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: self.scope_root_parent_span_ids(&scope),
                 end_ms: Some(end),
                 ..Default::default()
@@ -1807,7 +1799,7 @@ impl CodexTranslator {
             };
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: llm.span_id,
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: self.turn_parent_span_ids(&llm.turn_id),
                 end_ms: end_ms.or(Some(llm.last_output_ms)),
                 output,
@@ -1821,7 +1813,7 @@ impl CodexTranslator {
         for tool in tools {
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: tool.span_id,
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: self.turn_parent_span_ids(&tool.turn_id),
                 end_ms: Some(end_ms.map_or_else(
                     || tool.start_ms.saturating_add(MAX_OPEN_TOOL_SPAN_MS),
@@ -1835,7 +1827,7 @@ impl CodexTranslator {
         for turn in scope.open_turns.drain(..) {
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: turn.span_id,
-                root_span_id: self.effective_root_span_id.clone(),
+                root_span_id: self.root_span_id.clone(),
                 parent_span_ids: vec![scope.turn_parent_span_id.clone()],
                 end_ms: end_ms.filter(|end| *end >= turn.start_ms),
                 ..Default::default()

@@ -59,7 +59,6 @@ impl Harness {
             translator: Registry::default_agents().create("cursor", session),
             ctx: SessionCtx {
                 session_id: session.into(),
-                config: None,
             },
             ops: Vec::new(),
             ledger: IdentityLedger::default(),
@@ -434,21 +433,19 @@ fn synthetic_attached_session_preserves_external_identity_across_all_merges() {
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
     components.span_id = Some("external-parent".parse().unwrap());
     components.root_span_id = Some("external-root".parse().unwrap());
-    h.ctx.config = Some(
-        SessionRoute {
-            destination: Some(TraceDestination::ParentSpan { components }),
-            tags: ["custom-tag".into()].into_iter().collect(),
-            additional_metadata: Some(json!({"team":"audit","_bt_secret":"hidden"})),
-            ..Default::default()
-        }
-        .with_auth(BackendAuth {
-            token: "private-token".into(),
-            api_url: None,
-            app_url: None,
-            org_name: None,
-            org_id: None,
-        }),
-    );
+    let config = SessionRoute {
+        destination: Some(TraceDestination::ParentSpan { components }),
+        tags: ["custom-tag".into()].into_iter().collect(),
+        additional_metadata: Some(json!({"team":"audit","_bt_secret":"hidden"})),
+        ..Default::default()
+    }
+    .with_auth(BackendAuth {
+        token: "private-token".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
     h.handle(&event(
         "beforeSubmitPrompt",
         100,
@@ -466,6 +463,7 @@ fn synthetic_attached_session_preserves_external_identity_across_all_merges() {
         json!({"reason":"completed","final_status":"completed","model":"audit-model","workspace_roots":["/audit/second-workspace"]}),
     ));
     h.finish();
+    bt_daemon::apply_route("cursor", &config, &mut h.ops);
     let root = h
         .inserted(SpanType::Task)
         .into_iter()
@@ -1988,7 +1986,6 @@ fn synthetic_failed_tool_without_result_does_not_invent_an_empty_model_input_mes
 fn malformed_hooks_fail_the_event_instead_of_dropping_fields() {
     let ctx = SessionCtx {
         session_id: "test-session".into(),
-        config: None,
     };
     for (kind, payload) in [
         (
@@ -2031,7 +2028,6 @@ fn unexpected_transcript_record_types_fail_the_event() {
     let through = std::fs::metadata(&transcript).unwrap().len();
     let ctx = SessionCtx {
         session_id: "test-session".into(),
-        config: None,
     };
     let mut translator = Registry::default_agents().create("cursor", "test-session");
     let error = translator

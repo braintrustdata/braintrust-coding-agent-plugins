@@ -25,14 +25,12 @@ mod grok_references;
 mod observation;
 mod payload;
 mod reference;
-mod snapshot;
 
 pub(crate) use claude_child_reference::ClaudeChildReference;
 pub(crate) use grok_references::GrokReferences;
 pub(crate) use observation::Observation;
 pub(crate) use payload::TranscriptPayload;
 pub(crate) use reference::Reference;
-pub(crate) use snapshot::Snapshot;
 
 /// Namespace for mirror file names (distinct from the span-id namespace).
 const NAMESPACE: Uuid = Uuid::from_u128(0x3d51_9a02_7c64_4b8f_9e17_a2c5_0d63_88f1);

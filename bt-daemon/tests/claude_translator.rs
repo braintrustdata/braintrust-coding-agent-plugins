@@ -41,20 +41,10 @@ fn claude_event(session_id: &str, event: &str, ts_ms: i64, payload: Value) -> En
     }
 }
 
-/// How a replayed event points at its transcript bytes.
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    /// The daemon's append-only mirror plus a high-water offset (current).
-    Mirror,
-    /// The whole transcript inlined into the event (pre-mirror journals).
-    Snapshot,
-}
-
+/// Replays a recorded fixture against its final transcript files. Reading
+/// the native path bounds each event by its timestamp, which reproduces the
+/// bytes a live hook would have observed.
 fn replay(name: &str) -> Vec<SpanOp> {
-    replay_from(name, Source::Mirror)
-}
-
-fn replay_from(name: &str, source: Source) -> Vec<SpanOp> {
     let dir = fixture(name);
     let contents = std::fs::read_to_string(dir.join("events.ndjson")).unwrap();
     let first: Value = serde_json::from_str(contents.lines().next().unwrap()).unwrap();
@@ -63,7 +53,6 @@ fn replay_from(name: &str, source: Source) -> Vec<SpanOp> {
     let mut translator = registry.create("claude-code", session_id);
     let ctx = SessionCtx {
         session_id: session_id.to_string(),
-        config: None,
     };
     let mut ops = Vec::new();
 
@@ -78,23 +67,6 @@ fn replay_from(name: &str, source: Source) -> Vec<SpanOp> {
             let local = dir.join("transcripts").join(basename);
             if local.exists() {
                 payload[field] = json!(local.to_str().unwrap());
-                let contents = std::fs::read_to_string(&local).unwrap();
-                payload[match source {
-                    Source::Mirror => "_bt_transcript_mirror",
-                    Source::Snapshot => "_bt_transcript_snapshot",
-                }] = match source {
-                    // The mirror is byte-identical to the source prefix, so
-                    // the fixture file stands in for it directly.
-                    Source::Mirror => json!({
-                        "path": local.to_str().unwrap(),
-                        "mirror": local.to_str().unwrap(),
-                        "through": contents.len() as u64,
-                    }),
-                    Source::Snapshot => json!({
-                        "path": local.to_str().unwrap(),
-                        "contents": contents,
-                    }),
-                };
             }
         }
         let ts_ms = chrono::DateTime::parse_from_rfc3339(record["ts"].as_str().unwrap())
@@ -118,11 +90,21 @@ fn replay_from(name: &str, source: Source) -> Vec<SpanOp> {
             ops.extend(batch);
         }
     }
-    ops.extend(translator.flush(&ctx).unwrap());
+    ops.extend(translator.finalize(&ctx).unwrap());
     while let Some(batch) = translator.drain_pending(&ctx).unwrap() {
         ops.extend(batch);
     }
     ops
+}
+
+/// Journals a captured transcript the way dispatch does: the daemon's mirror
+/// file plus the byte boundary observed at the hook.
+fn captured(dir: &Path, path: &str, contents: &str) -> Value {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mirror = dir.join(format!("mirror-{id}.jsonl"));
+    std::fs::write(&mirror, contents).unwrap();
+    json!({path: {"path": path, "mirror": mirror, "through": contents.len()}})
 }
 
 fn reduce(ops: Vec<SpanOp>) -> HashMap<String, SpanRow> {
@@ -178,7 +160,7 @@ fn tool_span<'a>(rows: &'a HashMap<String, SpanRow>, call_id: &str) -> &'a SpanR
 #[test]
 fn every_span_under_a_turn_carries_its_turn_span_id() {
     for name in ["test-fixture", "example-simple", "subagent-compact"] {
-        let ops = replay_from(name, Source::Mirror);
+        let ops = replay(name);
         let llm_spans = ops
             .iter()
             .filter(|op| matches!(op, SpanOp::Insert(row) if row.span_type == SpanType::Llm))
@@ -190,32 +172,6 @@ fn every_span_under_a_turn_carries_its_turn_span_id() {
             stamped > llm_spans,
             "{name}: expected turns, LLM calls, and tools"
         );
-    }
-}
-
-/// Journals recorded before transcript mirroring inline the whole transcript.
-/// Both forms must translate identically, so upgrading the daemon neither
-/// changes live output nor breaks recovery from an existing journal.
-#[test]
-fn mirror_and_inline_snapshot_transcripts_translate_identically() {
-    for name in ["test-fixture", "example-simple", "subagent-compact"] {
-        let mirrored = reduce(replay_from(name, Source::Mirror));
-        let inlined = reduce(replay_from(name, Source::Snapshot));
-        assert_eq!(
-            mirrored.len(),
-            inlined.len(),
-            "{name}: span count differs between mirror and inline snapshot"
-        );
-        for (span_id, row) in &mirrored {
-            let other = inlined
-                .get(span_id)
-                .unwrap_or_else(|| panic!("{name}: {span_id} missing from the inline replay"));
-            assert_eq!(
-                serde_json::to_value(row).unwrap(),
-                serde_json::to_value(other).unwrap(),
-                "{name}: {span_id} differs between mirror and inline snapshot"
-            );
-        }
     }
 }
 
@@ -330,22 +286,20 @@ fn claude_additional_metadata_reaches_roots_without_overriding_session_fields() 
     components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "session".into(),
-        config: Some(
-            SessionRoute {
-                destination: Some(TraceDestination::ParentSpan { components }),
-                additional_metadata: Some(json!({"team": "platform", "source": "custom"})),
-                tags: ["ci".into(), "docs".into()].into_iter().collect(),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
+    let config = SessionRoute {
+        destination: Some(TraceDestination::ParentSpan { components }),
+        additional_metadata: Some(json!({"team": "platform", "source": "custom"})),
+        tags: ["ci".into(), "docs".into()].into_iter().collect(),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
     let event = |name: &str, ts_ms: i64| {
         claude_event(
             "session",
@@ -358,6 +312,7 @@ fn claude_additional_metadata_reaches_roots_without_overriding_session_fields() 
         .handle(&event("UserPromptSubmit", 1), &ctx)
         .unwrap();
     ops.extend(translator.handle(&event("SessionEnd", 2), &ctx).unwrap());
+    bt_daemon::apply_route("claude-code", &config, &mut ops);
     let rows = reduce(ops);
     let root = rows
         .values()
@@ -376,7 +331,6 @@ fn claude_passive_hooks_do_not_create_blank_session_traces() {
     let mut translator = registry.create("claude-code", "idle-session");
     let ctx = SessionCtx {
         session_id: "idle-session".into(),
-        config: None,
     };
     let event =
         |name: &str, ts_ms: i64, payload: Value| claude_event("idle-session", name, ts_ms, payload);
@@ -443,7 +397,6 @@ fn claude_turns_capture_the_effective_permission_mode_and_effort() {
     let mut translator = registry.create("claude-code", "permission-session");
     let ctx = SessionCtx {
         session_id: "permission-session".into(),
-        config: None,
     };
     let event = |name: &str, ts_ms: i64, payload: Value| {
         claude_event("permission-session", name, ts_ms, payload)
@@ -513,7 +466,6 @@ fn claude_subagent_start_requires_only_a_nonempty_agent_id() {
     let registry = Registry::default_agents();
     let ctx = SessionCtx {
         session_id: "subagent-session".into(),
-        config: None,
     };
     let start = |payload: Value| {
         let mut translator = registry.create("claude-code", "subagent-session");
@@ -548,7 +500,6 @@ fn claude_ignores_untracked_empty_type_subagent_stops() {
     let mut translator = registry.create("claude-code", "internal-completions");
     let ctx = SessionCtx {
         session_id: "internal-completions".into(),
-        config: None,
     };
     let event = |name, ts_ms, payload| claude_event(&ctx.session_id, name, ts_ms, payload);
     let internal_stop = |agent_id| {
@@ -593,7 +544,6 @@ fn claude_subagent_stops_preserve_lifecycle_and_missing_start_recovery() {
     let mut translator = registry.create("claude-code", "subagent-recovery");
     let ctx = SessionCtx {
         session_id: "subagent-recovery".into(),
-        config: None,
     };
     let event = |name, ts_ms, payload| claude_event(&ctx.session_id, name, ts_ms, payload);
     let mut ops = Vec::new();
@@ -675,7 +625,6 @@ fn claude_subagent_handback_report_is_the_span_output() {
     let mut translator = registry.create("claude-code", "subagent-handback");
     let ctx = SessionCtx {
         session_id: "subagent-handback".into(),
-        config: None,
     };
     let event = |name, ts_ms, payload| claude_event(&ctx.session_id, name, ts_ms, payload);
     let report = "The implementation is complete; these are the findings.";
@@ -789,7 +738,6 @@ fn claude_captures_subagent_model_call_appended_after_stop() {
     let mut translator = registry.create("claude-code", "late-subagent");
     let ctx = SessionCtx {
         session_id: "late-subagent".into(),
-        config: None,
     };
     let path = transcript.to_str().unwrap();
     let mut ops = Vec::new();
@@ -866,7 +814,6 @@ fn claude_deferred_subagent_without_stop_is_emitted_at_session_end() {
     let mut translator = registry.create("claude-code", "nested-interrupted");
     let ctx = SessionCtx {
         session_id: "nested-interrupted".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for event in [
@@ -915,7 +862,6 @@ fn claude_nested_agents_keep_native_parent_with_concurrent_launches() {
     let mut translator = registry.create("claude-code", "nested-live");
     let ctx = SessionCtx {
         session_id: "nested-live".into(),
-        config: None,
     };
     let events = [
         claude_event(
@@ -1017,7 +963,6 @@ fn claude_subagent_stop_recovers_handback_from_transcript_without_post_tool_hook
     let mut translator = registry.create("claude-code", "subagent-transcript-recovery");
     let ctx = SessionCtx {
         session_id: "subagent-transcript-recovery".into(),
-        config: None,
     };
     let path = transcript.to_str().unwrap();
     let events = [
@@ -1134,7 +1079,6 @@ fn claude_tool_hook_outcomes_distinguish_denials_failures_and_successes() {
     let mut translator = registry.create("claude-code", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let event = |name: &str, payload: Value| claude_event("s", name, 1, payload);
     let mut ops = Vec::new();
@@ -1227,6 +1171,7 @@ fn claude_tool_hook_outcomes_distinguish_denials_failures_and_successes() {
 
 #[test]
 fn claude_recovered_tool_results_determine_outcome_without_boundary_errors() {
+    let mirrors = tempfile::tempdir().unwrap();
     let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
         .unwrap()
         .timestamp_millis();
@@ -1284,7 +1229,6 @@ fn claude_recovered_tool_results_determine_outcome_without_boundary_errors() {
     let mut translator = registry.create("claude-code", "recovered-outcomes");
     let ctx = SessionCtx {
         session_id: "recovered-outcomes".into(),
-        config: None,
     };
     let event = |name: &str, ts_ms: i64, payload: Value| {
         claude_event("recovered-outcomes", name, ts_ms, payload)
@@ -1344,7 +1288,7 @@ fn claude_recovered_tool_results_determine_outcome_without_boundary_errors() {
                     json!({
                         "session_id":"recovered-outcomes",
                         "transcript_path":transcript_path,
-                        "_bt_transcript_snapshot":{"path":transcript_path,"contents":contents}
+                        "_bt_claude_transcript_mirrors":captured(mirrors.path(), transcript_path, &contents)
                     }),
                 ),
                 &ctx,
@@ -1405,7 +1349,6 @@ fn claude_unfinished_tools_are_cancelled_at_explicit_boundaries() {
     let mut translator = registry.create("claude-code", "boundary-cancellation");
     let ctx = SessionCtx {
         session_id: "boundary-cancellation".into(),
-        config: None,
     };
     let event = |name: &str, ts_ms: i64, payload: Value| {
         claude_event("boundary-cancellation", name, ts_ms, payload)
@@ -1459,7 +1402,6 @@ fn claude_pairs_tool_lifecycle_and_records_stop_failures() {
     let mut translator = registry.create("claude-code", "lifecycle");
     let ctx = SessionCtx {
         session_id: "lifecycle".into(),
-        config: None,
     };
     let event = |name: &str, ts_ms: i64, payload: Value| {
         let mut event = claude_event("lifecycle", name, ts_ms, payload);
@@ -1512,7 +1454,6 @@ fn claude_post_compact_starts_a_root_when_it_is_the_first_trace_event() {
     let mut translator = Registry::default_agents().create("claude-code", "compact-only");
     let ctx = SessionCtx {
         session_id: "compact-only".into(),
-        config: None,
     };
     let ops = translator
         .handle(
@@ -1544,7 +1485,6 @@ fn claude_user_cancellation_reason_is_not_recorded_as_an_error() {
     let mut translator = Registry::default_agents().create("claude-code", "user-cancel");
     let ctx = SessionCtx {
         session_id: "user-cancel".into(),
-        config: None,
     };
     let mut ops = translator
         .handle(
@@ -1586,7 +1526,6 @@ fn claude_tool_spans_show_hook_rewritten_executed_input() {
     let mut translator = registry.create("claude-code", "rewrite");
     let ctx = SessionCtx {
         session_id: "rewrite".into(),
-        config: None,
     };
     let call = |name: &str, tool: &str, id: &str, input: Value| {
         claude_event(
@@ -1731,7 +1670,6 @@ fn claude_groups_streamed_rows_and_reads_late_final_output_at_session_end() {
     let mut translator = registry.create("claude-code", "streamed");
     let ctx = SessionCtx {
         session_id: "streamed".into(),
-        config: None,
     };
     let event =
         |name: &str, ts_ms: i64, payload: Value| claude_event("streamed", name, ts_ms, payload);
@@ -1848,7 +1786,6 @@ fn replay_continuation_events(
     let mut translator = Registry::default_agents().create("claude-code", session);
     let ctx = SessionCtx {
         session_id: session.into(),
-        config: None,
     };
     let mut ops = Vec::new();
     feed_events(&mut translator, &ctx, events, &mut ops);
@@ -1860,6 +1797,7 @@ fn replay_continuation_events(
 
 #[test]
 fn claude_handbacks_continue_the_originating_human_turn_with_real_model_work() {
+    let mirrors = tempfile::tempdir().unwrap();
     let notification = "<task-notification>\n<task-id>fork-1</task-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n<result>Done</result>\n</task-notification>";
     let message = "<agent-message from=\"fork-1\">Done</agent-message>";
     let transcript = json!({
@@ -1931,10 +1869,11 @@ fn claude_handbacks_continue_the_originating_human_turn_with_real_model_work() {
                     json!({
                         "last_assistant_message": "The fork finished.",
                         "transcript_path": "C:\\sessions\\main.jsonl",
-                        "_bt_transcript_snapshot": {
-                            "path": "C:\\sessions\\main.jsonl",
-                            "contents": format!("{transcript}\n")
-                        }
+                        "_bt_claude_transcript_mirrors": captured(
+                            mirrors.path(),
+                            "C:\\sessions\\main.jsonl",
+                            &format!("{transcript}\n"),
+                        )
                     }),
                 ),
                 (
@@ -2238,7 +2177,6 @@ fn claude_activity_after_session_end_starts_a_new_root_generation() {
     let mut translator = registry.create("claude-code", session);
     let ctx = SessionCtx {
         session_id: session.into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for (name, ts, payload) in [
@@ -2292,6 +2230,7 @@ fn claude_activity_after_session_end_starts_a_new_root_generation() {
 
 #[test]
 fn claude_fork_inherits_parent_history_without_recounting_parent_work() {
+    let mirrors = tempfile::tempdir().unwrap();
     // The child can finish before the parent's buffered transcript is emitted.
     for parent_stops_first in [false, true] {
         let session = "fork-ownership";
@@ -2323,7 +2262,6 @@ fn claude_fork_inherits_parent_history_without_recounting_parent_work() {
         let mut translator = registry.create("claude-code", session);
         let ctx = SessionCtx {
             session_id: session.into(),
-            config: None,
         };
         let mut events = vec![
             claude_event(
@@ -2351,10 +2289,11 @@ fn claude_fork_inherits_parent_history_without_recounting_parent_work() {
         events.push(claude_event(session, "SubagentStop", base + 4_000, json!({
             "agent_id":"fork-1","agent_type":"fork","agent_transcript_path":"C:\\sessions\\fork.jsonl",
             "last_assistant_message":"Analyzed",
-            "_bt_transcript_snapshot": {
-                "path":"C:\\sessions\\fork.jsonl",
-                "contents":format!("{{\"type\":\"fork-context-ref\"}}\n{parent}\n{result}\n{child}\n")
-            }
+            "_bt_claude_transcript_mirrors": captured(
+                mirrors.path(),
+                "C:\\sessions\\fork.jsonl",
+                &format!("{{\"type\":\"fork-context-ref\"}}\n{parent}\n{result}\n{child}\n"),
+            )
         })));
         if !parent_stops_first {
             events.push(stop);
@@ -2414,6 +2353,7 @@ fn claude_fork_inherits_parent_history_without_recounting_parent_work() {
 
 #[test]
 fn claude_large_catch_up_emits_one_historical_snapshot_per_batch() {
+    let mirrors = tempfile::tempdir().unwrap();
     const CALLS: usize = 24;
     const MESSAGE_BYTES: usize = 64 * 1024;
     let transcript = tempfile::NamedTempFile::new().unwrap();
@@ -2448,7 +2388,6 @@ fn claude_large_catch_up_emits_one_historical_snapshot_per_batch() {
     let mut translator = registry.create("claude-code", "bounded");
     let ctx = SessionCtx {
         session_id: "bounded".into(),
-        config: None,
     };
     let envelope = |name: &str, payload: Value| Envelope {
         source: "claude-code".into(),
@@ -2479,7 +2418,7 @@ fn claude_large_catch_up_emits_one_historical_snapshot_per_batch() {
                 json!({
                     "session_id":"bounded",
                     "transcript_path":transcript_path,
-                    "_bt_transcript_snapshot":{"path":transcript_path,"contents":contents}
+                    "_bt_claude_transcript_mirrors":captured(mirrors.path(), transcript_path, &contents)
                 }),
             ),
             &ctx,
@@ -2569,7 +2508,6 @@ fn claude_post_compact_replaces_old_prefix_and_preserves_recent_window() {
     let mut translator = registry.create("claude-code", "compacted");
     let ctx = SessionCtx {
         session_id: "compacted".into(),
-        config: None,
     };
     let envelope = |event: &str, ts_ms: i64, prompt: Option<&str>| Envelope {
         source: "claude-code".into(),
@@ -2902,6 +2840,7 @@ fn claude_recovered_tools_keep_their_origin_across_resume() {
 
 #[test]
 fn claude_late_native_handback_records_belong_to_the_continuation() {
+    let mirrors = tempfile::tempdir().unwrap();
     let handback =
         "<task-notification><task-id>worker</task-id><summary>Done</summary></task-notification>";
     let records = [
@@ -2932,7 +2871,7 @@ fn claude_late_native_handback_records_belong_to_the_continuation() {
                 70,
                 json!({
                     "transcript_path":"main.jsonl",
-                    "_bt_transcript_snapshot":{"path":"main.jsonl","contents":contents}
+                    "_bt_claude_transcript_mirrors":captured(mirrors.path(), "main.jsonl", &contents)
                 }),
             ),
         ],
@@ -2997,6 +2936,7 @@ fn claude_frozen_empty_capture_does_not_read_future_native_bytes() {
 
 #[test]
 fn claude_finalization_drains_observed_late_response() {
+    let mirrors = tempfile::tempdir().unwrap();
     let transcript = format!(
         "{}\n",
         json!({
@@ -3013,7 +2953,7 @@ fn claude_finalization_drains_observed_late_response() {
                 30,
                 json!({
                     "transcript_path":"late.jsonl",
-                    "_bt_transcript_snapshot":{"path":"late.jsonl","contents":transcript}
+                    "_bt_claude_transcript_mirrors":captured(mirrors.path(), "late.jsonl", &transcript)
                 }),
             ),
         ],
@@ -3034,7 +2974,6 @@ fn claude_root_records_the_last_completed_turn_output() {
     let registry = Registry::default_agents();
     let ctx = SessionCtx {
         session_id: "outcome-session".into(),
-        config: None,
     };
     let root_output = |closing: &[&str], finalize: bool| {
         let mut translator = registry.create("claude-code", "outcome-session");
@@ -3082,7 +3021,6 @@ fn claude_marks_only_requested_skill_loads_explicit() {
     let mut translator = Registry::default_agents().create("claude-code", "skills");
     let ctx = SessionCtx {
         session_id: "skills".into(),
-        config: None,
     };
     let prompt =
         "Read the skill instructions at docs/.agents/skills/docs-gap/SKILL.md and follow them.";
@@ -3181,7 +3119,6 @@ fn claude_expansion_before_submit_reaches_the_incoming_turn_while_another_is_ope
     let mut translator = Registry::default_agents().create("claude-code", "steer");
     let ctx = SessionCtx {
         session_id: "steer".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for (name, ts, payload) in [
@@ -3219,6 +3156,7 @@ fn claude_expansion_before_submit_reaches_the_incoming_turn_while_another_is_ope
 
 #[test]
 fn claude_native_permission_refusals_are_denied_with_or_without_a_failure_hook() {
+    let mirrors = tempfile::tempdir().unwrap();
     let request =
         "Claude requested permissions to write to out.txt, but you haven't granted it yet.";
     let refusal = "denied by the Claude Code auto mode classifier";
@@ -3262,7 +3200,7 @@ fn claude_native_permission_refusals_are_denied_with_or_without_a_failure_hook()
             (
                 "Stop",
                 30,
-                json!({"transcript_path":"main.jsonl","_bt_transcript_snapshot":{"path":"main.jsonl","contents":contents}}),
+                json!({"transcript_path":"main.jsonl","_bt_claude_transcript_mirrors":captured(mirrors.path(), "main.jsonl", &contents)}),
             ),
         ],
         false,
@@ -3351,6 +3289,7 @@ fn claude_background_agent_extends_a_closed_continuation_and_nested_parent() {
 
 #[test]
 fn claude_mid_turn_notification_keeps_buffered_calls_under_their_turn() {
+    let mirrors = tempfile::tempdir().unwrap();
     let prompt = "<task-notification><task-id>worker</task-id><status>completed</status></task-notification>";
     let launched = json!({"type":"assistant","message":{"id":"launch","content":[{"type":"text","text":"started"}]}});
     let notification = json!({"type":"user","message":{"content":prompt}});
@@ -3369,7 +3308,7 @@ fn claude_mid_turn_notification_keeps_buffered_calls_under_their_turn() {
                 json!({
                     "prompt":prompt,
                     "transcript_path":"main.jsonl",
-                    "_bt_transcript_snapshot":{"path":"main.jsonl","contents":format!("{launched}\n{notification}\n")}
+                    "_bt_claude_transcript_mirrors":captured(mirrors.path(), "main.jsonl", &format!("{launched}\n{notification}\n"))
                 }),
             ),
             (
@@ -3377,7 +3316,7 @@ fn claude_mid_turn_notification_keeps_buffered_calls_under_their_turn() {
                 30,
                 json!({
                     "transcript_path":"main.jsonl",
-                    "_bt_transcript_snapshot":{"path":"main.jsonl","contents":format!("{launched}\n{notification}\n{reply}\n")}
+                    "_bt_claude_transcript_mirrors":captured(mirrors.path(), "main.jsonl", &format!("{launched}\n{notification}\n{reply}\n"))
                 }),
             ),
         ],
@@ -3407,6 +3346,7 @@ fn claude_mid_turn_notification_keeps_buffered_calls_under_their_turn() {
 
 #[test]
 fn claude_preserves_reported_thinking_without_double_counting_tokens() {
+    let mirrors = tempfile::tempdir().unwrap();
     let records = [
         json!({"type":"assistant","message":{"id":"first","content":[{"type":"thinking","thinking":"Check the file."},{"type":"text","text":"done"}],"usage":{"input_tokens":2,"output_tokens":10,"output_tokens_details":{"thinking_tokens":4}}}}),
         json!({"type":"assistant","message":{"id":"second","content":[{"type":"thinking","signature":"opaque"},{"type":"text","text":"answer"}],"usage":{"output_tokens":3,"output_tokens_details":{"thinking_tokens":0}}}}),
@@ -3421,7 +3361,7 @@ fn claude_preserves_reported_thinking_without_double_counting_tokens() {
             (
                 "Stop",
                 30,
-                json!({"transcript_path":"main.jsonl","_bt_transcript_snapshot":{"path":"main.jsonl","contents":transcript}}),
+                json!({"transcript_path":"main.jsonl","_bt_claude_transcript_mirrors":captured(mirrors.path(), "main.jsonl", &transcript)}),
             ),
         ],
         false,
@@ -3456,14 +3396,15 @@ fn claude_preserves_reported_thinking_without_double_counting_tokens() {
 fn claude_reports_a_native_turn_limit_on_live_and_imported_spans() {
     let transcript_path = "main.jsonl";
     let limit = json!({"type":"attachment","attachment":{"type":"max_turns_reached","maxTurns":1,"turnCount":2}});
-    let snapshot = json!({"path":transcript_path,"contents":format!("{limit}\n")});
+    let mirrors = tempfile::tempdir().unwrap();
+    let captured = captured(mirrors.path(), transcript_path, &format!("{limit}\n"));
     for terminal in ["SessionEnd", "Stop"] {
         let mut events = vec![
             ("UserPromptSubmit", 10, json!({"prompt":"read a file"})),
             (
                 terminal,
                 20,
-                json!({"transcript_path":transcript_path,"_bt_transcript_snapshot":snapshot}),
+                json!({"transcript_path":transcript_path,"_bt_claude_transcript_mirrors":captured}),
             ),
         ];
         if terminal == "Stop" {
@@ -3523,7 +3464,6 @@ fn replay_with_retirement(
     let registry = Registry::default_agents();
     let ctx = SessionCtx {
         session_id: session.into(),
-        config: None,
     };
     let mut ops = Vec::new();
     let mut translator = registry.create("claude-code", session);
@@ -3680,7 +3620,6 @@ impl LiveTranscript {
         payload["transcript_path"] = json!(self.path);
         let ctx = SessionCtx {
             session_id: self.session.into(),
-            config: None,
         };
         let event = claude_event(self.session, event, self.ts, payload);
         let mut ops = self.translator.handle(&event, &ctx).unwrap();

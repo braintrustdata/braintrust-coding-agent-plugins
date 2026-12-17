@@ -106,7 +106,6 @@ async fn upload_sessions(
     let mut translator = Registry::default_agents().create(source, "attachments");
     let ctx = SessionCtx {
         session_id: "attachments".into(),
-        config: None,
     };
     for (i, event) in events.iter().enumerate() {
         let input = i as u64 + 1;
