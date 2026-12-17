@@ -269,7 +269,7 @@ impl BraintrustSink {
             anyhow::anyhow!("span handle was not initialized for {}", row.span_id)
         })?;
         let write = handle.log(build_log(row, &self.source, false)?);
-        if row.end_ms.is_some() && write.submission().is_ok() {
+        if row.is_finished() && write.submission().is_ok() {
             // SpanHandle retains the complete accumulated input/output. Once a
             // span is terminal, use stateless SDK merges for any unusually late
             // update instead of pinning that payload for the session lifetime.

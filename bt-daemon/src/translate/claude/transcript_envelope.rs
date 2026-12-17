@@ -48,6 +48,14 @@ pub(crate) struct TranscriptEnvelope {
         deserialize_with = "deserialize_optional_string"
     )]
     pub(super) parent_uuid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    pub(super) id: Option<String>,
+    #[serde(
+        rename = "requestRef",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    pub(super) request_ref: Option<String>,
     #[serde(rename = "queueTranscriptOnly", default)]
     pub(super) queue_transcript_only: bool,
     #[serde(rename = "isApiErrorMessage")]

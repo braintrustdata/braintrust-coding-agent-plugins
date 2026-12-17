@@ -5,6 +5,7 @@ use super::parsed_transcript::ParsedTranscript;
 use super::transcript_envelope::TranscriptEnvelope;
 use super::transcript_tool::TranscriptTool;
 use super::{parse_timestamp_ms, string_field};
+use crate::translate::recent::RecentMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -14,6 +15,8 @@ pub(super) struct MessageHistory {
     messages: Vec<HistoryMessage>,
     preserved_after_compaction: Vec<String>,
     fork_context_prefix: bool,
+    #[serde(default)]
+    request_starts: RecentMap<String, i64>,
 }
 impl MessageHistory {
     fn active(&self) -> Vec<Value> {
@@ -72,6 +75,11 @@ impl MessageHistory {
                 continue;
             };
             match envelope.kind.as_deref() {
+                Some("api-request") => {
+                    if let (Some(id), Some(start_ms)) = (envelope.id, parse_timestamp_ms(record)) {
+                        self.request_starts.insert(id, start_ms);
+                    }
+                }
                 Some("assistant") => {
                     let request_id = record
                         .get("message")
@@ -84,9 +92,20 @@ impl MessageHistory {
                     }
                     let index = *call_indexes.entry(request_id.clone()).or_insert_with(|| {
                         let index = calls.len();
+                        let observed_ms = parse_timestamp_ms(record);
+                        // The request record can be in a preceding segment.
+                        // Join its timestamp by the native reference, since a
+                        // nearby request may be an unrelated retry or subagent.
+                        let start_ms = envelope
+                            .request_ref
+                            .as_deref()
+                            .and_then(|id| self.request_starts.get(id))
+                            .copied()
+                            .filter(|start| observed_ms.is_none_or(|at| *start <= at))
+                            .or(observed_ms);
                         calls.push(LlmCall::new(
                             request_id.clone(),
-                            parse_timestamp_ms(record).unwrap_or(0),
+                            start_ms,
                             if self.fork_context_prefix {
                                 Vec::new()
                             } else {
@@ -204,5 +223,43 @@ impl MessageHistory {
                 .collect(),
             history: self,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_only_the_referenced_request_timestamp_for_response_duration() {
+        let history = MessageHistory::default()
+            .parse_records(&[
+                json!({"type":"api-request","id":"matched","timestamp":"1970-01-01T00:00:01Z"}),
+                json!({"type":"api-request","id":"also-observed","timestamp":"1970-01-01T00:00:02Z"}),
+                json!({"type":"api-request","id":"after-response","timestamp":"1970-01-01T00:00:05Z"}),
+            ])
+            .history;
+        let parsed = history.parse_records(&[
+            json!({"type":"assistant","requestRef":"matched","timestamp":"1970-01-01T00:00:03Z","message":{"id":"first","content":[]}}),
+            json!({"type":"assistant","requestRef":"missing","timestamp":"1970-01-01T00:00:04Z","message":{"id":"second","content":[]}}),
+            json!({"type":"assistant","requestRef":"after-response","timestamp":"1970-01-01T00:00:04Z","message":{"id":"third","content":[]}}),
+        ]);
+
+        let times = parsed
+            .calls
+            .into_iter()
+            .map(|call| {
+                let row = call.into_row("span".into(), "root".into(), "turn".into());
+                (row.start_ms, row.end_ms, row.finished_without_end)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            times,
+            vec![
+                (Some(1_000), Some(3_000), false),
+                (Some(4_000), None, true),
+                (Some(4_000), None, true),
+            ]
+        );
     }
 }

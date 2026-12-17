@@ -431,6 +431,7 @@ fn process_inner(
                 };
                 // Turn identity belongs to the translator, not the JSON transform.
                 candidate.is_turn = row.is_turn;
+                candidate.finished_without_end = row.finished_without_end;
                 candidate.origin = row.origin.clone();
                 candidate.turn_span_id = row.turn_span_id.clone();
                 candidate.late_merge_key = row.late_merge_key.clone();

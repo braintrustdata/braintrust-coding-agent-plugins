@@ -157,6 +157,7 @@ pub(crate) fn metadata_only(op: &SpanOp) -> SpanOp {
         span_type: row.span_type,
         start_ms: row.start_ms,
         end_ms: row.end_ms,
+        finished_without_end: row.finished_without_end,
         metadata: row.metadata.clone(),
         origin: row.origin.clone(),
         is_turn: row.is_turn,
@@ -176,7 +177,7 @@ pub(super) fn save_metadata(db: &Connection, op: &SpanOp, observation: bool) -> 
             params![row.span_id, Json(origin)],
         )?;
     }
-    if row.end_ms.is_some() {
+    if row.is_finished() {
         db.execute(
             &format!("UPDATE origins SET ended_ms={NOW_MS} WHERE span_id=?"),
             [&row.span_id],
