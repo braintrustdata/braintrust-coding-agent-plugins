@@ -5,8 +5,8 @@ use std::sync::{Arc, Weak};
 #[derive(Clone)]
 struct Payload {
     op: SpanOp,
-    /// The durable attachment list. Bytes are read from disk only to send.
-    attachments: Option<(crate::collections::SessionStorage, u64)>,
+    /// Where referenced attachments are stored. Bytes are read only to send.
+    storage: Option<crate::collections::SessionStorage>,
 }
 
 pub(crate) struct WeakSpanOp(Weak<Payload>);
@@ -28,32 +28,42 @@ impl std::fmt::Debug for CowSpanOp {
 }
 impl CowSpanOp {
     pub fn new(op: SpanOp) -> Self {
-        Self(Arc::new(Payload {
-            op,
-            attachments: None,
-        }))
+        Self(Arc::new(Payload { op, storage: None }))
     }
 
-    pub(crate) fn with_attachments(
-        mut self,
-        storage: crate::collections::SessionStorage,
-        position: u64,
-    ) -> Self {
-        Arc::make_mut(&mut self.0).attachments = Some((storage, position));
+    pub(crate) fn with_storage(mut self, storage: crate::collections::SessionStorage) -> Self {
+        Arc::make_mut(&mut self.0).storage = Some(storage);
         self
     }
 
     /// A complete operation for one submission attempt: the shared history is
-    /// copied into an input array and attachment bytes are read from disk.
-    /// The canonical operation keeps neither, so the copy ends with the send.
+    /// copied into an input array, and every attachment the op references is
+    /// read from disk. The canonical operation keeps neither, so the copy
+    /// ends with the send.
     pub(crate) async fn for_send(&self) -> anyhow::Result<Self> {
-        if self.0.op.row().message_history.is_none() && self.0.attachments.is_none() {
+        let row = self.0.op.row();
+        let mut references = Vec::new();
+        if self.0.storage.is_some() {
+            // Ops stored by earlier versions list their attachments.
+            references.clone_from(&row.attachments);
+            for value in [&row.input, &row.output].into_iter().flatten() {
+                crate::attachments::references(value, &mut references);
+            }
+            if let Some(history) = row.message_history.as_ref() {
+                if history.input.has_references() {
+                    for message in history.input.iter() {
+                        crate::attachments::references(message, &mut references);
+                    }
+                }
+            }
+        }
+        if references.is_empty() && row.message_history.is_none() {
             return Ok(self.clone());
         }
         let mut op = self.0.op.clone();
         op.row_mut().expand_input();
-        if let Some((storage, position)) = &self.0.attachments {
-            op.row_mut().attachments = storage.attachments_at(*position).await?;
+        if let (Some(storage), false) = (&self.0.storage, references.is_empty()) {
+            op.row_mut().attachments = storage.attachments(references).await?;
         }
         Ok(Self::new(op))
     }

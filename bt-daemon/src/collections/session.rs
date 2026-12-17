@@ -3,8 +3,8 @@
 //! Everything that spans both collections, such as handing an input's
 //! translation over or deciding the session owes nothing, lives here.
 use super::span_ops::{
-    decode_roots, encode_roots, prune, save_metadata, stalled, store_attachments, Handoff,
-    StagedOp, Translated,
+    decode_roots, encode_roots, pin_references, prune, save_metadata, stalled, store_attachments,
+    Handoff, StagedOp, Translated,
 };
 use super::store::{select, One, SessionStorage, NOW_MS};
 use crate::pipeline::live::Record;
@@ -213,25 +213,11 @@ impl SessionStorage {
                 let mut positions = Vec::with_capacity(staged.len());
                 for record in &staged {
                     save_metadata(tx, &record.metadata, observation)?;
-                    let history = super::span_history::insert(tx, record, &mut previous)?;
+                    let (history, stored) = super::span_history::insert(tx, record, &mut previous)?;
                     let position = tx.last_insert_rowid() as u64;
                     store_attachments(tx, position, &record.blobs)?;
-                    let mut bytes = record.bytes;
-                    for digest in &record.references {
-                        let len: usize = tx.query_row(
-                            "SELECT length(data) FROM attachment_blobs
-                             JOIN operation_attachments USING(digest) WHERE position=0 AND digest=?",
-                            [digest],
-                            |row| row.get(0),
-                        )?;
-                        tx.execute(
-                            "INSERT INTO operation_attachments(position,digest) VALUES(?,?)",
-                            params![position, digest],
-                        )?;
-                        bytes = bytes.saturating_add(len);
-                    }
-                    let has_attachments = !record.blobs.is_empty() || !record.references.is_empty();
-                    positions.push((position, bytes, history, has_attachments));
+                    pin_references(tx, position, record.references.iter().chain(&stored))?;
+                    positions.push((position, record.expanded, history));
                 }
                 let new_tail = positions.last().map_or(tail, |(position, ..)| *position);
                 if !positions.is_empty() {
@@ -276,16 +262,16 @@ impl SessionStorage {
             })
             .await?;
         handoff.history_blobs.clear();
-        if let Some(history) = positions.iter().rev().find_map(|(_, _, h, _)| h.as_ref()) {
+        if let Some(history) = positions.iter().rev().find_map(|(_, _, h)| h.as_ref()) {
             self.channel().history.remember(history);
         }
         let records = positions
             .into_iter()
             .zip(std::mem::take(&mut handoff.ops))
-            .map(|((position, bytes, _, has_attachments), op)| Record {
+            .map(|((position, bytes, _), op)| Record {
                 position,
                 bytes,
-                op: self.queued(position, op.into_op(), has_attachments),
+                op: self.queued(op.into_op()),
             })
             .collect::<Vec<_>>();
         self.channel().publish(tail, records).await;

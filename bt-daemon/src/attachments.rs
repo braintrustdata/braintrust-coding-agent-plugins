@@ -87,8 +87,7 @@ impl Marker {
     }
 }
 
-/// Message deltas never carry attachment lists. Collect the references of
-/// the complete request, including any that occur in an older message.
+/// Collect the attachments a value references through capture markers.
 pub(crate) fn references(value: &Value, files: &mut Vec<Attachment>) {
     if let Some(marker) = Marker::parse(value) {
         if let (crate::json::Field::Value(filename), crate::json::Field::Value(content_type)) =

@@ -116,26 +116,12 @@ fn detach_attachments(op: &mut SpanOp) -> anyhow::Result<Detached> {
         None
     };
     // Move the captured payload into the transaction exactly once. Keep the
-    // original operation retryable if encoding fails.
+    // original operation retryable if encoding fails. Delivery lists an op's
+    // attachments from the references in its expanded content.
     let blobs = std::mem::take(&mut row.attachments);
-    row.attachments = blobs
-        .iter()
-        .map(|a| Attachment {
-            digest: a.digest.clone(),
-            filename: a.filename.clone(),
-            content_type: a.content_type.clone(),
-            data: Vec::new(),
-        })
-        .collect();
-    // A delta never carries attachment lists, so list every reference in
-    // the complete input, including those in older messages.
-    if let Some(input) = &row.input {
-        crate::attachments::references(input, &mut row.attachments);
-    }
-    if let Some(history) = history.as_ref().filter(|h| h.input.has_references()) {
-        for message in history.input.iter() {
-            crate::attachments::references(message, &mut row.attachments);
-        }
+    let mut references = Vec::new();
+    for value in [&row.input, &row.output].into_iter().flatten() {
+        crate::attachments::references(value, &mut references);
     }
     let encoded = StoredOp::encode(op);
     let row = op.row_mut();
@@ -150,11 +136,7 @@ fn detach_attachments(op: &mut SpanOp) -> anyhow::Result<Detached> {
     match encoded {
         Ok(value) => Ok(Detached {
             expanded: expanded + value.len(),
-            references: std::mem::take(&mut row.attachments)
-                .into_iter()
-                .skip(blobs.len())
-                .map(|a| a.digest)
-                .collect(),
+            references: references.into_iter().map(|a| a.digest).collect(),
             value,
             blobs,
             output_is,
@@ -194,33 +176,48 @@ pub(super) fn store_attachments(
     Ok(())
 }
 
+/// Pin attachments a row references but did not capture itself. Each is
+/// already stored by an earlier row or the translator checkpoint.
+pub(super) fn pin_references<'a>(
+    db: &Connection,
+    position: u64,
+    digests: impl IntoIterator<Item = &'a String>,
+) -> anyhow::Result<()> {
+    for digest in digests {
+        let pinned = db.execute(
+            "INSERT OR IGNORE INTO operation_attachments(position,digest)
+             SELECT ?1,digest FROM attachment_blobs WHERE digest=?2",
+            params![position, digest],
+        )?;
+        let stored = pinned > 0
+            || db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attachment_blobs WHERE digest=?)",
+                [digest],
+                |r| r.get::<_, bool>(0),
+            )?;
+        anyhow::ensure!(stored, "missing attachment {digest}");
+    }
+    Ok(())
+}
+
 impl SessionStorage {
-    pub(crate) async fn attachments_at(&self, position: u64) -> anyhow::Result<Vec<Attachment>> {
+    /// Read referenced attachments from disk for one send. Rows that are
+    /// pending, or that a pending row builds on, keep them stored.
+    pub(crate) async fn attachments(
+        &self,
+        mut attachments: Vec<Attachment>,
+    ) -> anyhow::Result<Vec<Attachment>> {
         self.run(move |db| {
-            let (value, history): (Vec<u8>, bool) = db.query_row(
-                "SELECT value,history_input FROM ops WHERE position=?",
-                [position],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let mut attachments = std::mem::take(
-                &mut super::span_history::op_only(&value, history)?
-                    .row_mut()
-                    .attachments,
-            );
-            anyhow::ensure!(
-                !attachments.is_empty(),
-                "missing attachment list at position {position}"
-            );
-            let mut query = db.prepare(
-                "SELECT b.data FROM operation_attachments a JOIN attachment_blobs b USING(digest)
-                 WHERE a.position=? AND a.digest=?",
-            )?;
+            let mut query = db.prepare("SELECT data FROM attachment_blobs WHERE digest=?")?;
             for attachment in &mut attachments {
-                attachment.data =
-                    query.query_row(params![position, attachment.digest], |r| r.get(0))?;
+                attachment.data = query
+                    .query_row([&attachment.digest], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| anyhow::anyhow!("missing attachment {}", attachment.digest))?;
                 anyhow::ensure!(
                     format!("{:x}", Sha256::digest(&attachment.data)) == attachment.digest,
-                    "corrupt stored attachment at position {position}"
+                    "corrupt stored attachment {}",
+                    attachment.digest
                 );
             }
             Ok(attachments)
@@ -228,13 +225,8 @@ impl SessionStorage {
         .await
     }
 
-    pub(super) fn queued(&self, position: u64, op: SpanOp, has_attachments: bool) -> SharedOp {
-        let shared = SharedOp::new(op);
-        if has_attachments {
-            shared.with_attachments(self.clone(), position)
-        } else {
-            shared
-        }
+    pub(super) fn queued(&self, op: SpanOp) -> SharedOp {
+        SharedOp::new(op).with_storage(self.clone())
     }
 }
 
@@ -532,7 +524,7 @@ impl SessionStorage {
                 |row| {
                     let value = row.get_ref(1)?.as_blob()?;
                     let position: u64 = row.get(0)?;
-                    let (mut op, mut size) = super::span_history::read(
+                    let (op, size) = super::span_history::read(
                         db,
                         position,
                         row.get(2)?,
@@ -540,20 +532,11 @@ impl SessionStorage {
                         value,
                         &mut previous,
                     )?;
-                    let attachments = std::mem::take(&mut op.row_mut().attachments);
-                    // SQLite can read BLOB lengths without loading their data.
-                    for attachment in &attachments {
-                        let len: usize = db.one(
-                            "SELECT length(data) FROM attachment_blobs WHERE digest=?",
-                            [&attachment.digest],
-                        )?;
-                        size = size.saturating_add(len);
-                    }
                     Ok((
                         size,
                         Record {
                             position,
-                            op: storage.queued(position, op, !attachments.is_empty()),
+                            op: storage.queued(op),
                             bytes: size,
                         },
                     ))

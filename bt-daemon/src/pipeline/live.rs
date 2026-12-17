@@ -11,6 +11,8 @@ pub(crate) const WINDOW: std::time::Duration = std::time::Duration::from_secs(30
 pub(crate) struct Record {
     pub position: u64,
     pub op: SharedOp,
+    /// Encoded size of the op as sent, without attachment bytes, which stay
+    /// on disk until a send reads them.
     pub bytes: usize,
 }
 impl Clone for Record {

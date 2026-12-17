@@ -137,14 +137,17 @@ fn added<'a>(exchange: &'a Exchange, base: &History) -> Option<Vec<&'a Arc<Value
     repeated.then(|| added.split_off(output.len()))
 }
 
+/// Store a staged op. Returns a model request's conversation, and the
+/// attachments its stored messages reference: earlier messages' attachments
+/// stay pinned by the rows that store them.
 pub(super) fn insert(
     db: &Connection,
     record: &StagedRecord,
     previous: &mut Option<History>,
-) -> anyhow::Result<Option<History>> {
+) -> anyhow::Result<(Option<History>, Vec<String>)> {
     let Some(exchange) = &record.history else {
         db.execute("INSERT INTO ops(value) VALUES (?)", [&record.value])?;
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     let mut delta = None;
     if let Some(base) = previous.as_ref() {
@@ -174,12 +177,19 @@ pub(super) fn insert(
         "INSERT INTO ops(value,history_base,history_input) VALUES (?,?,1)",
         rusqlite::params![serde_json::to_vec(&row)?, base],
     )?;
+    let mut references = Vec::new();
+    for message in row.input.iter().chain(&row.output) {
+        crate::attachments::references(message, &mut references);
+    }
     let history = History {
         position: db.last_insert_rowid() as u64,
         exchange: exchange.clone(),
     };
     *previous = Some(history.clone());
-    Ok(Some(history))
+    Ok((
+        Some(history),
+        references.into_iter().map(|a| a.digest).collect(),
+    ))
 }
 
 /// Decode a stored op and its delivery size. A model request gets back its
@@ -216,15 +226,6 @@ pub(super) fn read(
     op.row_mut().message_history = Some(exchange.clone());
     *previous = Some(History { position, exchange });
     Ok((op, row.bytes))
-}
-
-/// The stored op alone, without its conversation.
-pub(super) fn op_only(bytes: &[u8], history: bool) -> anyhow::Result<SpanOp> {
-    if !history {
-        return StoredOp::decode(bytes);
-    }
-    let row: Row<Box<RawValue>, IgnoredAny> = serde_json::from_slice(bytes)?;
-    StoredOp::decode(row.op.get().as_bytes())
 }
 
 /// Rebuild a stored request's conversation, walking back only as far as
@@ -278,7 +279,7 @@ pub(super) fn prune(db: &Connection, latest: Option<u64>) -> anyhow::Result<()> 
     db.execute(
         "WITH RECURSIVE reachable(position) AS (
              SELECT history_base FROM ops WHERE position>?1 AND history_base<=?1
-             UNION SELECT ?2
+             UNION SELECT ?2 WHERE ?2<=?1
              UNION SELECT history_base FROM ops JOIN reachable USING(position)
                  WHERE history_base IS NOT NULL)
          DELETE FROM ops WHERE position<=?1
