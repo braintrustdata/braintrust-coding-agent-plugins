@@ -362,10 +362,11 @@ pub(crate) struct Subscriber {
     pub published: watch::Receiver<u64>,
 }
 
-type ReplayWindow = Vec<(u64, std::sync::Weak<SpanOp>, usize)>;
+type ReplayWindow = Vec<(u64, crate::translate::WeakSpanOp, usize)>;
 
 /// In-memory delivery state shared by every handle on one session database.
 pub(super) struct Channel {
+    pub(super) history: super::span_history::LiveHistory,
     published: watch::Sender<u64>,
     live: Multiplexer,
     replay: tokio::sync::Mutex<ReplayWindow>,
@@ -376,6 +377,7 @@ pub(super) struct Channel {
 impl Channel {
     pub fn new(tail: u64) -> Self {
         Self {
+            history: Default::default(),
             published: watch::channel(tail).0,
             live: Multiplexer::default(),
             replay: Default::default(),
@@ -403,6 +405,7 @@ impl SessionStorage {
         window: std::time::Duration,
     ) -> anyhow::Result<Vec<Record>> {
         self.run(move |db| {
+            let mut previous = None;
             read_batch(
                 db,
                 "SELECT position,value,history_base FROM ops WHERE position>? ORDER BY position",
@@ -413,12 +416,8 @@ impl SessionStorage {
                     let value = row.get_ref(1)?.as_blob()?;
                     let base: Option<u64> = row.get(2)?;
                     let position: u64 = row.get(0)?;
-                    let decoded = super::span_history::decode(db, position, base, value)?;
-                    let size = if base.is_some() {
-                        StoredOp::encode(&decoded)?.len()
-                    } else {
-                        value.len()
-                    };
+                    let (decoded, history, size) =
+                        super::span_history::read(db, position, base, value, &mut previous)?;
                     let op = load_attachments(db, decoded)?;
                     let size = op.row().attachments.iter().fold(size, |size, attachment| {
                         size.saturating_add(attachment.data.len())
@@ -427,7 +426,10 @@ impl SessionStorage {
                         size,
                         Record {
                             position,
-                            op: SharedOp::new(op),
+                            op: match history {
+                                Some(h) => h.share(op),
+                                None => SharedOp::new(op),
+                            },
                             bytes: size,
                         },
                     ))
@@ -455,7 +457,7 @@ impl SessionStorage {
                 .map(|(position, op, bytes)| {
                     Some(Record {
                         position: *position,
-                        op: SharedOp::from_arc(op.upgrade()?),
+                        op: op.upgrade()?,
                         bytes: *bytes,
                     })
                 })

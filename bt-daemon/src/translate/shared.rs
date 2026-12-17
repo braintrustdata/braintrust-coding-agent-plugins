@@ -1,23 +1,58 @@
 //! Owned copy-on-write span operations for asynchronous route fan-out.
 use super::SpanOp;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 
-/// A route's independently mutable reference to a canonical span operation.
-/// Clones share immutable data; mutation copies only when another owner exists.
-#[derive(Debug, Clone)]
-pub struct CowSpanOp(Arc<SpanOp>);
+enum Payload {
+    Ready(SpanOp),
+    Deferred(LazyLock<SpanOp, Box<dyn FnOnce() -> SpanOp + Send + Sync>>),
+}
+
+impl Payload {
+    fn op(&self) -> &SpanOp {
+        match self {
+            Self::Ready(op) => op,
+            Self::Deferred(op) => op,
+        }
+    }
+}
+
+impl Clone for Payload {
+    fn clone(&self) -> Self {
+        Self::Ready(self.op().clone())
+    }
+}
+
+pub(crate) struct WeakSpanOp(Weak<Payload>);
+
+impl WeakSpanOp {
+    pub(crate) fn upgrade(&self) -> Option<CowSpanOp> {
+        self.0.upgrade().map(CowSpanOp)
+    }
+}
+
+/// Routes share the first materialization. Mutation copies only if shared.
+#[derive(Clone)]
+pub struct CowSpanOp(Arc<Payload>);
+impl std::fmt::Debug for CowSpanOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CowSpanOp").field(self.as_ref()).finish()
+    }
+}
 impl CowSpanOp {
     pub fn new(op: SpanOp) -> Self {
-        Self(Arc::new(op))
+        Self(Arc::new(Payload::Ready(op)))
+    }
+    pub(crate) fn deferred(build: impl FnOnce() -> SpanOp + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Payload::Deferred(LazyLock::new(Box::new(build)))))
     }
     pub fn make_mut(&mut self) -> &mut SpanOp {
-        Arc::make_mut(&mut self.0)
+        match Arc::make_mut(&mut self.0) {
+            Payload::Ready(op) => op,
+            Payload::Deferred(op) => LazyLock::force_mut(op),
+        }
     }
-    pub(crate) fn downgrade(&self) -> Weak<SpanOp> {
-        Arc::downgrade(&self.0)
-    }
-    pub(crate) fn from_arc(op: Arc<SpanOp>) -> Self {
-        Self(op)
+    pub(crate) fn downgrade(&self) -> WeakSpanOp {
+        WeakSpanOp(Arc::downgrade(&self.0))
     }
 }
 impl From<SpanOp> for CowSpanOp {
@@ -27,13 +62,13 @@ impl From<SpanOp> for CowSpanOp {
 }
 impl AsRef<SpanOp> for CowSpanOp {
     fn as_ref(&self) -> &SpanOp {
-        &self.0
+        self.0.op()
     }
 }
 impl std::ops::Deref for CowSpanOp {
     type Target = SpanOp;
     fn deref(&self) -> &SpanOp {
-        &self.0
+        self.as_ref()
     }
 }
 

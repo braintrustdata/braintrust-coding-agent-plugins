@@ -161,7 +161,7 @@ impl SessionStorage {
     /// Hand one input event's complete translation to delivery in a single
     /// transaction: store its ops, metadata, root candidates and translator
     /// continuation, and remove the consumed events through `input`. Routes
-    /// then receive the original op instances. An input that is already
+    /// then receive the committed operations. An input that is already
     /// handed over is left unchanged. Returns the published tail.
     ///
     /// Inline media become attachments: routes receive them with their bytes,
@@ -184,7 +184,7 @@ impl SessionStorage {
     }
 
     /// Hand staged output to delivery in one transaction; see [`Handoff`].
-    /// Routes receive the original op instances. Output of an input that is
+    /// Routes share the committed operations. Output of an input that is
     /// already complete is dropped. On failure `handoff` is left unchanged, so
     /// the same output can be retried without being copied or re-encoded.
     /// Returns the published tail.
@@ -193,6 +193,7 @@ impl SessionStorage {
         let roots = encode_roots(&handoff.roots)?;
         let (input, observation) = (handoff.input, handoff.observation);
         let (state, drain) = (handoff.state.clone(), handoff.drain.clone());
+        let mut previous = self.channel().history.previous();
         let (tail, positions) = self
             .write(move |tx| {
                 let (through, tail): (u64, u64) =
@@ -205,12 +206,12 @@ impl SessionStorage {
                 let mut positions = Vec::with_capacity(staged.len());
                 for record in &staged {
                     save_metadata(tx, &record.metadata, observation)?;
-                    super::span_history::insert(tx, &record.value)?;
+                    let history = super::span_history::insert(tx, &record.value, &mut previous)?;
                     let position = tx.last_insert_rowid() as u64;
                     store_attachments(tx, position, &record.blobs)?;
-                    positions.push((position, record.bytes));
+                    positions.push((position, record.bytes, history));
                 }
-                let new_tail = positions.last().map_or(tail, |(position, _)| *position);
+                let new_tail = positions.last().map_or(tail, |(position, _, _)| *position);
                 if !positions.is_empty() {
                     // Heads that had caught up start waiting for this output now.
                     tx.execute(
@@ -243,13 +244,19 @@ impl SessionStorage {
                 Ok((new_tail, positions))
             })
             .await?;
+        if let Some(history) = positions.iter().rev().find_map(|(_, _, h)| h.as_ref()) {
+            self.channel().history.remember(history);
+        }
         let records = positions
             .into_iter()
             .zip(std::mem::take(&mut handoff.ops))
-            .map(|((position, bytes), op)| Record {
+            .map(|((position, bytes, history), op)| Record {
                 position,
                 bytes,
-                op: SharedOp::new(op.into_op()),
+                op: match history {
+                    Some(h) => h.share(op.into_op()),
+                    None => SharedOp::new(op.into_op()),
+                },
             });
         self.channel().publish(tail, records).await;
         Ok(tail)

@@ -9,6 +9,7 @@
 
 mod shared;
 pub use shared::CowSpanOp;
+pub(crate) use shared::WeakSpanOp;
 
 mod antigravity;
 mod claude;

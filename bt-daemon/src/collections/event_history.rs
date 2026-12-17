@@ -1,7 +1,7 @@
 //! Append deltas between pending events. SQLite owns both the dependency and
 //! its lifetime. Once translation consumes a base, its surviving child is
 //! materialized in the same transaction so consumed events can be deleted.
-use crate::{history, wire::RedactedEnvelope};
+use crate::wire::RedactedEnvelope;
 use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -12,14 +12,19 @@ use serde_json::{value::RawValue, Value};
 // payloads as self-contained snapshots.
 const HISTORIES: [&str; 4] = ["/messages", "/event/messages", "/history", "/event/history"];
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input<T> {
+    input_delta: T,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredDelta<'a> {
     path: &'a str,
     #[serde(borrow)]
     envelope: &'a RawValue,
-    #[serde(borrow)]
-    history: &'a RawValue,
+    history: Input<Vec<Value>>,
 }
 
 pub(super) fn encode(
@@ -61,17 +66,19 @@ pub(super) fn encode(
     struct Delta<'a> {
         path: &'a str,
         envelope: &'a RedactedEnvelope,
-        history: &'a RawValue,
+        history: Input<&'a [Value]>,
     }
     let input = std::mem::replace(
         event.payload.pointer_mut(path).context("missing history")?,
         Value::Array(Vec::new()),
     );
-    let history = history::write(&input, None, Some(prefix.len()))?;
+    let messages = input.as_array().context("missing event messages")?;
     let bytes = serde_json::to_vec(&Delta {
         path,
         envelope: event,
-        history: &history,
+        history: Input {
+            input_delta: &messages[prefix.len()..],
+        },
     })?;
     Ok((bytes.len() < snapshot_bytes).then_some(bytes))
 }
@@ -111,18 +118,7 @@ fn delta(bytes: &[u8]) -> anyhow::Result<(RedactedEnvelope, String, Vec<Value>)>
             .is_some_and(Vec::is_empty),
         "nonempty or missing event history placeholder"
     );
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Input<'a> {
-        #[serde(borrow)]
-        input_delta: &'a RawValue,
-    }
-    let input: Input<'_> = serde_json::from_str(stored.history.get())?;
-    Ok((
-        event,
-        stored.path.to_owned(),
-        serde_json::from_str(input.input_delta.get())?,
-    ))
+    Ok((event, stored.path.to_owned(), stored.history.input_delta))
 }
 
 fn expand(
