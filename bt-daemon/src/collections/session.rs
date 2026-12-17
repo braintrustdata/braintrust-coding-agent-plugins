@@ -205,7 +205,7 @@ impl SessionStorage {
                 let mut positions = Vec::with_capacity(staged.len());
                 for record in &staged {
                     save_metadata(tx, &record.metadata, observation)?;
-                    tx.execute("INSERT INTO ops(value) VALUES (?)", [&record.value])?;
+                    super::span_history::insert(tx, &record.value)?;
                     let position = tx.last_insert_rowid() as u64;
                     store_attachments(tx, position, &record.blobs)?;
                     positions.push((position, record.bytes));
@@ -236,7 +236,7 @@ impl SessionStorage {
                          drain=NULL WHERE id=1",
                         params![roots, state.as_deref()],
                     )?;
-                    tx.execute("DELETE FROM events WHERE id<=?", [input])?;
+                    super::event_history::remove_through(tx, input)?;
                 }
                 prune(tx)?;
                 super::store::touch(tx)?;

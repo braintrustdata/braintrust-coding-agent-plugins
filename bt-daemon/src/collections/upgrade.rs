@@ -133,6 +133,15 @@ pub(super) fn migrate(db: &Connection) -> anyhow::Result<()> {
             ALTER TABLE session DROP COLUMN roots;",
         )?;
     }
+    if version < 10 {
+        db.execute_batch(
+            "ALTER TABLE events ADD COLUMN base INTEGER;
+             CREATE INDEX event_base ON events(base) WHERE base IS NOT NULL;
+             ALTER TABLE ops ADD COLUMN history_base INTEGER;
+                          ALTER TABLE ops ADD COLUMN history_input INTEGER NOT NULL DEFAULT 0;
+                          CREATE INDEX ops_history_input ON ops(position) WHERE history_input=1;",
+        )?;
+    }
     if version < SCHEMA {
         // Opening an up-to-date store writes nothing, so it keeps its age.
         db.execute_batch(&format!("PRAGMA user_version={SCHEMA}"))?;
@@ -159,7 +168,11 @@ fn extract_metadata(db: &Connection) -> anyhow::Result<()> {
         save_metadata(db, &StoredOp::decode(&value)?, observation)?;
         after = position;
     }
-    super::span_ops::prune(db)
+    db.execute(
+        "DELETE FROM ops WHERE position<=(SELECT min(position) FROM heads)",
+        [],
+    )?;
+    Ok(())
 }
 
 /// A pre-collection channel stored each root candidate in its own row.
@@ -315,6 +328,11 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
             "DROP TABLE checkpoint;
+             DROP INDEX ops_history_input;
+             DROP INDEX event_base;
+             ALTER TABLE events DROP COLUMN base;
+             ALTER TABLE ops DROP COLUMN history_base;
+             ALTER TABLE ops DROP COLUMN history_input;
              ALTER TABLE session ADD COLUMN continuation BLOB;
              ALTER TABLE session ADD COLUMN roots BLOB;
              UPDATE session SET through=7;

@@ -223,10 +223,7 @@ pub(super) fn save_metadata(db: &Connection, op: &SpanOp, observation: bool) -> 
 
 /// Delete ops every head has passed.
 pub(super) fn prune(db: &Connection) -> anyhow::Result<()> {
-    db.execute(
-        "DELETE FROM ops WHERE position<=(SELECT min(position) FROM heads)",
-        [],
-    )?;
+    super::span_history::prune(db)?;
     Ok(())
 }
 
@@ -408,21 +405,24 @@ impl SessionStorage {
         self.run(move |db| {
             read_batch(
                 db,
-                "SELECT position,value FROM ops WHERE position>? ORDER BY position",
+                "SELECT position,value,history_base FROM ops WHERE position>? ORDER BY position",
                 [after],
                 budget,
                 window,
                 |row| {
                     let value = row.get_ref(1)?.as_blob()?;
-                    let op = load_attachments(db, StoredOp::decode(value)?)?;
-                    let size = op
-                        .row()
-                        .attachments
-                        .iter()
-                        .fold(value.len(), |size, attachment| {
-                            size.saturating_add(attachment.data.len())
-                        });
-                    let position = row.get(0)?;
+                    let base: Option<u64> = row.get(2)?;
+                    let position: u64 = row.get(0)?;
+                    let decoded = super::span_history::decode(db, position, base, value)?;
+                    let size = if base.is_some() {
+                        StoredOp::encode(&decoded)?.len()
+                    } else {
+                        value.len()
+                    };
+                    let op = load_attachments(db, decoded)?;
+                    let size = op.row().attachments.iter().fold(size, |size, attachment| {
+                        size.saturating_add(attachment.data.len())
+                    });
                     Ok((
                         size,
                         Record {
