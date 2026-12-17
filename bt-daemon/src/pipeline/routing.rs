@@ -81,7 +81,13 @@ impl RoutingSink {
                                 prepared.push(op.clone());
                                 continue;
                             }
-                            match plugins.process(op.as_ref()).await {
+                            // Plugins may redact or replace attachments. Resolve the
+                            // complete list only for this submission attempt.
+                            let outcome = match op.for_send().await {
+                                Ok(ready) => plugins.process(ready.as_ref()).await,
+                                Err(error) => PluginOutcome::Unavailable(error),
+                            };
+                            match outcome {
                                 PluginOutcome::Prepared(op) => {
                                     prepared.push(super::live::SharedOp::new(*op))
                                 }

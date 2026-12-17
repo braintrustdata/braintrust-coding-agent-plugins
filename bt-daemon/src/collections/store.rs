@@ -15,8 +15,9 @@ use weak_table::WeakValueHashMap;
 /// blobs. Schema 8 adds the event collection, replacing NDJSON capture, and
 /// one session row that makes each event-to-SpanOp handoff a single
 /// transaction. Schema 9 moves the translator checkpoint out of that row and
-/// lets an input with large output be handed over in parts.
-pub(super) const SCHEMA: u32 = 9;
+/// lets an input with large output be handed over in parts. Schema 10 stores
+/// pending model inputs as snapshots or append deltas.
+pub(super) const SCHEMA: u32 = 10;
 
 /// The current time in milliseconds, as SQL.
 pub(super) const NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";

@@ -542,3 +542,260 @@ async fn simultaneous_legacy_open_preserves_capture() {
         assert!(!path.exists());
     }
 }
+
+#[tokio::test]
+async fn pending_history_deltas_survive_pruning_and_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("history.sqlite");
+    let storage = SessionStorage::at(&path).await.unwrap();
+    let message = "retained history ".repeat(1024);
+    let records = [
+        json!({"messages":[{"content":message}]}),
+        json!({"messages":[{"content":message},{"content":"second"}]}),
+        json!({"messages":[{"content":message},{"content":"second"},{"content":"third"}]}),
+        json!({"messages":[{"content":message},{"content":"edited"}]}),
+    ];
+    let mut ids = Vec::new();
+    for payload in &records {
+        let span = storage
+            .append(&event("debug", "session", "model", payload.clone()), None)
+            .await
+            .unwrap()
+            .unwrap();
+        ids.push(span.through);
+    }
+    let second = ids[1];
+    let stored: Vec<u8> = storage
+        .run(move |db| {
+            Ok(db.one(
+                "SELECT value FROM events WHERE id=? AND base IS NOT NULL",
+                [second],
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(stored.len() < 1024);
+    let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(
+        stored["history"],
+        json!({"input_delta":[{"content":"second"}]})
+    );
+
+    storage
+        .commit_translation(Translated {
+            input: ids[0],
+            observation: true,
+            ops: vec![],
+            roots: Default::default(),
+            state: None,
+        })
+        .await
+        .unwrap();
+    let first = ids[0];
+    let fourth = ids[3];
+    storage
+        .run(move |db| {
+            // The second event still builds on the consumed first one.
+            assert_eq!(
+                db.one::<u64>("SELECT count(*) FROM events WHERE id<=?", [first])?,
+                1
+            );
+            assert_eq!(
+                db.one::<Option<u64>>("SELECT base FROM events WHERE id=?", [second])?,
+                Some(first)
+            );
+            assert_eq!(
+                db.one::<Option<u64>>("SELECT base FROM events WHERE id=?", [fourth])?,
+                None
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(storage);
+
+    let storage = SessionStorage::at(&path).await.unwrap();
+    let pending: Vec<_> = storage
+        .read(first, fourth)
+        .events()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        pending
+            .into_iter()
+            .map(|event| event.payload)
+            .collect::<Vec<_>>(),
+        records[1..]
+    );
+    let from_middle: Vec<_> = storage
+        .read(second, fourth)
+        .events()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        from_middle
+            .into_iter()
+            .map(|event| event.payload)
+            .collect::<Vec<_>>(),
+        records[2..]
+    );
+
+    // The edited history starts over, so nothing can reach the earlier chain.
+    storage
+        .commit_translation(Translated {
+            input: ids[2],
+            observation: true,
+            ops: vec![],
+            roots: Default::default(),
+            state: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .run(move |db| {
+            assert_eq!(db.one::<u64>("SELECT count(*) FROM events", [])?, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pending_history_has_no_periodic_snapshot_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = SessionStorage::at(&temp.path().join("chain.sqlite"))
+        .await
+        .unwrap();
+    let mut messages = vec![json!({"content":"history".repeat(2048)})];
+    let mut first = 0;
+    let mut last = 0;
+    for i in 0..32 {
+        messages.push(json!({"content":i}));
+        last = storage
+            .append(
+                &event("debug", "session", "model", json!({"messages":messages})),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .through;
+        if i == 0 {
+            first = last;
+        }
+    }
+    storage
+        .run(|db| {
+            assert_eq!(
+                db.one::<u64>("SELECT count(*) FROM events WHERE base IS NULL", [])?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    storage
+        .commit_translation(Translated {
+            input: first,
+            observation: true,
+            ops: vec![],
+            roots: Default::default(),
+            state: None,
+        })
+        .await
+        .unwrap();
+    let rows: Vec<_> = storage
+        .read(first, last)
+        .events()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(rows.last().unwrap().payload["messages"], json!(messages));
+
+    // Exercise a chain long enough to overflow recursive reconstruction without
+    // making capture repeatedly materialize every earlier input in this fixture.
+    storage
+        .write(move |tx| {
+            let encoded: Vec<u8> = tx.one("SELECT value FROM events WHERE id=?", [last])?;
+            let mut delta: serde_json::Value = serde_json::from_slice(&encoded)?;
+            delta["history"] = json!({"input_delta":[]});
+            let encoded = serde_json::to_vec(&delta)?;
+            let mut base = last;
+            for _ in 0..10_000 {
+                let id = base + 100_000;
+                tx.execute(
+                    "INSERT INTO events(id,control,value,base) VALUES(?,0,?,?)",
+                    rusqlite::params![id, encoded, base],
+                )?;
+                base = id;
+            }
+            tx.execute("UPDATE session SET event_tail=? WHERE id=1", [base])?;
+            let stored: Vec<u8> = tx.one("SELECT value FROM events WHERE id=?", [base])?;
+            let (recovered, _) = super::event_history::decode(tx, base, base - 100_000, &stored)?;
+            assert_eq!(recovered.payload["messages"], json!(messages));
+            // The pending tail keeps its whole chain; consuming it frees all of it.
+            super::event_history::remove_through(tx, base - 1)?;
+            assert!(tx.one::<u64>("SELECT count(*) FROM events", [])? > 10_000);
+            super::event_history::remove_through(tx, base)?;
+            assert_eq!(tx.one::<u64>("SELECT count(*) FROM events", [])?, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn appends_extend_the_cached_history_without_reading_it_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = SessionStorage::at(&temp.path().join("cache.sqlite"))
+        .await
+        .unwrap();
+    let mut messages = vec![json!({"content":"cached history ".repeat(1024)})];
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        if i == 2 {
+            // A cache miss would have to decode these rows.
+            storage
+                .run(|db| Ok(db.execute("UPDATE events SET value=x'00'", [])?))
+                .await
+                .unwrap();
+        }
+        messages.push(json!({"content":i}));
+        let payload = json!({"messages":messages});
+        let appended = storage
+            .append(&event("debug", "session", "model", payload), None)
+            .await
+            .unwrap()
+            .unwrap();
+        ids.push(appended.through);
+    }
+    let (last, base) = (ids[2], ids[1]);
+    let (value, stored_base): (Vec<u8>, Option<u64>) = storage
+        .run(move |db| {
+            Ok(
+                db.query_row("SELECT value,base FROM events WHERE id=?", [last], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored_base, Some(base));
+    let delta: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    assert_eq!(delta["history"]["input_delta"], json!([{"content":2}]));
+
+    // Once translation consumes the latest event, nothing builds on it.
+    storage
+        .commit_translation(Translated {
+            input: last,
+            observation: true,
+            ops: vec![],
+            roots: Default::default(),
+            state: None,
+        })
+        .await
+        .unwrap();
+    assert!(storage.channel().latest_event.lock().is_none());
+}

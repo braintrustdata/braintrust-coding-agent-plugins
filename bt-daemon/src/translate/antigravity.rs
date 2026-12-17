@@ -97,6 +97,9 @@ struct AntigravityTranslator {
     records: Vec<TranscriptRecord>,
     records_by_step: HashMap<i64, TranscriptRecord>,
     history: Vec<Message>,
+    /// `history` as a shared conversation, extended when a request starts.
+    #[serde(skip)]
+    conversation: super::Messages,
     invocations: HashMap<i64, Invocation>,
     tools: HashMap<i64, PendingTool>,
     last_ts_ms: i64,
@@ -120,6 +123,7 @@ impl AntigravityTranslator {
             records: Vec::new(),
             records_by_step: HashMap::new(),
             history: Vec::new(),
+            conversation: Default::default(),
             invocations: HashMap::new(),
             tools: HashMap::new(),
             last_ts_ms: 0,
@@ -216,6 +220,7 @@ impl AntigravityTranslator {
             if let Some(mut message) = transcript_message(&record, &record_type, source) {
                 message.message_type = Some("compaction_summary".into());
                 self.history.clear();
+                self.conversation = Default::default();
                 self.history.push(message);
                 // A checkpoint can be observed while an invocation is open. Its
                 // replacement window becomes the new origin for output slicing.
@@ -232,6 +237,17 @@ impl AntigravityTranslator {
             self.history.push(message);
         }
         self.records.push(record);
+    }
+
+    /// The history is append-only between checkpoints, which reset it.
+    fn conversation(&mut self) -> super::Messages {
+        let start = self.conversation.len();
+        self.conversation.append(
+            self.history[start..]
+                .iter()
+                .map(|message| crate::attachments::history_message(json!(message))),
+        );
+        self.conversation.clone()
     }
 
     fn start_turn(&mut self, input: Value, ts_ms: i64, ops: &mut Vec<SpanOp>) {
@@ -305,7 +321,7 @@ impl AntigravityTranslator {
             name: model,
             span_type: SpanType::Llm,
             start_ms: Some(event.ts_ms),
-            input: Some(json!(self.history)),
+            message_history: Some(super::Exchange::new(self.conversation())),
             metadata: Some(metadata),
             ..Default::default()
         }));

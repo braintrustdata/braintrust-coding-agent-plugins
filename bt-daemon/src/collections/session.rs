@@ -3,11 +3,11 @@
 //! Everything that spans both collections, such as handing an input's
 //! translation over or deciding the session owes nothing, lives here.
 use super::span_ops::{
-    decode_roots, encode_roots, prune, save_metadata, stalled, store_attachments, Handoff,
-    StagedOp, Translated,
+    decode_roots, encode_roots, pin_references, prune, save_metadata, stalled, store_attachments,
+    Handoff, StagedOp, Translated,
 };
 use super::store::{select, One, SessionStorage, NOW_MS};
-use crate::pipeline::live::{Record, SharedOp};
+use crate::pipeline::live::Record;
 use crate::translate::SpanOp;
 use rusqlite::params;
 use std::{
@@ -161,11 +161,11 @@ impl SessionStorage {
     /// Hand one input event's complete translation to delivery in a single
     /// transaction: store its ops, metadata, root candidates and translator
     /// continuation, and remove the consumed events through `input`. Routes
-    /// then receive the original op instances. An input that is already
+    /// then receive the committed operations. An input that is already
     /// handed over is left unchanged. Returns the published tail.
     ///
-    /// Inline media become attachments: routes receive them with their bytes,
-    /// and storage keeps one copy of each until no op references it.
+    /// Routes receive attachment locations. Each blob stays on disk until
+    /// all operations referencing it have been acknowledged.
     pub async fn commit_translation(&self, translated: Translated) -> anyhow::Result<u64> {
         let ops = translated
             .ops
@@ -173,6 +173,7 @@ impl SessionStorage {
             .map(|op| StagedOp::new(op).map_err(|failed| failed.1))
             .collect::<anyhow::Result<Vec<_>>>()?;
         self.hand_over(&mut Handoff {
+            history_blobs: Vec::new(),
             input: translated.input,
             observation: translated.observation,
             ops,
@@ -184,15 +185,17 @@ impl SessionStorage {
     }
 
     /// Hand staged output to delivery in one transaction; see [`Handoff`].
-    /// Routes receive the original op instances. Output of an input that is
+    /// Routes share the committed operations. Output of an input that is
     /// already complete is dropped. On failure `handoff` is left unchanged, so
     /// the same output can be retried without being copied or re-encoded.
     /// Returns the published tail.
     pub async fn hand_over(&self, handoff: &mut Handoff) -> anyhow::Result<u64> {
         let staged = handoff.ops.iter().map(StagedOp::record).collect::<Vec<_>>();
         let roots = encode_roots(&handoff.roots)?;
+        let history_blobs = handoff.history_blobs.clone();
         let (input, observation) = (handoff.input, handoff.observation);
         let (state, drain) = (handoff.state.clone(), handoff.drain.clone());
+        let mut previous = self.channel().history.previous();
         let (tail, positions) = self
             .write(move |tx| {
                 let (through, tail): (u64, u64) =
@@ -202,15 +205,21 @@ impl SessionStorage {
                 if input <= through {
                     return Ok((tail, Vec::new()));
                 }
+                // Position zero is reserved for the translator checkpoint.
+                // A later input can reuse media after all current routes catch up.
+                for blobs in &history_blobs {
+                    store_attachments(tx, 0, blobs)?;
+                }
                 let mut positions = Vec::with_capacity(staged.len());
                 for record in &staged {
                     save_metadata(tx, &record.metadata, observation)?;
-                    tx.execute("INSERT INTO ops(value) VALUES (?)", [&record.value])?;
+                    let (history, stored) = super::span_history::insert(tx, record, &mut previous)?;
                     let position = tx.last_insert_rowid() as u64;
                     store_attachments(tx, position, &record.blobs)?;
-                    positions.push((position, record.bytes));
+                    pin_references(tx, position, record.references.iter().chain(&stored))?;
+                    positions.push((position, record.expanded, history));
                 }
-                let new_tail = positions.last().map_or(tail, |(position, _)| *position);
+                let new_tail = positions.last().map_or(tail, |(position, ..)| *position);
                 if !positions.is_empty() {
                     // Heads that had caught up start waiting for this output now.
                     tx.execute(
@@ -236,21 +245,42 @@ impl SessionStorage {
                          drain=NULL WHERE id=1",
                         params![roots, state.as_deref()],
                     )?;
-                    tx.execute("DELETE FROM events WHERE id<=?", [input])?;
+                    super::event_history::remove_through(tx, input)?;
                 }
-                prune(tx)?;
+                // Keep the union of the durable continuation and the in-progress
+                // drain. A reset or compaction releases obsolete checkpoint pins.
+                tx.execute(
+                    "DELETE FROM operation_attachments WHERE position=0 AND NOT EXISTS (
+                        SELECT 1 FROM checkpoint WHERE instr(continuation, CAST(digest AS BLOB))>0
+                        OR instr(drain, CAST(digest AS BLOB))>0
+                        OR instr(roots, CAST(digest AS BLOB))>0)",
+                    [],
+                )?;
+                prune(tx, previous.as_ref().map(|h| h.position()))?;
                 super::store::touch(tx)?;
                 Ok((new_tail, positions))
             })
             .await?;
+        handoff.history_blobs.clear();
+        if handoff.drain.is_none() {
+            // A consumed latest event has nothing left building on it.
+            let mut latest = self.channel().latest_event.lock();
+            if latest.as_ref().is_some_and(|event| event.id <= input) {
+                *latest = None;
+            }
+        }
+        if let Some(history) = positions.iter().rev().find_map(|(_, _, h)| h.as_ref()) {
+            self.channel().history.remember(history);
+        }
         let records = positions
             .into_iter()
             .zip(std::mem::take(&mut handoff.ops))
-            .map(|((position, bytes), op)| Record {
+            .map(|((position, bytes, _), op)| Record {
                 position,
                 bytes,
-                op: SharedOp::new(op.into_op()),
-            });
+                op: self.queued(op.into_op()),
+            })
+            .collect::<Vec<_>>();
         self.channel().publish(tail, records).await;
         Ok(tail)
     }
@@ -277,6 +307,7 @@ impl SessionStorage {
     /// which has an active delivery, is kept.
     pub async fn expire(&self, retention: Duration, live: Vec<String>) -> anyhow::Result<()> {
         let retention = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        let latest = self.channel().history.reachable();
         self.write(move |tx| {
             let cutoff: i64 = tx.one(&format!("SELECT {NOW_MS}-?"), [retention])?;
             tx.execute("DELETE FROM captured WHERE at_ms<?", [cutoff])?;
@@ -300,7 +331,7 @@ impl SessionStorage {
                 // Everything stored was owed only to expired routes.
                 tx.execute("DELETE FROM ops", [])?;
             }
-            prune(tx)
+            prune(tx, latest)
         })
         .await
     }

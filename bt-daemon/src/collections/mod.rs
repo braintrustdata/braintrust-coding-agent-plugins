@@ -7,11 +7,13 @@
 //! parts that keep the event until the last one; each route removes SpanOps
 //! from its view once the backend accepts them. Storage of a session that has
 //! met every obligation is deleted.
+mod event_history;
 mod events;
 #[cfg(any(test, feature = "test-support"))]
 pub mod inspect;
 mod legacy;
 mod session;
+mod span_history;
 mod span_ops;
 mod store;
 #[cfg(test)]

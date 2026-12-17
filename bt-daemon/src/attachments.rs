@@ -48,6 +48,69 @@ impl AttachmentReference {
     }
 }
 
+// Only daemon translation has a durable handoff. Standalone translators
+// and imports continue to return their original, self-contained messages.
+tokio::task_local! {
+    static CAPTURE: std::cell::RefCell<Vec<Attachment>>;
+}
+
+pub(crate) fn capture_history<T>(operation: impl FnOnce() -> T) -> (T, Vec<Attachment>) {
+    CAPTURE.sync_scope(Default::default(), || {
+        let result = operation();
+        (result, CAPTURE.with(|files| files.take()))
+    })
+}
+
+/// Replace media before the translator retains the message or checkpoints it.
+pub(crate) fn history_message(mut value: Value) -> std::sync::Arc<Value> {
+    let _ = CAPTURE.try_with(|files| capture(&mut value, &mut files.borrow_mut()));
+    std::sync::Arc::new(value)
+}
+
+#[derive(Deserialize)]
+struct Marker {
+    digest: String,
+    #[serde(default)]
+    filename: crate::json::Field<String>,
+    #[serde(default)]
+    content_type: crate::json::Field<String>,
+}
+
+impl Marker {
+    fn parse(value: &Value) -> Option<Self> {
+        // Message content can be arbitrary provider data. Only decode our
+        // internal marker when its discriminator is present.
+        if value.get("type")?.as_str()? != "_bt_attachment" {
+            return None;
+        }
+        Self::deserialize(value).ok()
+    }
+}
+
+/// Collect the attachments a value references through capture markers.
+pub(crate) fn references(value: &Value, files: &mut Vec<Attachment>) {
+    if let Some(marker) = Marker::parse(value) {
+        if let (crate::json::Field::Value(filename), crate::json::Field::Value(content_type)) =
+            (marker.filename, marker.content_type)
+        {
+            if !files.iter().any(|f| f.digest == marker.digest) {
+                files.push(Attachment {
+                    digest: marker.digest,
+                    filename,
+                    content_type,
+                    data: Vec::new(),
+                });
+            }
+        }
+        return;
+    }
+    match value {
+        Value::Array(values) => values.iter().for_each(|v| references(v, files)),
+        Value::Object(values) => values.values().for_each(|v| references(v, files)),
+        _ => {}
+    }
+}
+
 /// Recognize native attachment-bearing content without opening files or fetching URLs.
 pub(crate) fn contains(value: &Value) -> bool {
     match value {
@@ -202,22 +265,8 @@ pub(crate) fn materialize(
     value: &mut Value,
     references: &std::collections::HashMap<String, AttachmentReference>,
 ) {
-    if value.get("type").and_then(Value::as_str) == Some("_bt_attachment") {
-        if let Some(reference) = value
-            .get("digest")
-            .and_then(Value::as_str)
-            .and_then(|id| references.get(id))
-        {
-            #[derive(Deserialize)]
-            struct Marker {
-                #[serde(default)]
-                filename: crate::json::Field<String>,
-                #[serde(default)]
-                content_type: crate::json::Field<String>,
-            }
-            let Ok(marker) = Marker::deserialize(&*value) else {
-                return;
-            };
+    if let Some(marker) = Marker::parse(value) {
+        if let Some(reference) = references.get(&marker.digest) {
             let mut replacement = reference.clone();
             if !marker.filename.is_missing() {
                 replacement.filename = marker.filename;

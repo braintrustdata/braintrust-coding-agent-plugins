@@ -58,6 +58,7 @@ fn row(
         end_ms: end,
         finished_without_end: false,
         input: None,
+        message_history: None,
         output: None,
         metadata: None,
         metrics: None,

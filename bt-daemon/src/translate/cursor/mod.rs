@@ -83,28 +83,35 @@ impl TranslatorFactory for crate::agents::Cursor {
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
-    messages: VecDeque<Value>,
+    messages: VecDeque<Arc<Value>>,
+    #[serde(skip)]
+    snapshot: super::Messages,
     bytes: usize,
     truncated: bool,
 }
 impl History {
-    fn push(&mut self, message: Value) {
+    fn push(&mut self, message: Value) -> Option<Arc<Value>> {
+        let message = crate::attachments::history_message(message);
         let size = message.to_string().len();
         if size > MAX_HISTORY_BYTES {
             self.truncated = true;
-            return;
+            return None;
         }
         self.bytes += size;
-        self.messages.push_back(message);
+        self.messages.push_back(message.clone());
         while self.messages.len() > MAX_HISTORY_MESSAGES || self.bytes > MAX_HISTORY_BYTES {
             if let Some(old) = self.messages.pop_front() {
+                self.snapshot = Default::default();
                 self.bytes -= old.to_string().len();
                 self.truncated = true;
             }
         }
+        Some(message)
     }
-    fn value(&self) -> Value {
-        json!(self.messages)
+    fn snapshot(&mut self) -> super::Messages {
+        self.snapshot
+            .append(self.messages.range(self.snapshot.len()..).cloned());
+        self.snapshot.clone()
     }
 }
 
@@ -562,7 +569,7 @@ impl CursorTranslator {
             SpanType::Llm,
         );
         row.start_ms = Some(start);
-        row.input = Some(self.history.value());
+        row.message_history = Some(super::Exchange::new(self.history.snapshot()));
         row.metadata = Some(
             json!({"input_reconstructed":true,"start_time_estimated":true,"model_call_grouping":"observable_output_and_tool_boundaries",
             "model":self.model,"model_params":self.model_params,"history_truncated":self.history.truncated,"usage_scope":"unverified"}),
@@ -647,7 +654,13 @@ impl CursorTranslator {
         if let Some(metadata) = step.row.metadata.as_mut().and_then(Value::as_object_mut) {
             metadata.insert("output_truncated".into(), json!(step.truncated));
         }
-        self.history.push(message);
+        if let Some(message) = self.history.push(message) {
+            step.row.message_history = step
+                .row
+                .message_history
+                .take()
+                .map(|history| history.with_output([message]));
+        }
         ops.push(SpanOp::Insert(step.row));
         if let Some(turn) = &mut self.turn {
             turn.boundary = ts.max(turn.boundary);
@@ -1010,7 +1023,10 @@ impl CursorTranslator {
             if copy.ended {
                 for message in &mut self.history.messages {
                     if message.get("tool_call_id").and_then(Value::as_str) == Some(id) {
-                        message["content"] = json!(tool_result_content(Some(output)));
+                        self.history.snapshot = Default::default();
+                        let mut updated = message.as_ref().clone();
+                        updated["content"] = json!(tool_result_content(Some(output)));
+                        *message = crate::attachments::history_message(updated);
                     }
                 }
                 self.history.bytes = self

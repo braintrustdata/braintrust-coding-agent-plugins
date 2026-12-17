@@ -193,7 +193,7 @@ struct Scope {
     pending_continuation: Option<TurnContinuation>,
     #[serde(default)]
     latest_turn_id: Option<String>,
-    message_history: Vec<Value>,
+    message_history: super::Messages,
     open_llm: Option<OpenLlm>,
     open_tools: HashMap<String, OpenTool>, // call_id -> native tool invocation
     #[serde(default)]
@@ -1123,7 +1123,7 @@ impl CodexTranslator {
         let Some(index) = index else {
             return;
         };
-        let input = Value::Array(scope.message_history.clone());
+        let input = scope.message_history.clone();
         let turn = &mut scope.open_turns[index];
         let seq = turn.llm_seq;
         turn.llm_seq += 1;
@@ -1143,7 +1143,7 @@ impl CodexTranslator {
             name,
             span_type: SpanType::Llm,
             start_ms: Some(start),
-            input: Some(input),
+            message_history: Some(super::Exchange::new(input)),
             metadata: Some(json!({ "model": scope.model, "turn_id": turn_id })),
             ..Default::default()
         }));
@@ -1720,10 +1720,12 @@ impl CodexTranslator {
         }));
         // The ordered Compacted record is the history cutoff. The journal is
         // still append-only, but translator state only needs the active window.
-        scope.message_history.clear();
-        scope
-            .message_history
-            .extend(compaction_history(payload, replacement.as_ref()));
+        scope.message_history = Default::default();
+        scope.message_history.append(
+            compaction_history(payload, replacement.as_ref())
+                .into_iter()
+                .map(crate::attachments::history_message),
+        );
         let _ = (turn_span, name);
         scope.open_llm = Some(OpenLlm {
             span_id,
@@ -1882,7 +1884,7 @@ impl Scope {
             open_turns: Vec::new(),
             pending_continuation: None,
             latest_turn_id: None,
-            message_history: Vec::new(),
+            message_history: Default::default(),
             open_llm: None,
             open_tools: HashMap::new(),
             running_skill_tools: RecentMap::default(),

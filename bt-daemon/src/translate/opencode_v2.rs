@@ -25,6 +25,13 @@ use std::{
 
 // SpanRow exposes JSON at the sink boundary; all data before this conversion
 // uses the concrete types in `span` (apart from native, open-ended values).
+/// OpenCode reports each request's complete context. Share the prefix it
+/// has in common with the session's previous request.
+fn shared_input(conversation: &mut super::Messages, input: Vec<Message>) -> super::Exchange {
+    conversation.extend_from(input.iter().map(span_value).collect());
+    super::Exchange::new(conversation.clone())
+}
+
 fn span_value(value: impl Serialize) -> Value {
     match serde_json::to_value(value) {
         Ok(value) => value,
@@ -50,6 +57,9 @@ struct SessionState {
     idle: bool,
     output: Option<String>,
     history: Vec<HistoryEntry>,
+    /// The latest model input, shared with the next request that extends it.
+    #[serde(skip)]
+    conversation: super::Messages,
     native_window: Option<NativeWindow>,
     calls: HashMap<String, Vec<ToolCall>>,
     results: HashMap<String, Vec<Message>>,
@@ -957,7 +967,7 @@ impl OpenCodeV2Translator {
             span_type: SpanType::Llm,
             start_ms: Some(step.started),
             end_ms: Some(ts),
-            input: Some(span_value(input)),
+            message_history: Some(shared_input(&mut s.conversation, input)),
             output: Some(span_value([assistant])),
             metadata: Some(span_value(metadata)),
             metrics: Some(span_value(metrics)),
@@ -1071,7 +1081,7 @@ impl OpenCodeV2Translator {
             span_type: SpanType::Llm,
             start_ms: Some(started),
             end_ms: Some(ts),
-            input: Some(span_value(input)),
+            message_history: Some(shared_input(&mut s.conversation, input)),
             output: Some(output),
             metadata: Some(span_value(LlmMetadata {
                 provider,

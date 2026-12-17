@@ -5,7 +5,7 @@ use super::parsed_transcript::ParsedTranscript;
 use super::transcript_envelope::TranscriptEnvelope;
 use super::transcript_tool::TranscriptTool;
 use super::{parse_timestamp_ms, string_field};
-use crate::translate::recent::RecentMap;
+use crate::translate::{recent::RecentMap, Messages};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -13,17 +13,21 @@ use std::collections::HashMap;
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct MessageHistory {
     messages: Vec<HistoryMessage>,
+    #[serde(skip)]
+    snapshot: Messages,
     preserved_after_compaction: Vec<String>,
     fork_context_prefix: bool,
     #[serde(default)]
     request_starts: RecentMap<String, i64>,
 }
 impl MessageHistory {
-    fn active(&self) -> Vec<Value> {
-        self.messages
-            .iter()
-            .map(|message| message.value().clone())
-            .collect()
+    fn active(&mut self) -> Messages {
+        self.snapshot.append(
+            self.messages[self.snapshot.len()..]
+                .iter()
+                .map(|m| m.value().clone()),
+        );
+        self.snapshot.clone()
     }
 
     fn push(&mut self, value: Value, source_uuid: Option<String>) -> usize {
@@ -37,6 +41,10 @@ impl MessageHistory {
             return;
         };
         message.update(value, source_uuid);
+        // A streamed edit to a frozen message starts a new snapshot.
+        if index < self.snapshot.len() {
+            self.snapshot = Messages::default();
+        }
     }
 
     fn observe_compact_boundary(&mut self, record: &Value) {
@@ -51,6 +59,7 @@ impl MessageHistory {
     }
 
     fn begin_compacted(&mut self, summary: Value, source_uuid: Option<String>) {
+        self.snapshot = Messages::default();
         let preserved = std::mem::take(&mut self.preserved_after_compaction);
         let kept = self
             .messages
@@ -107,7 +116,7 @@ impl MessageHistory {
                             request_id.clone(),
                             start_ms,
                             if self.fork_context_prefix {
-                                Vec::new()
+                                Messages::default()
                             } else {
                                 self.active()
                             },
@@ -118,11 +127,19 @@ impl MessageHistory {
                     calls[index].observe(record);
                     let output = calls[index].output_message();
                     let source_uuid = string_field(record, "uuid");
-                    if let Some(history_index) = assistant_history_indexes.get(&request_id) {
-                        self.update(*history_index, output, source_uuid);
-                    } else {
-                        let history_index = self.push(output, source_uuid);
-                        assistant_history_indexes.insert(request_id.clone(), history_index);
+                    let history_index = match assistant_history_indexes.get(&request_id) {
+                        Some(history_index) => {
+                            self.update(*history_index, output, source_uuid);
+                            *history_index
+                        }
+                        None => {
+                            let history_index = self.push(output, source_uuid);
+                            assistant_history_indexes.insert(request_id.clone(), history_index);
+                            history_index
+                        }
+                    };
+                    if let Some(message) = self.messages.get(history_index) {
+                        calls[index].set_history_output(message.value().clone());
                     }
                     // Fork transcripts copy the launching response before their
                     // first user row. It is input context, not child work or usage.
@@ -261,5 +278,27 @@ mod tests {
                 (Some(4_000), None, true),
             ]
         );
+    }
+
+    #[test]
+    fn frozen_inputs_survive_stream_edits_compaction_and_restore() {
+        let mut history = MessageHistory::default();
+        history.push(json!("user"), Some("keep".into()));
+        let first = history.active();
+        let index = history.push(json!("partial"), None);
+        let second = history.active();
+        assert!(second.since(&first).is_some());
+        history.update(index, json!("complete"), None);
+        assert_eq!(second.materialize(), json!(["user", "partial"]));
+        assert_eq!(history.active().materialize(), json!(["user", "complete"]));
+        let bytes = serde_json::to_vec(&history).unwrap();
+        let mut resumed: MessageHistory = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            resumed.active().materialize(),
+            history.active().materialize()
+        );
+        resumed.preserved_after_compaction.push("keep".into());
+        resumed.begin_compacted(json!("summary"), None);
+        assert_eq!(resumed.active().materialize(), json!(["summary", "user"]));
     }
 }

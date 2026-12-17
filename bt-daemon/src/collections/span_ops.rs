@@ -3,6 +3,7 @@
 //! Routes receive ops live, or read them back after a gap. A route removes
 //! ops from its view by advancing its head once a destination accepts them,
 //! and an op is deleted when every route has passed it.
+use super::span_history::OutputForm;
 use super::store::{json, json_or_null, read_batch, select, Json, One, SessionStorage, NOW_MS};
 use crate::{
     attachments::Attachment,
@@ -90,8 +91,10 @@ pub(super) fn decode_roots(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, Vec<
 
 /// The op as stored, with its attachments' bytes moved out: storage keeps one
 /// copy of each attachment however many ops reference it. Inline media in the
-/// op's input and output are captured as attachments first.
-pub(super) fn detach_attachments(op: &mut SpanOp) -> anyhow::Result<(Vec<u8>, Vec<Attachment>)> {
+/// op's input and output are captured as attachments first. A shared history
+/// is stored as conversation segments instead, and so is an output that
+/// repeats this request's own messages.
+fn detach_attachments(op: &mut SpanOp) -> anyhow::Result<Detached> {
     let row = op.row_mut();
     for value in [&mut row.input, &mut row.output].into_iter().flatten() {
         crate::attachments::capture(value, &mut row.attachments);
@@ -102,17 +105,55 @@ pub(super) fn detach_attachments(op: &mut SpanOp) -> anyhow::Result<(Vec<u8>, Ve
             "attachment digest does not match captured bytes"
         );
     }
-    let mut stored = op.clone();
-    let blobs = stored
-        .row_mut()
-        .attachments
-        .iter_mut()
-        .map(|attachment| Attachment {
-            data: std::mem::take(&mut attachment.data),
-            ..attachment.clone()
-        })
-        .collect();
-    Ok((StoredOp::encode(&stored)?, blobs))
+    let history = row.message_history.take();
+    let output_is = history
+        .as_ref()
+        .zip(row.output.as_ref())
+        .and_then(|(history, output)| OutputForm::of(output, history));
+    let output = if output_is.is_some() {
+        row.output.take()
+    } else {
+        None
+    };
+    // Move the captured payload into the transaction exactly once. Keep the
+    // original operation retryable if encoding fails. Delivery lists an op's
+    // attachments from the references in its expanded content.
+    let blobs = std::mem::take(&mut row.attachments);
+    let mut references = Vec::new();
+    for value in [&row.input, &row.output].into_iter().flatten() {
+        crate::attachments::references(value, &mut references);
+    }
+    let encoded = StoredOp::encode(op);
+    let row = op.row_mut();
+    let mut expanded = history.as_ref().map_or(0, |h| h.input.field_bytes());
+    if let Some(output) = &output {
+        expanded += output.to_string().len() + r#","output":"#.len();
+    }
+    row.message_history = history;
+    if output.is_some() {
+        row.output = output;
+    }
+    match encoded {
+        Ok(value) => Ok(Detached {
+            expanded: expanded + value.len(),
+            references: references.into_iter().map(|a| a.digest).collect(),
+            value,
+            blobs,
+            output_is,
+        }),
+        Err(error) => {
+            row.attachments = blobs;
+            Err(error)
+        }
+    }
+}
+
+struct Detached {
+    value: Vec<u8>,
+    blobs: Vec<Attachment>,
+    references: Vec<String>,
+    output_is: Option<OutputForm>,
+    expanded: usize,
 }
 
 /// Record that the op at `position` references each of `blobs`. A blob is
@@ -135,14 +176,58 @@ pub(super) fn store_attachments(
     Ok(())
 }
 
-fn load_attachments(db: &Connection, mut op: SpanOp) -> anyhow::Result<SpanOp> {
-    for attachment in &mut op.row_mut().attachments {
-        attachment.data = db.one(
-            "SELECT data FROM attachment_blobs WHERE digest=?",
-            [&attachment.digest],
+/// Pin attachments a row references but did not capture itself. Each is
+/// already stored by an earlier row or the translator checkpoint.
+pub(super) fn pin_references<'a>(
+    db: &Connection,
+    position: u64,
+    digests: impl IntoIterator<Item = &'a String>,
+) -> anyhow::Result<()> {
+    for digest in digests {
+        let pinned = db.execute(
+            "INSERT OR IGNORE INTO operation_attachments(position,digest)
+             SELECT ?1,digest FROM attachment_blobs WHERE digest=?2",
+            params![position, digest],
         )?;
+        let stored = pinned > 0
+            || db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attachment_blobs WHERE digest=?)",
+                [digest],
+                |r| r.get::<_, bool>(0),
+            )?;
+        anyhow::ensure!(stored, "missing attachment {digest}");
     }
-    Ok(op)
+    Ok(())
+}
+
+impl SessionStorage {
+    /// Read referenced attachments from disk for one send. Rows that are
+    /// pending, or that a pending row builds on, keep them stored.
+    pub(crate) async fn attachments(
+        &self,
+        mut attachments: Vec<Attachment>,
+    ) -> anyhow::Result<Vec<Attachment>> {
+        self.run(move |db| {
+            let mut query = db.prepare("SELECT data FROM attachment_blobs WHERE digest=?")?;
+            for attachment in &mut attachments {
+                attachment.data = query
+                    .query_row([&attachment.digest], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| anyhow::anyhow!("missing attachment {}", attachment.digest))?;
+                anyhow::ensure!(
+                    format!("{:x}", Sha256::digest(&attachment.data)) == attachment.digest,
+                    "corrupt stored attachment {}",
+                    attachment.digest
+                );
+            }
+            Ok(attachments)
+        })
+        .await
+    }
+
+    pub(super) fn queued(&self, op: SpanOp) -> SharedOp {
+        SharedOp::new(op).with_storage(self.clone())
+    }
 }
 
 /// Metadata needed to restore correlation and provenance without retaining
@@ -221,13 +306,10 @@ pub(super) fn save_metadata(db: &Connection, op: &SpanOp, observation: bool) -> 
     Ok(())
 }
 
-/// Delete ops every head has passed.
-pub(super) fn prune(db: &Connection) -> anyhow::Result<()> {
-    db.execute(
-        "DELETE FROM ops WHERE position<=(SELECT min(position) FROM heads)",
-        [],
-    )?;
-    Ok(())
+/// Delete ops every head has passed, unless a later model request can still
+/// reach them; see [`super::span_history`].
+pub(super) fn prune(db: &Connection, latest: Option<u64>) -> anyhow::Result<()> {
+    super::span_history::prune(db, latest)
 }
 
 /// Heads that have owed output since before `cutoff` without delivering any.
@@ -274,8 +356,13 @@ pub(crate) struct StagedOp {
 
 pub(super) struct StagedRecord {
     pub value: Vec<u8>,
+    pub history: Option<crate::translate::Exchange>,
+    pub output_is: Option<OutputForm>,
     pub blobs: Vec<Attachment>,
+    pub references: Vec<String>,
     pub metadata: SpanOp,
+    /// Encoded size of the expanded op, without attachment bytes.
+    pub expanded: usize,
     /// Encoded size including attachment bytes.
     pub bytes: usize,
 }
@@ -284,22 +371,38 @@ impl StagedOp {
     /// Capture inline media as attachments and encode the op. A failed op is
     /// returned so its caller keeps every output it was given.
     pub fn new(mut op: SpanOp) -> Result<Self, Box<(SpanOp, anyhow::Error)>> {
-        let (value, blobs) = match detach_attachments(&mut op) {
-            Ok(encoded) => encoded,
+        // Media extraction needs a mutable input and a complete per-op blob list.
+        if op
+            .row()
+            .message_history
+            .as_ref()
+            .is_some_and(|h| h.input.has_media())
+        {
+            op.row_mut().expand_input();
+        }
+        let detached = match detach_attachments(&mut op) {
+            Ok(detached) => detached,
             Err(error) => return Err(Box::new((op, error))),
         };
-        let bytes = blobs.iter().fold(value.len(), |bytes, blob| {
-            bytes.saturating_add(blob.data.len())
-        });
+        let bytes = detached
+            .blobs
+            .iter()
+            .fold(detached.expanded, |bytes, blob| {
+                bytes.saturating_add(blob.data.len())
+            });
         let metadata = super::metadata_only(&op);
         Ok(Self {
-            op,
             stored: Arc::new(StagedRecord {
-                value,
-                blobs,
+                history: op.row().message_history.clone(),
+                output_is: detached.output_is,
+                value: detached.value,
+                blobs: detached.blobs,
+                references: detached.references,
                 metadata,
+                expanded: detached.expanded,
                 bytes,
             }),
+            op,
         })
     }
 
@@ -325,6 +428,7 @@ impl StagedOp {
 /// unconsumed, and `drain` is the saved translation that resumes it.
 #[derive(Default)]
 pub(crate) struct Handoff {
+    pub history_blobs: Vec<Arc<[Attachment]>>,
     pub input: u64,
     /// Whether the ops are native observations; retirement output is not.
     pub observation: bool,
@@ -365,10 +469,12 @@ pub(crate) struct Subscriber {
     pub published: watch::Receiver<u64>,
 }
 
-type ReplayWindow = Vec<(u64, std::sync::Weak<SpanOp>, usize)>;
+type ReplayWindow = Vec<(u64, crate::translate::WeakSpanOp, usize)>;
 
 /// In-memory delivery state shared by every handle on one session database.
 pub(super) struct Channel {
+    pub(super) history: super::span_history::LiveHistory,
+    pub(super) latest_event: parking_lot::Mutex<Option<super::event_history::LatestEvent>>,
     published: watch::Sender<u64>,
     live: Multiplexer,
     replay: tokio::sync::Mutex<ReplayWindow>,
@@ -379,6 +485,8 @@ pub(super) struct Channel {
 impl Channel {
     pub fn new(tail: u64) -> Self {
         Self {
+            history: Default::default(),
+            latest_event: Default::default(),
             published: watch::channel(tail).0,
             live: Multiplexer::default(),
             replay: Default::default(),
@@ -405,29 +513,32 @@ impl SessionStorage {
         budget: usize,
         window: std::time::Duration,
     ) -> anyhow::Result<Vec<Record>> {
+        let storage = self.clone();
         self.run(move |db| {
+            let mut previous = None;
             read_batch(
                 db,
-                "SELECT position,value FROM ops WHERE position>? ORDER BY position",
+                "SELECT position,value,history_base,history_input FROM ops
+                 WHERE position>? ORDER BY position",
                 [after],
                 budget,
                 window,
                 |row| {
                     let value = row.get_ref(1)?.as_blob()?;
-                    let op = load_attachments(db, StoredOp::decode(value)?)?;
-                    let size = op
-                        .row()
-                        .attachments
-                        .iter()
-                        .fold(value.len(), |size, attachment| {
-                            size.saturating_add(attachment.data.len())
-                        });
-                    let position = row.get(0)?;
+                    let position: u64 = row.get(0)?;
+                    let (op, size) = super::span_history::read(
+                        db,
+                        position,
+                        row.get(2)?,
+                        row.get(3)?,
+                        value,
+                        &mut previous,
+                    )?;
                     Ok((
                         size,
                         Record {
                             position,
-                            op: SharedOp::new(op),
+                            op: storage.queued(op),
                             bytes: size,
                         },
                     ))
@@ -455,7 +566,7 @@ impl SessionStorage {
                 .map(|(position, op, bytes)| {
                     Some(Record {
                         position: *position,
-                        op: SharedOp::from_arc(op.upgrade()?),
+                        op: op.upgrade()?,
                         bytes: *bytes,
                     })
                 })
@@ -502,7 +613,9 @@ impl SessionStorage {
                 tx.execute(
                     &format!(
                         "INSERT OR IGNORE INTO heads(route,position,progress_ms) VALUES (?,coalesce(
-                        (SELECT min(position)-1 FROM ops),(SELECT op_tail FROM session WHERE id=1)),
+                        (SELECT min(position)-1 FROM ops
+                         WHERE position>coalesce((SELECT min(position) FROM heads),-1)),
+                        (SELECT op_tail FROM session WHERE id=1)),
                         {NOW_MS})"
                     ),
                     [&key],
@@ -744,12 +857,13 @@ impl SessionStorage {
     /// nothing from now on and never resumes, even after a restart.
     pub async fn detach(&self, route: &str) -> anyhow::Result<()> {
         let route = route.to_string();
+        let latest = self.channel().history.reachable();
         self.write(move |tx| {
             tx.execute(
                 "UPDATE heads SET position=?, failure=NULL WHERE route=?",
                 params![DETACHED, route],
             )?;
-            prune(tx)
+            prune(tx, latest)
         })
         .await
     }
@@ -764,6 +878,7 @@ impl SessionStorage {
         through: u64,
     ) -> anyhow::Result<u64> {
         let route = route.to_owned();
+        let latest = self.channel().history.reachable();
         self.write(move |tx| {
             let head: u64 = tx.one("SELECT position FROM heads WHERE route=?", [&route])?;
             if head >= through {
@@ -776,7 +891,7 @@ impl SessionStorage {
                 ),
                 params![through, route],
             )?;
-            prune(tx)?;
+            prune(tx, latest)?;
             super::store::touch(tx)?;
             Ok(through)
         })
@@ -788,12 +903,25 @@ impl SessionStorage {
 impl SessionStorage {
     /// Stored ops decoded for assertions.
     pub async fn stored(&self) -> Vec<SpanOp> {
-        self.read_after(0, usize::MAX, std::time::Duration::MAX)
+        let records = self
+            .read_after(0, usize::MAX, std::time::Duration::MAX)
             .await
-            .unwrap()
-            .into_iter()
-            .map(|record| record.op.as_ref().clone())
-            .collect()
+            .unwrap();
+        let mut ops = Vec::new();
+        for record in records {
+            ops.push(record.op.for_send().await.unwrap().as_ref().clone());
+        }
+        ops
+    }
+
+    /// Stored ops expanded to what delivery sends, in the storage encoding.
+    /// Unlike the raw rows, this does not depend on where history deltas start.
+    pub async fn expanded_records(&self) -> Vec<Vec<u8>> {
+        let mut rows = Vec::new();
+        for op in self.stored().await {
+            rows.push(StoredOp::encode(&op).unwrap());
+        }
+        rows
     }
 
     pub fn payload_reads(&self) -> u64 {

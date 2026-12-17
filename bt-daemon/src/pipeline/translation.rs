@@ -256,6 +256,7 @@ struct Producer {
     publication: Option<Publication>,
     phase: Boundary,
     buffered: Vec<StagedOp>,
+    history_blobs: Vec<Arc<[crate::attachments::Attachment]>>,
     buffered_bytes: usize,
     buffered_events: usize,
     defer_commit: bool,
@@ -302,6 +303,7 @@ impl Producer {
             publication: None,
             phase: Boundary::Journal,
             buffered: Vec::new(),
+            history_blobs: Vec::new(),
             buffered_bytes: 0,
             buffered_events: 0,
             defer_commit: false,
@@ -326,12 +328,17 @@ impl Producer {
             session_id: crate::ids::native_session_id(&self.options.session_id).to_owned(),
             config: None,
         };
-        let (translator, result) = tokio::task::spawn_blocking(move || {
-            let result = operation(translator.as_mut(), &ctx);
+        let (translator, (result, blobs)) = tokio::task::spawn_blocking(move || {
+            let result =
+                crate::attachments::capture_history(|| operation(translator.as_mut(), &ctx));
             (translator, result)
         })
         .await?;
         self.translator = Some(translator);
+        if !blobs.is_empty() {
+            self.buffered_bytes += blobs.iter().map(|b| b.data.len()).sum::<usize>();
+            self.history_blobs.push(blobs.into());
+        }
         result
     }
 
@@ -566,6 +573,7 @@ impl Producer {
         if self.translator.is_some() {
             return Ok(());
         }
+        self.history_blobs.clear();
         self.buffered.clear();
         self.buffered_bytes = 0;
         self.buffered_events = 0;
@@ -894,6 +902,7 @@ impl Producer {
             }
             if publish {
                 if self.defer_commit
+                    && self.history_blobs.is_empty()
                     && pending.built_bytes + self.buffered_bytes < self.handoff_budget
                 {
                     self.buffered_bytes += std::mem::take(&mut pending.built_bytes);
@@ -910,6 +919,7 @@ impl Producer {
                 };
                 pending.continuation = Some(state.clone());
                 let mut handoff = Handoff {
+                    history_blobs: std::mem::take(&mut self.history_blobs),
                     input: pending.input,
                     observation: pending.observation,
                     ops: std::mem::take(&mut pending.built),
@@ -918,6 +928,7 @@ impl Producer {
                     drain: None,
                 };
                 if let Err(error) = self.options.storage.hand_over(&mut handoff).await {
+                    self.history_blobs = handoff.history_blobs;
                     pending.built = handoff.ops;
                     return Err(error);
                 }
@@ -959,7 +970,7 @@ impl Producer {
 
     /// Batched output of earlier inputs is handed over ahead of this input's.
     fn take_buffered(&mut self, pending: &mut Publication) {
-        if self.buffered.is_empty() && self.buffered_events == 0 {
+        if self.buffered_bytes == 0 && self.buffered.is_empty() && self.buffered_events == 0 {
             return;
         }
         self.buffered.append(&mut pending.built);
@@ -1006,6 +1017,7 @@ impl Producer {
             .await?;
         self.drain_bytes = drain.len();
         let mut handoff = Handoff {
+            history_blobs: std::mem::take(&mut self.history_blobs),
             input,
             observation,
             ops: std::mem::take(&mut pending.built),
@@ -1014,6 +1026,7 @@ impl Producer {
             drain: Some(Arc::from(drain)),
         };
         if let Err(error) = self.options.storage.hand_over(&mut handoff).await {
+            self.history_blobs = handoff.history_blobs;
             pending.built = handoff.ops;
             return Err(error);
         }
@@ -1434,7 +1447,9 @@ pub(crate) mod tests {
                 assert!(f.source.storage.status().await.unwrap().translated_through > tail);
                 // StoredOp already includes the private correlation fields;
                 // compare its complete encoding rather than duplicate its codec.
-                let rows: Vec<Vec<u8>> = f.db().op_records();
+                // A restart may start a history delta chain anew, so compare
+                // the expanded ops rather than their stored rows.
+                let rows: Vec<Vec<u8>> = f.options.storage.expanded_records().await;
                 assert!(!rows.is_empty(), "{agent} {mode} produced no observations");
                 if let Some(expected) = &expected {
                     assert_eq!(&rows, expected, "{agent} {mode} split {split}");

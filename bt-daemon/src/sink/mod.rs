@@ -38,11 +38,12 @@ pub trait Sink: Send {
     async fn emit(&mut self, ops: &[SpanOp]) -> anyhow::Result<u64>;
 
     /// Shared canonical operations remain shared until a route changes them.
-    /// The default adapter borrows one operation without copying its payload.
+    /// The default adapter expands one op's history and attachments at a time.
     async fn emit_shared(&mut self, ops: &[crate::translate::CowSpanOp]) -> anyhow::Result<u64> {
         let mut emitted = 0;
         for op in ops {
-            emitted += self.emit(std::slice::from_ref(op.as_ref())).await?;
+            let ready = op.for_send().await?;
+            emitted += self.emit(std::slice::from_ref(ready.as_ref())).await?;
         }
         Ok(emitted)
     }

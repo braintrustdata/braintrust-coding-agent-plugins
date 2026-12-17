@@ -1,7 +1,7 @@
 //! One native model request, including streamed output and monotonic usage.
 use super::{decode, parse_timestamp_ms, string_field};
 use crate::agents::usage::SnakeCaseUsage;
-use crate::translate::{SpanRow, SpanType};
+use crate::translate::{Exchange, Messages, SpanRow, SpanType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -12,7 +12,10 @@ pub(super) struct LlmCall {
     model: String,
     start_ms: Option<i64>,
     end_ms: Option<i64>,
-    input: Vec<Value>,
+    input: Messages,
+    /// The response as the conversation holds it, for the next request.
+    #[serde(skip)]
+    history_output: Option<std::sync::Arc<Value>>,
     text: Vec<String>,
     #[serde(default)]
     thinking: Vec<String>,
@@ -33,7 +36,7 @@ impl LlmCall {
     pub(super) fn new(
         request_id: String,
         start_ms: Option<i64>,
-        input: Vec<Value>,
+        input: Messages,
         inherited: bool,
     ) -> Self {
         Self {
@@ -43,6 +46,7 @@ impl LlmCall {
             start_ms,
             end_ms: start_ms,
             input,
+            history_output: None,
             text: Vec::new(),
             thinking: Vec::new(),
             reasoning_tokens: None,
@@ -176,6 +180,10 @@ impl LlmCall {
         }
     }
 
+    pub(super) fn set_history_output(&mut self, message: std::sync::Arc<Value>) {
+        self.history_output = Some(message);
+    }
+
     pub(super) fn output_message(&self) -> Value {
         let mut output = json!({ "role": "assistant", "content": self.text.join("\n") });
         if !self.tool_calls.is_empty() {
@@ -240,7 +248,7 @@ impl LlmCall {
             start_ms: self.start_ms,
             end_ms,
             finished_without_end: end_ms.is_none(),
-            input: Some(Value::Array(self.input)),
+            message_history: Some(Exchange::new(self.input).with_output(self.history_output)),
             output: Some(output),
             metadata: Some(Value::Object(metadata)),
             metrics: Some(Value::Object(metrics)),
@@ -256,7 +264,7 @@ mod tests {
 
     #[test]
     fn completed_call_keeps_its_event_time_without_a_measured_end() {
-        let mut call = LlmCall::new("request".into(), Some(1000), Vec::new(), false);
+        let mut call = LlmCall::new("request".into(), Some(1000), Messages::default(), false);
         call.observe(&json!({
             "timestamp": "1970-01-01T00:00:01.000Z",
             "message": {"usage": {"output_tokens": 5}}
@@ -270,7 +278,7 @@ mod tests {
 
     #[test]
     fn completed_call_keeps_distinct_response_timestamps() {
-        let mut call = LlmCall::new("request".into(), Some(1000), Vec::new(), false);
+        let mut call = LlmCall::new("request".into(), Some(1000), Messages::default(), false);
         call.observe(&json!({"timestamp": "1970-01-01T00:00:02.000Z"}));
         let row = call.into_row("span".into(), "root".into(), "turn".into());
         assert_eq!(row.start_ms, Some(1000));
