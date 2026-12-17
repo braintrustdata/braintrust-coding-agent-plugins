@@ -9,7 +9,7 @@
 
 pub(crate) mod messages;
 mod shared;
-pub use messages::Messages;
+pub use messages::{Exchange, Messages};
 pub use shared::CowSpanOp;
 pub(crate) use shared::WeakSpanOp;
 
@@ -109,14 +109,15 @@ pub struct SpanRow {
     pub finished_without_end: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
-    /// Internal translator input, expanded before leaving the daemon.
+    /// A model input shared with the rest of its conversation. It is
+    /// expanded into `input` only to send. Set at most one of the two.
     #[doc(hidden)]
     #[serde(
         rename(serialize = "input"),
         skip_deserializing,
         skip_serializing_if = "Option::is_none"
     )]
-    pub message_history: Option<Messages>,
+    pub message_history: Option<Exchange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,8 +161,9 @@ pub struct SpanRow {
 
 impl SpanRow {
     pub(crate) fn expand_input(&mut self) {
-        if let Some(messages) = self.message_history.take() {
-            self.input = Some(messages.materialize());
+        if let Some(history) = self.message_history.take() {
+            debug_assert!(self.input.is_none(), "row has two inputs");
+            self.input = Some(history.input.materialize());
         }
     }
 

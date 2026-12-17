@@ -1,31 +1,12 @@
 //! Owned copy-on-write span operations for asynchronous route fan-out.
 use super::SpanOp;
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, Weak};
 
 #[derive(Clone)]
 struct Payload {
-    op: Operation,
+    op: SpanOp,
+    /// The durable attachment list. Bytes are read from disk only to send.
     attachments: Option<(crate::collections::SessionStorage, u64)>,
-}
-
-enum Operation {
-    Ready(SpanOp),
-    Deferred(LazyLock<SpanOp, Box<dyn FnOnce() -> SpanOp + Send + Sync>>),
-}
-
-impl Operation {
-    fn get(&self) -> &SpanOp {
-        match self {
-            Self::Ready(op) => op,
-            Self::Deferred(op) => op,
-        }
-    }
-}
-
-impl Clone for Operation {
-    fn clone(&self) -> Self {
-        Self::Ready(self.get().clone())
-    }
 }
 
 pub(crate) struct WeakSpanOp(Weak<Payload>);
@@ -36,7 +17,8 @@ impl WeakSpanOp {
     }
 }
 
-/// Routes share the first materialization. Mutation copies only if shared.
+/// A route's independently mutable reference to a canonical span operation.
+/// Clones share immutable data; mutation copies only when another owner exists.
 #[derive(Clone)]
 pub struct CowSpanOp(Arc<Payload>);
 impl std::fmt::Debug for CowSpanOp {
@@ -47,16 +29,11 @@ impl std::fmt::Debug for CowSpanOp {
 impl CowSpanOp {
     pub fn new(op: SpanOp) -> Self {
         Self(Arc::new(Payload {
-            op: Operation::Ready(op),
+            op,
             attachments: None,
         }))
     }
-    pub(crate) fn deferred(build: impl FnOnce() -> SpanOp + Send + Sync + 'static) -> Self {
-        Self(Arc::new(Payload {
-            op: Operation::Deferred(LazyLock::new(Box::new(build))),
-            attachments: None,
-        }))
-    }
+
     pub(crate) fn with_attachments(
         mut self,
         storage: crate::collections::SessionStorage,
@@ -66,32 +43,25 @@ impl CowSpanOp {
         self
     }
 
-    pub(crate) async fn load_attachments(
-        &self,
-    ) -> anyhow::Result<Option<Vec<crate::attachments::Attachment>>> {
-        match &self.0.attachments {
-            Some((storage, position)) => storage.attachments_at(*position).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// Never populate the canonical payload. Routes, retries and the weak
-    /// replay window share only the position of the durable attachment list.
+    /// A complete operation for one submission attempt: the shared history is
+    /// copied into an input array and attachment bytes are read from disk.
+    /// The canonical operation keeps neither, so the copy ends with the send.
     pub(crate) async fn for_send(&self) -> anyhow::Result<Self> {
-        let Some(attachments) = self.load_attachments().await? else {
+        if self.0.op.row().message_history.is_none() && self.0.attachments.is_none() {
             return Ok(self.clone());
-        };
-        let mut op = self.as_ref().clone();
-        op.row_mut().attachments = attachments;
+        }
+        let mut op = self.0.op.clone();
+        op.row_mut().expand_input();
+        if let Some((storage, position)) = &self.0.attachments {
+            op.row_mut().attachments = storage.attachments_at(*position).await?;
+        }
         Ok(Self::new(op))
     }
 
     pub fn make_mut(&mut self) -> &mut SpanOp {
-        match &mut Arc::make_mut(&mut self.0).op {
-            Operation::Ready(op) => op,
-            Operation::Deferred(op) => LazyLock::force_mut(op),
-        }
+        &mut Arc::make_mut(&mut self.0).op
     }
+
     pub(crate) fn downgrade(&self) -> WeakSpanOp {
         WeakSpanOp(Arc::downgrade(&self.0))
     }
@@ -103,13 +73,13 @@ impl From<SpanOp> for CowSpanOp {
 }
 impl AsRef<SpanOp> for CowSpanOp {
     fn as_ref(&self) -> &SpanOp {
-        self.0.op.get()
+        &self.0.op
     }
 }
 impl std::ops::Deref for CowSpanOp {
     type Target = SpanOp;
     fn deref(&self) -> &SpanOp {
-        self.as_ref()
+        &self.0.op
     }
 }
 

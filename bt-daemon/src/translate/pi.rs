@@ -46,6 +46,7 @@ impl TranslatorFactory for crate::agents::Pi {
             llm_seq: 0,
             total_tools: 0,
             pending_llms: Vec::new(),
+            conversation: Default::default(),
             tools: HashMap::new(),
             compaction: None,
             active_compaction_message: None,
@@ -68,7 +69,7 @@ fn decode<T: DeserializeOwned>(value: &Value) -> Option<T> {
 #[derive(Serialize, Deserialize)]
 struct PendingLlm {
     start_ms: i64,
-    input: Value,
+    input: super::Messages,
     first_token_ms: Option<i64>,
     request_config: RequestConfig,
     selected_model: Option<SelectedModel>,
@@ -110,6 +111,9 @@ struct PiTranslator {
     llm_seq: u32,
     total_tools: u32,
     pending_llms: Vec<PendingLlm>,
+    /// The latest context, shared with the next request that extends it.
+    #[serde(skip)]
+    conversation: super::Messages,
     tools: HashMap<String, ToolStart>,
     compaction: Option<(String, i64, Value)>,
     active_compaction_message: Option<Value>,
@@ -306,7 +310,7 @@ impl PiTranslator {
                 span_type: SpanType::Llm,
                 start_ms: Some(pending.start_ms),
                 end_ms: Some(ts),
-                input: Some(pending.input),
+                message_history: Some(super::Exchange::new(pending.input)),
                 metadata: (!pending.request_config.is_empty())
                     .then(|| json!(pending.request_config)),
                 error: Some(error.into()),
@@ -566,7 +570,8 @@ impl PiTranslator {
                 }
             }
         }
-        let input = Value::Array(messages);
+        self.conversation.extend_from(messages);
+        let input = self.conversation.clone();
         self.pending_llms.push(PendingLlm {
             start_ms: ts,
             input,
@@ -604,7 +609,7 @@ impl PiTranslator {
         let pending = if self.pending_llms.is_empty() {
             PendingLlm {
                 start_ms: ts,
-                input: json!([]),
+                input: Default::default(),
                 first_token_ms: None,
                 request_config: RequestConfig::default(),
                 selected_model: None,
@@ -671,7 +676,7 @@ impl PiTranslator {
             span_type: SpanType::Llm,
             start_ms: Some(pending.start_ms),
             end_ms: Some(ts),
-            input: Some(pending.input),
+            message_history: Some(super::Exchange::new(pending.input)),
             output: Some(json!([output])),
             metadata: Some(metadata),
             metrics: Some(without_nulls(json!({

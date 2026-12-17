@@ -90,15 +90,15 @@ struct History {
     truncated: bool,
 }
 impl History {
-    fn push(&mut self, message: Value) {
+    fn push(&mut self, message: Value) -> Option<Arc<Value>> {
         let message = crate::attachments::history_message(message);
         let size = message.to_string().len();
         if size > MAX_HISTORY_BYTES {
             self.truncated = true;
-            return;
+            return None;
         }
         self.bytes += size;
-        self.messages.push_back(message);
+        self.messages.push_back(message.clone());
         while self.messages.len() > MAX_HISTORY_MESSAGES || self.bytes > MAX_HISTORY_BYTES {
             if let Some(old) = self.messages.pop_front() {
                 self.snapshot = Default::default();
@@ -106,6 +106,7 @@ impl History {
                 self.truncated = true;
             }
         }
+        Some(message)
     }
     fn snapshot(&mut self) -> super::Messages {
         self.snapshot
@@ -568,7 +569,7 @@ impl CursorTranslator {
             SpanType::Llm,
         );
         row.start_ms = Some(start);
-        row.message_history = Some(self.history.snapshot());
+        row.message_history = Some(super::Exchange::new(self.history.snapshot()));
         row.metadata = Some(
             json!({"input_reconstructed":true,"start_time_estimated":true,"model_call_grouping":"observable_output_and_tool_boundaries",
             "model":self.model,"model_params":self.model_params,"history_truncated":self.history.truncated,"usage_scope":"unverified"}),
@@ -653,7 +654,13 @@ impl CursorTranslator {
         if let Some(metadata) = step.row.metadata.as_mut().and_then(Value::as_object_mut) {
             metadata.insert("output_truncated".into(), json!(step.truncated));
         }
-        self.history.push(message);
+        if let Some(message) = self.history.push(message) {
+            step.row.message_history = step
+                .row
+                .message_history
+                .take()
+                .map(|history| history.with_output([message]));
+        }
         ops.push(SpanOp::Insert(step.row));
         if let Some(turn) = &mut self.turn {
             turn.boundary = ts.max(turn.boundary);

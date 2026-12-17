@@ -138,8 +138,7 @@ pub(super) fn migrate(db: &Connection) -> anyhow::Result<()> {
             "ALTER TABLE events ADD COLUMN base INTEGER;
              CREATE INDEX event_base ON events(base) WHERE base IS NOT NULL;
              ALTER TABLE ops ADD COLUMN history_base INTEGER;
-                          ALTER TABLE ops ADD COLUMN history_input INTEGER NOT NULL DEFAULT 0;
-                          CREATE INDEX ops_history_input ON ops(position) WHERE history_input=1;",
+             ALTER TABLE ops ADD COLUMN history_input INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     if version < SCHEMA {
@@ -328,7 +327,6 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
             "DROP TABLE checkpoint;
-             DROP INDEX ops_history_input;
              DROP INDEX event_base;
              ALTER TABLE events DROP COLUMN base;
              ALTER TABLE ops DROP COLUMN history_base;

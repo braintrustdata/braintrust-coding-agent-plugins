@@ -1143,7 +1143,7 @@ impl CodexTranslator {
             name,
             span_type: SpanType::Llm,
             start_ms: Some(start),
-            message_history: Some(input),
+            message_history: Some(super::Exchange::new(input)),
             metadata: Some(json!({ "model": scope.model, "turn_id": turn_id })),
             ..Default::default()
         }));

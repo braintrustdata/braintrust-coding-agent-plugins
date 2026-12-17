@@ -466,6 +466,11 @@ impl MessageHistory {
         }
     }
 
+    fn first_value(&self, message_id: &str) -> Option<Arc<Value>> {
+        let entry = self.entries.iter().find(|e| e.message_id == message_id)?;
+        entry.values.first().cloned()
+    }
+
     fn ensure(&mut self, message_id: &str) {
         if !self
             .entries
@@ -1022,7 +1027,8 @@ impl OpenCodeTranslator {
         state
             .tool_message_ids
             .retain(|_, message_id| message_id != mid);
-        let mut history_values = (!content.is_empty() || !calls.is_empty())
+        let responded = !content.is_empty() || !calls.is_empty();
+        let mut history_values = responded
             .then(|| assistant.clone())
             .into_iter()
             .collect::<Vec<_>>();
@@ -1054,6 +1060,8 @@ impl OpenCodeTranslator {
         } else {
             state.history.upsert(mid, history_values);
         }
+        // The response, as the next request's input repeats it.
+        let response = responded.then(|| state.history.first_value(mid)).flatten();
         let parent = match &turn {
             Some(turn) => turn.clone(),
             None if info.summary || info.compaction => state.root_span_id.clone(),
@@ -1083,7 +1091,7 @@ impl OpenCodeTranslator {
                 .as_ref()
                 .and_then(|time| time.completed)
                 .or(Some(ts_ms)),
-            message_history: Some(input),
+            message_history: Some(super::Exchange::new(input).with_output(response)),
             output: Some(Value::Array(vec![assistant])),
             metadata: Some(metadata),
             metrics: Some(

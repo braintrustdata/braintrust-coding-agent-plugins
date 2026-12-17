@@ -1,9 +1,8 @@
 //! Append deltas between pending events. SQLite owns both the dependency and
-//! its lifetime. Once translation consumes a base, its surviving child is
-//! materialized in the same transaction so consumed events can be deleted.
+//! its lifetime: a consumed event stays while an unconsumed event builds on it.
 use crate::wire::RedactedEnvelope;
 use anyhow::{ensure, Context};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 
@@ -180,23 +179,17 @@ pub(super) fn decode(
     Ok((event, size))
 }
 
+/// Delete consumed events unless an unconsumed event still builds on them.
+/// Once translation catches up, or a snapshot starts a new history, the
+/// consumed chain is unreachable and goes with them.
 pub(super) fn remove_through(db: &Connection, through: u64) -> anyhow::Result<()> {
-    // Appends only reference the immediately preceding row. At most one
-    // dependency crosses this cut, even when there are legacy snapshots.
-    let survivor: Option<u64> = db
-        .query_row(
-            "SELECT id FROM events WHERE base<=? AND id>? LIMIT 1",
-            params![through, through],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(id) = survivor {
-        let event = load(db, id)?.context("missing surviving history")?;
-        db.execute(
-            "UPDATE events SET value=?,base=NULL WHERE id=?",
-            params![serde_json::to_vec(&event)?, id],
-        )?;
-    }
-    db.execute("DELETE FROM events WHERE id<=?", [through])?;
+    db.execute(
+        "WITH RECURSIVE reachable(id) AS (
+             SELECT base FROM events WHERE id>?1 AND base<=?1
+             UNION SELECT base FROM events JOIN reachable USING(id) WHERE base IS NOT NULL)
+         DELETE FROM events WHERE id<=?1
+             AND id NOT IN (SELECT id FROM reachable WHERE id IS NOT NULL)",
+        [through],
+    )?;
     Ok(())
 }

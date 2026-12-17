@@ -1447,7 +1447,9 @@ pub(crate) mod tests {
                 assert!(f.source.storage.status().await.unwrap().translated_through > tail);
                 // StoredOp already includes the private correlation fields;
                 // compare its complete encoding rather than duplicate its codec.
-                let rows: Vec<Vec<u8>> = f.db().op_records();
+                // A restart may start a history delta chain anew, so compare
+                // the expanded ops rather than their stored rows.
+                let rows: Vec<Vec<u8>> = f.options.storage.expanded_records().await;
                 assert!(!rows.is_empty(), "{agent} {mode} produced no observations");
                 if let Some(expected) = &expected {
                     assert_eq!(&rows, expected, "{agent} {mode} split {split}");

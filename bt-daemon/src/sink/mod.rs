@@ -38,7 +38,7 @@ pub trait Sink: Send {
     async fn emit(&mut self, ops: &[SpanOp]) -> anyhow::Result<u64>;
 
     /// Shared canonical operations remain shared until a route changes them.
-    /// The default adapter resolves disk-backed attachments one op at a time.
+    /// The default adapter expands one op's history and attachments at a time.
     async fn emit_shared(&mut self, ops: &[crate::translate::CowSpanOp]) -> anyhow::Result<u64> {
         let mut emitted = 0;
         for op in ops {

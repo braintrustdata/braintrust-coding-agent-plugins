@@ -127,11 +127,19 @@ impl MessageHistory {
                     calls[index].observe(record);
                     let output = calls[index].output_message();
                     let source_uuid = string_field(record, "uuid");
-                    if let Some(history_index) = assistant_history_indexes.get(&request_id) {
-                        self.update(*history_index, output, source_uuid);
-                    } else {
-                        let history_index = self.push(output, source_uuid);
-                        assistant_history_indexes.insert(request_id.clone(), history_index);
+                    let history_index = match assistant_history_indexes.get(&request_id) {
+                        Some(history_index) => {
+                            self.update(*history_index, output, source_uuid);
+                            *history_index
+                        }
+                        None => {
+                            let history_index = self.push(output, source_uuid);
+                            assistant_history_indexes.insert(request_id.clone(), history_index);
+                            history_index
+                        }
+                    };
+                    if let Some(message) = self.messages.get(history_index) {
+                        calls[index].set_history_output(message.value().clone());
                     }
                     // Fork transcripts copy the launching response before their
                     // first user row. It is input context, not child work or usage.
@@ -279,7 +287,7 @@ mod tests {
         let first = history.active();
         let index = history.push(json!("partial"), None);
         let second = history.active();
-        assert!(second.after(&first).is_some());
+        assert!(second.since(&first).is_some());
         history.update(index, json!("complete"), None);
         assert_eq!(second.materialize(), json!(["user", "partial"]));
         assert_eq!(history.active().materialize(), json!(["user", "complete"]));

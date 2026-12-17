@@ -595,16 +595,18 @@ async fn pending_history_deltas_survive_pruning_and_reopen() {
     let fourth = ids[3];
     storage
         .run(move |db| {
+            // The second event still builds on the consumed first one.
             assert_eq!(
                 db.one::<u64>("SELECT count(*) FROM events WHERE id<=?", [first])?,
-                0
+                1
             );
             assert_eq!(
-                db.one::<u64>(
-                    "SELECT count(*) FROM events WHERE base IS NULL AND id IN (?,?)",
-                    [second, fourth]
-                )?,
-                2
+                db.one::<Option<u64>>("SELECT base FROM events WHERE id=?", [second])?,
+                Some(first)
+            );
+            assert_eq!(
+                db.one::<Option<u64>>("SELECT base FROM events WHERE id=?", [fourth])?,
+                None
             );
             Ok(())
         })
@@ -639,6 +641,25 @@ async fn pending_history_deltas_survive_pruning_and_reopen() {
             .collect::<Vec<_>>(),
         records[2..]
     );
+
+    // The edited history starts over, so nothing can reach the earlier chain.
+    storage
+        .commit_translation(Translated {
+            input: ids[2],
+            observation: true,
+            ops: vec![],
+            roots: Default::default(),
+            state: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .run(move |db| {
+            assert_eq!(db.one::<u64>("SELECT count(*) FROM events", [])?, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -711,14 +732,14 @@ async fn pending_history_has_no_periodic_snapshot_limit() {
                 base = id;
             }
             tx.execute("UPDATE session SET event_tail=? WHERE id=1", [base])?;
-            super::event_history::remove_through(tx, base - 1)?;
-            let stored: Vec<u8> = tx.one(
-                "SELECT value FROM events WHERE id=? AND base IS NULL",
-                [base],
-            )?;
-            let recovered: crate::wire::RedactedEnvelope = serde_json::from_slice(&stored)?;
+            let stored: Vec<u8> = tx.one("SELECT value FROM events WHERE id=?", [base])?;
+            let (recovered, _) = super::event_history::decode(tx, base, base - 100_000, &stored)?;
             assert_eq!(recovered.payload["messages"], json!(messages));
-            assert_eq!(tx.one::<u64>("SELECT count(*) FROM events", [])?, 1);
+            // The pending tail keeps its whole chain; consuming it frees all of it.
+            super::event_history::remove_through(tx, base - 1)?;
+            assert!(tx.one::<u64>("SELECT count(*) FROM events", [])? > 10_000);
+            super::event_history::remove_through(tx, base)?;
+            assert_eq!(tx.one::<u64>("SELECT count(*) FROM events", [])?, 0);
             Ok(())
         })
         .await

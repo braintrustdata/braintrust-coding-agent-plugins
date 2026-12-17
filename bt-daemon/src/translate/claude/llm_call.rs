@@ -1,7 +1,7 @@
 //! One native model request, including streamed output and monotonic usage.
 use super::{decode, parse_timestamp_ms, string_field};
 use crate::agents::usage::SnakeCaseUsage;
-use crate::translate::{Messages, SpanRow, SpanType};
+use crate::translate::{Exchange, Messages, SpanRow, SpanType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -13,6 +13,9 @@ pub(super) struct LlmCall {
     start_ms: Option<i64>,
     end_ms: Option<i64>,
     input: Messages,
+    /// The response as the conversation holds it, for the next request.
+    #[serde(skip)]
+    history_output: Option<std::sync::Arc<Value>>,
     text: Vec<String>,
     #[serde(default)]
     thinking: Vec<String>,
@@ -43,6 +46,7 @@ impl LlmCall {
             start_ms,
             end_ms: start_ms,
             input,
+            history_output: None,
             text: Vec::new(),
             thinking: Vec::new(),
             reasoning_tokens: None,
@@ -176,6 +180,10 @@ impl LlmCall {
         }
     }
 
+    pub(super) fn set_history_output(&mut self, message: std::sync::Arc<Value>) {
+        self.history_output = Some(message);
+    }
+
     pub(super) fn output_message(&self) -> Value {
         let mut output = json!({ "role": "assistant", "content": self.text.join("\n") });
         if !self.tool_calls.is_empty() {
@@ -240,7 +248,7 @@ impl LlmCall {
             start_ms: self.start_ms,
             end_ms,
             finished_without_end: end_ms.is_none(),
-            message_history: Some(self.input),
+            message_history: Some(Exchange::new(self.input).with_output(self.history_output)),
             output: Some(output),
             metadata: Some(Value::Object(metadata)),
             metrics: Some(Value::Object(metrics)),

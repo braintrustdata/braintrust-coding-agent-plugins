@@ -213,12 +213,7 @@ impl SessionStorage {
                 let mut positions = Vec::with_capacity(staged.len());
                 for record in &staged {
                     save_metadata(tx, &record.metadata, observation)?;
-                    let history = super::span_history::insert(
-                        tx,
-                        &record.value,
-                        record.messages.as_ref(),
-                        &mut previous,
-                    )?;
+                    let history = super::span_history::insert(tx, record, &mut previous)?;
                     let position = tx.last_insert_rowid() as u64;
                     store_attachments(tx, position, &record.blobs)?;
                     let mut bytes = record.bytes;
@@ -275,7 +270,7 @@ impl SessionStorage {
                         OR instr(roots, CAST(digest AS BLOB))>0)",
                     [],
                 )?;
-                prune(tx)?;
+                prune(tx, previous.as_ref().map(|h| h.position()))?;
                 super::store::touch(tx)?;
                 Ok((new_tail, positions))
             })
@@ -287,10 +282,10 @@ impl SessionStorage {
         let records = positions
             .into_iter()
             .zip(std::mem::take(&mut handoff.ops))
-            .map(|((position, bytes, history, has_attachments), op)| Record {
+            .map(|((position, bytes, _, has_attachments), op)| Record {
                 position,
                 bytes,
-                op: self.queued(position, op.into_op(), history, has_attachments),
+                op: self.queued(position, op.into_op(), has_attachments),
             })
             .collect::<Vec<_>>();
         self.channel().publish(tail, records).await;
@@ -319,6 +314,7 @@ impl SessionStorage {
     /// which has an active delivery, is kept.
     pub async fn expire(&self, retention: Duration, live: Vec<String>) -> anyhow::Result<()> {
         let retention = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        let latest = self.channel().history.reachable();
         self.write(move |tx| {
             let cutoff: i64 = tx.one(&format!("SELECT {NOW_MS}-?"), [retention])?;
             tx.execute("DELETE FROM captured WHERE at_ms<?", [cutoff])?;
@@ -342,7 +338,7 @@ impl SessionStorage {
                 // Everything stored was owed only to expired routes.
                 tx.execute("DELETE FROM ops", [])?;
             }
-            prune(tx)
+            prune(tx, latest)
         })
         .await
     }

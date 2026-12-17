@@ -1,682 +1,507 @@
-//! Compact pending model inputs as snapshots and append-only deltas. A delta
-//! references the preceding retained model request and its output. The
-//! first survivor is rebased before pruning its predecessor in the same transaction.
-use super::span_ops::StoredOp;
-use crate::translate::{messages::WeakMessages, CowSpanOp, Messages, SpanOp, SpanType};
+//! Pending model requests stored as conversation segments, mirroring the
+//! in-memory chain. A reset row holds a request's complete input; a delta row
+//! holds only the messages added after its base request's output. Each row
+//! then holds its own output messages, so the next request continues after
+//! them.
+//!
+//! A row lives while something can still reach it: an unacknowledged row
+//! built on it, or the latest request while the translator's history still
+//! extends it. A reset leaves the chain before it unreachable, and pruning
+//! deletes it.
+use super::span_ops::{StagedRecord, StoredOp};
+use crate::translate::{
+    messages::{same_message, WeakMessages},
+    Exchange, Messages, SpanOp,
+};
 use anyhow::{ensure, Context};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde_json::{value::RawValue, Value};
 use std::sync::Arc;
 
-// Value equality can ignore object order and the sign of zero. Preserve
-// both when the embedding CLI enables serde_json's preserve_order feature.
-fn same_message(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b)
-                    .all(|((k, v), (key, value))| k == key && same_message(v, value))
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_message(a, b))
-        }
-        (Value::Number(a), Value::Number(b)) if a.is_f64() => {
-            a == b && a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
-        }
-        _ => left == right,
-    }
-}
-
-/// Only a weak reference crosses handoffs. A translator or queued operation
-/// can keep the prefix alive, but a finished session never pins it here.
+/// A stored request and its conversation.
 #[derive(Clone)]
 pub(super) struct History {
     position: u64,
-    input: Messages,
-    // Within a transaction/window, reuse the previous response. A weak
-    // cross-transaction hint retains no output and reads it from SQLite.
-    response: Option<Arc<[Value]>>,
+    exchange: Exchange,
 }
 
+impl History {
+    pub(super) fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// The conversation through this request's output, where the next continues.
+    fn end(&self) -> Messages {
+        let mut end = self.exchange.input.clone();
+        end.append(self.exchange.output.iter().cloned());
+        end
+    }
+}
+
+/// The latest stored request. Its input is held weakly: it stays reachable
+/// only while the translator's history, or a queued op, still holds it.
 #[derive(Default)]
-pub(super) struct LiveHistory(parking_lot::Mutex<(u64, WeakMessages)>);
+pub(super) struct LiveHistory(parking_lot::Mutex<Option<Latest>>);
+
+struct Latest {
+    position: u64,
+    input: WeakMessages,
+    output: Arc<[Arc<Value>]>,
+}
+
 impl LiveHistory {
     pub(super) fn previous(&self) -> Option<History> {
-        let (position, tip) = &*self.0.lock();
+        let guard = self.0.lock();
+        let latest = guard.as_ref()?;
         Some(History {
-            position: *position,
-            response: None,
-            input: tip.upgrade()?,
+            position: latest.position,
+            exchange: Exchange {
+                input: latest.input.upgrade()?,
+                output: latest.output.clone(),
+            },
         })
     }
+
     pub(super) fn remember(&self, history: &History) {
-        *self.0.lock() = (history.position, history.input.downgrade());
+        *self.0.lock() = Some(Latest {
+            position: history.position,
+            input: history.exchange.input.downgrade(),
+            output: history.exchange.output.clone(),
+        });
     }
-}
-impl History {
-    fn new(position: u64, input: Messages, op: &SpanOp) -> Self {
-        Self {
-            position,
-            input,
-            response: Some(output_messages(op.row().output.as_ref()).into()),
-        }
-    }
-    pub(super) fn share(&self, mut op: SpanOp) -> CowSpanOp {
-        op.row_mut().input = None;
-        op.row_mut().message_history = Some(self.input.clone());
-        CowSpanOp::deferred(move || {
-            op.row_mut().expand_input();
-            op
-        })
+
+    /// The latest request's row, while a later request could still extend it.
+    pub(super) fn reachable(&self) -> Option<u64> {
+        self.previous().map(|history| history.position)
     }
 }
 
-fn output_messages(output: Option<&Value>) -> &[Value] {
-    match output {
-        Some(Value::Array(messages)) => messages,
-        Some(message @ Value::Object(_)) => std::slice::from_ref(message),
-        _ => &[],
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Delta<Op = SpanOp, Input = Vec<Value>, Output = Value> {
-    history: HistoryDelta<Input, Output>,
-    op: StoredOp<Op>,
-    // Charge full size against delivery limits without expanding the input.
-    #[serde(default)]
-    expanded_bytes: Option<usize>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct HistoryDelta<Input, Output> {
-    // Arbitrary provider messages, including tool arguments and extensions.
-    #[serde(flatten)]
-    suffix: Suffix<Input>,
-    output: Option<Output>,
-}
-
-#[derive(Serialize, Deserialize)]
+/// An output that repeats the request's own messages is stored once.
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Suffix<T> {
-    MessagesDelta(T),
-    // The first draft based each append on the previous input alone.
-    InputDelta(T),
+pub(super) enum OutputForm {
+    Message,
+    Messages,
 }
 
-fn fetch(db: &Connection, id: u64) -> anyhow::Result<(Vec<u8>, Option<u64>)> {
-    db.query_row(
-        "SELECT value,history_base FROM ops WHERE position=? AND history_input=1",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .optional()?
-    .context("missing span history base")
-}
-
-/// A stored request contributes its input suffix and (for the next request)
-/// its own output. Legacy input-only deltas already contain the prior output.
-struct Part {
-    input: Vec<Value>,
-    include_output: bool,
-}
-
-/// Attachments belong to this operation, even if its input is a delta.
-/// No predecessor needs to be loaded to retrieve its descriptors.
-pub(super) fn attachment_list(
-    bytes: &[u8],
-    delta: bool,
-) -> anyhow::Result<Vec<crate::attachments::Attachment>> {
-    let (mut op, _, _) = unpack(bytes, delta)?;
-    Ok(std::mem::take(&mut op.row_mut().attachments))
-}
-
-fn unpack(bytes: &[u8], delta: bool) -> anyhow::Result<(SpanOp, Option<Part>, Option<usize>)> {
-    if !delta {
-        let mut op = StoredOp::decode(bytes)?;
-        let part = match &mut op {
-            SpanOp::Insert(row)
-                if row.span_type == SpanType::Llm
-                    && row.input.as_ref().is_some_and(Value::is_array) =>
+impl OutputForm {
+    pub(super) fn of(output: &Value, exchange: &Exchange) -> Option<Self> {
+        match (output, &*exchange.output) {
+            (_, [message]) if same_message(output, message) => Some(Self::Message),
+            (Value::Array(values), messages)
+                if !messages.is_empty()
+                    && values.len() == messages.len()
+                    && values.iter().zip(messages).all(|(v, m)| same_message(v, m)) =>
             {
-                let Some(Value::Array(input)) = row.input.take() else {
-                    anyhow::bail!("expected model messages")
-                };
-                Some(Part {
-                    input,
-                    include_output: false,
-                })
+                Some(Self::Messages)
             }
             _ => None,
-        };
-        return Ok((op, part, Some(bytes.len())));
-    }
-    let Delta {
-        history,
-        op,
-        expanded_bytes,
-    }: Delta = serde_json::from_slice(bytes)?;
-    let (include_output, input) = match history.suffix {
-        Suffix::MessagesDelta(messages) => (true, messages),
-        Suffix::InputDelta(messages) => (false, messages),
-    };
-    let mut op = SpanOp::try_from(op)?;
-    ensure!(
-        op.row().input.is_none() && op.row().output.is_none(),
-        "delta operation has a history"
-    );
-    op.row_mut().output = history.output;
-    Ok((
-        op,
-        Some(Part {
-            input,
-            include_output,
-        }),
-        expanded_bytes,
-    ))
-}
-
-/// Follow dependencies only on a cold seek. A warm seek needs just the
-/// previous response to validate the OTel append boundary.
-fn load(
-    db: &Connection,
-    mut id: u64,
-    previous: Option<&History>,
-) -> anyhow::Result<(Messages, Arc<[Value]>)> {
-    if let Some(h) = previous.filter(|h| h.position == id) {
-        if let Some(output) = &h.response {
-            return Ok((h.input.clone(), output.clone()));
-        }
-    }
-    let mut pending = Vec::new();
-    let (mut input, mut output) = loop {
-        let (bytes, base) = fetch(db, id)?;
-        let (mut op, part, _) = unpack(&bytes, base.is_some())?;
-        let output = op.row_mut().output.take();
-        if let Some(h) = previous.filter(|h| h.position == id) {
-            break (h.input.clone(), output);
-        }
-        let part = part.context("invalid span history snapshot")?;
-        pending.push((part, output));
-        let Some(base) = base else {
-            break (Messages::default(), None);
-        };
-        ensure!(base < id, "invalid span history dependency");
-        id = base;
-    };
-    for (part, next) in pending.into_iter().rev() {
-        part.append_to(&mut input, output_messages(output.as_ref()));
-        output = next;
-    }
-    Ok((input, output_messages(output.as_ref()).into()))
-}
-
-impl Part {
-    fn append_to(self, input: &mut Messages, output: &[Value]) {
-        let prior = if self.include_output { output } else { &[] };
-        input.append(prior.iter().cloned().chain(self.input).map(Arc::new));
-    }
-}
-
-pub(super) fn read(
-    db: &Connection,
-    id: u64,
-    base: Option<u64>,
-    bytes: &[u8],
-    previous: &mut Option<History>,
-) -> anyhow::Result<(SpanOp, Option<History>, usize)> {
-    let (op, part, size) = unpack(bytes, base.is_some())?;
-    let Some(part) = part else {
-        return Ok((op, None, bytes.len()));
-    };
-    let (mut input, output) = if let Some(base) = base {
-        ensure!(base < id, "invalid span history dependency");
-        load(db, base, previous.as_ref())?
-    } else {
-        (Messages::default(), Arc::from([]))
-    };
-    part.append_to(&mut input, output.as_ref());
-    let size = match size {
-        Some(size) => size,
-        None => StoredOp::encode(&op)?.len() + input.field_bytes(),
-    };
-    *previous = Some(History::new(id, input, &op));
-    Ok((op, previous.clone(), size))
-}
-
-fn decode(db: &Connection, id: u64, base: Option<u64>, bytes: &[u8]) -> anyhow::Result<SpanOp> {
-    let (mut op, history, _) = read(db, id, base, bytes, &mut None)?;
-    if let Some(h) = history {
-        op.row_mut().input = Some(h.input.materialize());
-    }
-    Ok(op)
-}
-
-/// Native snapshots normally share their exact predecessor. A restarted
-/// translator, a different scope, or an agent supplying complete arrays
-/// needs a content check before using the same on-disk delta format.
-enum Incoming<'a> {
-    Snapshot(&'a Messages),
-    Array(Vec<Value>),
-}
-impl Incoming<'_> {
-    fn suffix(&self, parent: &Messages, prior: &[Value]) -> Option<Vec<&Value>> {
-        fn strip<'a, 'b>(
-            mut input: impl Iterator<Item = &'a Value>,
-            prefix: impl Iterator<Item = &'b Value>,
-        ) -> Option<Vec<&'a Value>> {
-            for message in prefix {
-                if !same_message(input.next()?, message) {
-                    return None;
-                }
-            }
-            Some(input.collect())
-        }
-        match self {
-            Self::Snapshot(input) => match input.after(parent) {
-                Some(tail) => strip(tail.iter().map(Arc::as_ref), prior.iter()),
-                None => strip(input.iter(), parent.iter().chain(prior)),
-            },
-            Self::Array(input) => strip(input.iter(), parent.iter().chain(prior)),
         }
     }
 
-    fn into_messages(self, mut prefix: Messages) -> Messages {
-        match self {
-            Self::Snapshot(input) => input.clone(),
-            Self::Array(input) => {
-                prefix.append(input.into_iter().skip(prefix.len()).map(Arc::new));
-                prefix
-            }
-        }
+    fn restore(self, messages: &[Arc<Value>]) -> anyhow::Result<Value> {
+        Ok(match self {
+            Self::Message => messages
+                .first()
+                .context("missing output message")?
+                .as_ref()
+                .clone(),
+            Self::Messages => messages.iter().map(|m| m.as_ref().clone()).collect(),
+        })
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Row<Op, M> {
+    /// The op without its input, and without an output given by `output_is`.
+    op: Op,
+    /// The complete input of a reset, or the messages a delta adds.
+    input: Vec<M>,
+    output: Vec<M>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_is: Option<OutputForm>,
+    /// The expanded op's encoded size, which delivery budgets charge.
+    bytes: usize,
+}
+
+/// The messages `exchange` adds after `base`'s output, if it continues it.
+fn added<'a>(exchange: &'a Exchange, base: &History) -> Option<Vec<&'a Arc<Value>>> {
+    let mut added = exchange.input.since(&base.exchange.input)?;
+    let output = &base.exchange.output;
+    let repeated = added.len() >= output.len()
+        && added
+            .iter()
+            .zip(output.iter())
+            .all(|(a, b)| Arc::ptr_eq(a, b));
+    repeated.then(|| added.split_off(output.len()))
 }
 
 pub(super) fn insert(
     db: &Connection,
-    bytes: &[u8],
-    native: Option<&Messages>,
+    record: &StagedRecord,
     previous: &mut Option<History>,
 ) -> anyhow::Result<Option<History>> {
-    let (mut op, part, _) = unpack(bytes, false)?;
-    let incoming = match (native, part) {
-        (Some(input), _) => Incoming::Snapshot(input),
-        (None, Some(part)) => Incoming::Array(part.input),
-        (None, None) => {
-            db.execute("INSERT INTO ops(value) VALUES (?)", [bytes])?;
-            return Ok(None);
-        }
+    let Some(exchange) = &record.history else {
+        db.execute("INSERT INTO ops(value) VALUES (?)", [&record.value])?;
+        return Ok(None);
     };
-    let base: Option<u64> = db.query_row(
-        "SELECT max(position) FROM ops WHERE history_input=1",
-        [],
-        |r| r.get(0),
-    )?;
-    let mut prefix = Messages::default();
-    let mut encoded = None;
-    let expanded = bytes.len() + native.map_or(0, Messages::field_bytes);
-    if let Some(id) = base {
-        let (parent, prior) = load(db, id, previous.as_ref())?;
-        if let Some(tail) = incoming.suffix(&parent, &prior) {
-            prefix = parent;
-            let output = op.row_mut().output.take();
-            let delta = Delta {
-                history: HistoryDelta {
-                    suffix: Suffix::MessagesDelta(tail),
-                    output: output.as_ref(),
-                },
-                op: StoredOp::from(&op),
-                expanded_bytes: Some(expanded),
-            };
-            let value = serde_json::to_vec(&delta)?;
-            op.row_mut().output = output;
-            if value.len() < expanded {
-                encoded = Some(value);
-            }
+    let mut delta = None;
+    if let Some(base) = previous.as_ref() {
+        if let Some(messages) = added(exchange, base) {
+            let stored = db
+                .query_row(
+                    "SELECT 1 FROM ops WHERE position=? AND history_input=1",
+                    [base.position],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            delta = stored.map(|()| (base.position, messages));
         }
     }
-    let input = incoming.into_messages(prefix);
-    let snapshot;
-    let value = if let Some(value) = encoded.as_deref() {
-        value
-    } else if native.is_some() {
-        op.row_mut().message_history = Some(input.clone());
-        snapshot = StoredOp::encode(&op)?;
-        &snapshot
-    } else {
-        bytes
+    let (base, input) = match delta {
+        Some((base, messages)) => (Some(base), messages.into_iter().map(|m| &**m).collect()),
+        None => (None, exchange.input.iter().collect()),
+    };
+    let row = Row {
+        op: serde_json::from_slice::<&RawValue>(&record.value)?,
+        input,
+        output: exchange.output.iter().map(|m| &**m).collect(),
+        output_is: record.output_is,
+        bytes: record.expanded,
     };
     db.execute(
         "INSERT INTO ops(value,history_base,history_input) VALUES (?,?,1)",
-        params![value, base.filter(|_| encoded.is_some())],
+        rusqlite::params![serde_json::to_vec(&row)?, base],
     )?;
-    *previous = Some(History::new(db.last_insert_rowid() as u64, input, &op));
-    Ok(previous.clone())
+    let history = History {
+        position: db.last_insert_rowid() as u64,
+        exchange: exchange.clone(),
+    };
+    *previous = Some(history.clone());
+    Ok(Some(history))
 }
 
-/// Rebase a surviving delta before deleting its predecessor. Since each delta
-/// uses the preceding input, at most one link crosses a single prune boundary.
-pub(super) fn prune(db: &Connection) -> anyhow::Result<()> {
+/// Decode a stored op and its delivery size. A model request gets back its
+/// conversation as shared segments; `previous` carries the last one, so a
+/// batch never rebuilds a conversation it has already read.
+pub(super) fn read(
+    db: &Connection,
+    position: u64,
+    base: Option<u64>,
+    history: bool,
+    bytes: &[u8],
+    previous: &mut Option<History>,
+) -> anyhow::Result<(SpanOp, usize)> {
+    if !history {
+        return Ok((StoredOp::decode(bytes)?, bytes.len()));
+    }
+    let row: Row<Box<RawValue>, Arc<Value>> = serde_json::from_slice(bytes)?;
+    let mut op = StoredOp::decode(row.op.get().as_bytes())?;
+    let mut input = match base {
+        Some(base) => {
+            ensure!(base < position, "invalid conversation base");
+            load(db, base, previous)?.end()
+        }
+        None => Messages::default(),
+    };
+    input.append(row.input);
+    if let Some(form) = row.output_is {
+        op.row_mut().output = Some(form.restore(&row.output)?);
+    }
+    let exchange = Exchange {
+        input,
+        output: row.output.into(),
+    };
+    op.row_mut().message_history = Some(exchange.clone());
+    *previous = Some(History { position, exchange });
+    Ok((op, row.bytes))
+}
+
+/// The stored op alone, without its conversation.
+pub(super) fn op_only(bytes: &[u8], history: bool) -> anyhow::Result<SpanOp> {
+    if !history {
+        return StoredOp::decode(bytes);
+    }
+    let row: Row<Box<RawValue>, IgnoredAny> = serde_json::from_slice(bytes)?;
+    StoredOp::decode(row.op.get().as_bytes())
+}
+
+/// Rebuild a stored request's conversation, walking back only as far as
+/// `previous` or the last reset.
+fn load(db: &Connection, mut id: u64, previous: &Option<History>) -> anyhow::Result<History> {
+    let mut segments = Vec::new();
+    let mut history = loop {
+        if let Some(known) = previous.as_ref().filter(|h| h.position == id) {
+            break Some(known.clone());
+        }
+        let (bytes, base): (Vec<u8>, Option<u64>) = db
+            .query_row(
+                "SELECT value,history_base FROM ops WHERE position=? AND history_input=1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .context("missing conversation base")?;
+        let row: Row<IgnoredAny, Arc<Value>> = serde_json::from_slice(&bytes)?;
+        segments.push((id, row.input, row.output));
+        match base {
+            Some(base) => {
+                ensure!(base < id, "invalid conversation base");
+                id = base;
+            }
+            None => break None,
+        }
+    };
+    for (position, added, output) in segments.into_iter().rev() {
+        let mut input = history.as_ref().map(History::end).unwrap_or_default();
+        input.append(added);
+        history = Some(History {
+            position,
+            exchange: Exchange {
+                input,
+                output: output.into(),
+            },
+        });
+    }
+    history.context("empty conversation")
+}
+
+/// Delete rows every head has passed, except those still reachable: the base
+/// chains of unacknowledged rows, and `latest` with its own chain.
+pub(super) fn prune(db: &Connection, latest: Option<u64>) -> anyhow::Result<()> {
     let cutoff: Option<u64> =
         db.query_row("SELECT min(position) FROM heads", [], |row| row.get(0))?;
-    let Some(cutoff) = cutoff.filter(|cutoff| *cutoff > 0) else {
+    let Some(cutoff) = cutoff else {
         return Ok(());
     };
-    let survivor: Option<(u64, Vec<u8>, u64)> = db.query_row(
-        "SELECT position,value,history_base FROM ops WHERE position>? AND history_base<=? ORDER BY position LIMIT 1",
-        params![cutoff, cutoff], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional()?;
-    if let Some((id, value, base)) = survivor {
-        let op = decode(db, id, Some(base), &value)?;
-        db.execute(
-            "UPDATE ops SET value=?,history_base=NULL WHERE position=?",
-            params![StoredOp::encode(&op)?, id],
-        )?;
-    }
-    db.execute("DELETE FROM ops WHERE position<=?", [cutoff])?;
+    db.execute(
+        "WITH RECURSIVE reachable(position) AS (
+             SELECT history_base FROM ops WHERE position>?1 AND history_base<=?1
+             UNION SELECT ?2
+             UNION SELECT history_base FROM ops JOIN reachable USING(position)
+                 WHERE history_base IS NOT NULL)
+         DELETE FROM ops WHERE position<=?1
+             AND position NOT IN (SELECT position FROM reachable WHERE position IS NOT NULL)",
+        rusqlite::params![cutoff, latest],
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::span_ops::StagedOp;
     use super::*;
-    use crate::translate::SpanRow;
+    use crate::collections::{SessionStorage, Translated};
+    use crate::translate::{SpanRow, SpanType};
     use serde_json::json;
 
-    fn op(id: &str, input: Value, output: Option<Value>) -> SpanOp {
+    fn llm(id: &str, exchange: Exchange, output: Option<Value>) -> SpanOp {
         SpanOp::Insert(SpanRow {
             span_id: id.into(),
             span_type: SpanType::Llm,
-            input: Some(input),
+            message_history: Some(exchange),
             output,
             turn_span_id: Some("turn".into()),
             ..Default::default()
         })
     }
 
-    fn stored(db: &Connection, id: u64) -> SpanOp {
-        let (bytes, base): (Vec<u8>, Option<u64>) = db
+    fn expanded(op: &SpanOp) -> String {
+        let mut op = op.clone();
+        op.row_mut().expand_input();
+        String::from_utf8(StoredOp::encode(&op).unwrap()).unwrap()
+    }
+
+    fn stored(db: &Connection, id: u64) -> (SpanOp, Option<u64>) {
+        let (bytes, base, history): (Vec<u8>, Option<u64>, bool) = db
             .query_row(
-                "SELECT value,history_base FROM ops WHERE position=?",
+                "SELECT value,history_base,history_input FROM ops WHERE position=?",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        decode(db, id, base, &bytes).unwrap()
+        (
+            read(db, id, base, history, &bytes, &mut None).unwrap().0,
+            base,
+        )
+    }
+
+    fn put(db: &Connection, op: &SpanOp, previous: &mut Option<History>) -> u64 {
+        let staged = StagedOp::new(op.clone()).unwrap();
+        insert(db, &staged.record(), previous).unwrap();
+        db.last_insert_rowid() as u64
+    }
+
+    fn open(dir: &tempfile::TempDir) -> Connection {
+        super::super::store::open_connection(&dir.path().join("history.sqlite")).unwrap()
     }
 
     #[test]
-    fn signed_zero_is_a_history_change() {
-        assert!(!same_message(
-            &json!({"tool":[-0.0]}),
-            &json!({"tool":[0.0]})
-        ));
-    }
-
-    #[test]
-    fn delta_excludes_previous_output_and_resets_when_it_changes() {
+    fn requests_continue_after_the_previous_output_and_reset_on_edits() {
         let dir = tempfile::tempdir().unwrap();
-        let db = super::super::store::open_connection(&dir.path().join("history.sqlite")).unwrap();
-        let user = json!({"role":"user","content":"a".repeat(4096)});
+        let db = open(&dir);
         let answer = json!({"role":"assistant","content":"answer"});
-        let next = json!({"role":"user","content":"next"});
-        let first = op("a", json!([user]), Some(json!([answer])));
-        let second = op("b", json!([user, answer, next]), Some(answer.clone()));
-        let edited = op(
-            "c",
-            json!([user,answer,next,{"role":"assistant","content":"edited"}]),
-            None,
+        let mut history = Messages::default();
+        history.push(json!({"role":"user","content":"a".repeat(4096)}));
+        let first_input = history.clone();
+        let output = history.push(answer.clone());
+        let first = llm(
+            "a",
+            Exchange::new(first_input).with_output([output]),
+            Some(answer.clone()),
         );
+        history.push(json!({"role":"user","content":"next"}));
+        let second = llm("b", Exchange::new(history.clone()), Some(json!("separate")));
+        let mut edited = Messages::default();
+        edited.push(json!({"role":"user","content":"edited"}));
+        let third = llm("c", Exchange::new(edited), None);
+
         let mut previous = None;
-        let mut insert_op = |item: &SpanOp| {
-            insert(&db, &StoredOp::encode(item).unwrap(), None, &mut previous)
-                .unwrap()
+        let ids: Vec<_> = [&first, &second, &third]
+            .map(|op| put(&db, op, &mut previous))
+            .into();
+        let rows: Vec<Row<Box<RawValue>, Value>> = ids
+            .iter()
+            .map(|id| {
+                let bytes: Vec<u8> = db
+                    .query_row("SELECT value FROM ops WHERE position=?", [id], |r| r.get(0))
+                    .unwrap();
+                serde_json::from_slice(&bytes).unwrap()
+            })
+            .collect();
+        // The first output is stored once, as the conversation's next segment.
+        assert!(!rows[0].op.get().contains("answer"));
+        assert_eq!(rows[0].output, [answer]);
+        assert_eq!(rows[1].input, [json!({"role":"user","content":"next"})]);
+        assert!(rows[1].output.is_empty());
+        for (id, (op, base)) in ids
+            .iter()
+            .zip([(&first, None), (&second, Some(1)), (&third, None)])
+        {
+            let (actual, stored_base) = stored(&db, *id);
+            assert_eq!(stored_base, base);
+            assert_eq!(expanded(&actual), expanded(op));
+            assert_eq!(rows[*id as usize - 1].bytes, expanded(op).len());
+        }
+    }
+
+    #[test]
+    fn acknowledged_rows_stay_until_a_reset_makes_them_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir);
+        let mut history = Messages::default();
+        let mut previous = None;
+        let mut ops = Vec::new();
+        for turn in 0..3 {
+            history.push(json!({"role":"user","content":turn.to_string().repeat(1024)}));
+            ops.push(llm(&turn.to_string(), Exchange::new(history.clone()), None));
+        }
+        let mut reset = Messages::default();
+        reset.push(json!({"role":"user","content":"reset"}));
+        ops.push(llm("reset", Exchange::new(reset), None));
+        for op in &ops {
+            put(&db, op, &mut previous);
+        }
+        let count = |db: &Connection| -> u64 {
+            db.query_row("SELECT count(*) FROM ops", [], |r| r.get(0))
                 .unwrap()
         };
-        let a = insert_op(&first);
-        let b = insert_op(&second);
-        assert!(b.input.after(&a.input).is_some());
-        let (bytes, base) = fetch(&db, b.position).unwrap();
-        assert_eq!(base, Some(a.position));
-        let delta: Delta = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            matches!(delta.history.suffix,Suffix::MessagesDelta(messages) if messages == [next.clone()])
-        );
-        assert_eq!(delta.history.output, Some(answer.clone()));
-        assert_eq!(
-            delta.expanded_bytes,
-            Some(StoredOp::encode(&second).unwrap().len())
-        );
-        let c = insert_op(&edited);
-        assert!(c.input.after(&b.input).is_none());
-        assert_eq!(fetch(&db, c.position).unwrap().1, None);
-        assert_eq!(stored(&db, c.position).row().input, edited.row().input);
-        let mut window = None;
-        let (snapshot, _) = fetch(&db, a.position).unwrap();
-        let (_, root, _) = read(&db, a.position, None, &snapshot, &mut window).unwrap();
-        let (shell, child, _) = read(&db, b.position, base, &bytes, &mut window).unwrap();
-        let child = child.unwrap();
-        assert!(child.input.after(&root.unwrap().input).is_some());
-        assert!(shell.row().input.is_none());
-        let shared = child.share(shell);
-        let mut route = shared.clone();
-        route.make_mut().row_mut().input = None;
-        assert_eq!(shared.row().input, second.row().input);
-        assert_eq!(shared.row().output, second.row().output);
-
-        // The previous draft stored the assistant response in the suffix.
-        let mut legacy = second.clone();
-        legacy.row_mut().input = None;
-        legacy.row_mut().output = None;
-        let legacy = serde_json::to_vec(&json!({"op":StoredOp::from(&legacy),
-            "history":{"input_delta":[answer,next],"output":answer}}))
-        .unwrap();
-        assert_eq!(
-            decode(&db, b.position, base, &legacy).unwrap().row().input,
-            second.row().input
-        );
-    }
-
-    #[test]
-    fn deltas_survive_pruning_restart_and_non_append_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("spans.sqlite");
-        let db = super::super::store::open_connection(&path).unwrap();
-        let first = json!([{"role":"user","content":"A".repeat(8192)}]);
-        let mut second = first.as_array().unwrap().clone();
-        second.push(json!({"role":"assistant","content":"response"}));
-        let mut third = second.clone();
-        third.push(json!({"role":"user","content":"next"}));
-        let ops = [
-            op(
-                "a",
-                first,
-                Some(json!({"role":"assistant","content":"response"})),
-            ),
-            op("b", json!(second), None),
-            op("c", json!(third), None),
-            op("d", json!([{"role":"user","content":"reset"}]), None),
-        ];
-        for item in &ops {
-            insert(&db, &StoredOp::encode(item).unwrap(), None, &mut None).unwrap();
-        }
-        let bases: Vec<Option<u64>> = db
-            .prepare("SELECT history_base FROM ops ORDER BY position")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(bases, [None, Some(1), Some(2), None]);
-        for (i, expected) in ops.iter().enumerate() {
-            let actual = stored(&db, i as u64 + 1);
-            assert_eq!(
-                serde_json::to_value(&actual).unwrap(),
-                serde_json::to_value(expected).unwrap()
-            );
-            assert_eq!(actual.row().turn_span_id, expected.row().turn_span_id);
-        }
         db.execute(
-            "INSERT INTO heads(route,position,progress_ms) VALUES ('slow',0,0),('fast',2,0)",
+            "INSERT INTO heads(route,position,progress_ms) VALUES ('r',2,0)",
             [],
         )
         .unwrap();
-        prune(&db).unwrap();
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM ops", [], |r| r.get::<_, u64>(0))
-                .unwrap(),
-            4
-        );
-        db.execute("UPDATE heads SET position=2 WHERE route='slow'", [])
-            .unwrap();
-        prune(&db).unwrap();
-        assert_eq!(
-            db.query_row("SELECT history_base FROM ops WHERE position=3", [], |r| {
-                r.get::<_, Option<u64>>(0)
-            })
-            .unwrap(),
-            None
-        );
-        drop(db);
-        let db = super::super::store::open_connection(&path).unwrap();
-        for (i, expected) in ops.iter().enumerate().skip(2) {
-            let actual = stored(&db, i as u64 + 1);
-            assert_eq!(
-                serde_json::to_value(&actual).unwrap(),
-                serde_json::to_value(expected).unwrap()
-            );
-            assert_eq!(actual.row().turn_span_id, expected.row().turn_span_id);
-        }
+        prune(&db, Some(4)).unwrap();
+        assert_eq!(count(&db), 4, "row 3 still builds on rows 1 and 2");
+        db.execute("UPDATE heads SET position=4", []).unwrap();
+        prune(&db, Some(4)).unwrap();
+        assert_eq!(count(&db), 1, "the latest request stays reachable");
+        let (op, _) = stored(&db, 4);
+        assert_eq!(expanded(&op), expanded(&ops[3]));
+        prune(&db, None).unwrap();
+        assert_eq!(count(&db), 0);
     }
-    #[tokio::test]
-    async fn failed_prune_rolls_back_rebase_and_delivery_head() {
-        use crate::collections::{SessionStorage, Translated};
-        use crate::wire::SessionRoute;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("atomic.sqlite");
-        let storage = SessionStorage::at(&path).await.unwrap();
-        let route = SessionRoute::default();
-        storage.register(&route).await.unwrap();
-        let key = serde_json::to_string(&route).unwrap();
-        let first = json!([{"role":"user","content":"A".repeat(8192)}]);
-        let mut second = first.as_array().unwrap().clone();
-        second.push(json!({"role":"assistant","content":"result"}));
-        let expected = op("b", json!(second), Some(json!("separate output")));
-        storage
-            .commit_translation(Translated {
-                input: 1,
-                ops: vec![op("a", first, None), expected],
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TRIGGER reject_prune BEFORE DELETE ON ops BEGIN SELECT RAISE(FAIL,'prune failed'); END;").unwrap();
-        assert!(storage.remove_through(&key, 0, 1).await.is_err());
-        assert_eq!(
-            db.query_row("SELECT position FROM heads WHERE route=?", [&key], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            db.query_row("SELECT history_base FROM ops WHERE position=2", [], |r| {
-                r.get::<_, Option<u64>>(0)
-            })
-            .unwrap(),
-            Some(1)
-        );
-        db.execute_batch("DROP TRIGGER reject_prune").unwrap();
-        storage.remove_through(&key, 0, 1).await.unwrap();
-        drop(storage);
-        drop(db);
-        let reopened = SessionStorage::at(&path).await.unwrap();
-        let rows = reopened
-            .read_after(1, usize::MAX, std::time::Duration::MAX)
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0]
-                .op
-                .row()
-                .input
-                .as_ref()
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(rows[0].op.row().output, Some(json!("separate output")));
-        assert_eq!(rows[0].op.row().turn_span_id.as_deref(), Some("turn"));
-    }
+
     #[test]
     fn long_delta_chain_reconstructs_iteratively() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chain.sqlite");
-        let mut db = super::super::store::open_connection(&path).unwrap();
-        let first = op("first", json!(["initial"]), None);
-        insert(&db, &StoredOp::encode(&first).unwrap(), None, &mut None).unwrap();
-        let mut next = op("next", json!([]), None);
-        next.row_mut().input = None;
-        let delta =
-            serde_json::to_vec(&json!({"history":{"input_delta":[]},"op":StoredOp::from(&next)}))
-                .unwrap();
+        let mut db = open(&dir);
+        let mut initial = Messages::default();
+        initial.push(json!("initial"));
+        put(&db, &llm("first", Exchange::new(initial), None), &mut None);
+        let mut next = llm("next", Exchange::default(), None);
+        next.row_mut().message_history = None;
+        let encoded = StoredOp::encode(&next).unwrap();
+        let delta = serde_json::to_vec(&Row::<&RawValue, Value> {
+            op: serde_json::from_slice(&encoded).unwrap(),
+            input: Vec::new(),
+            output: Vec::new(),
+            output_is: None,
+            bytes: 0,
+        })
+        .unwrap();
         let tx = db.transaction().unwrap();
         for id in 2..=10_001 {
             tx.execute(
                 "INSERT INTO ops(position,value,history_base,history_input) VALUES (?,?,?,1)",
-                params![id, delta, id - 1],
+                rusqlite::params![id, delta, id - 1],
             )
             .unwrap();
         }
         tx.commit().unwrap();
-        assert_eq!(stored(&db, 10_001).row().input, Some(json!(["initial"])));
+        let (op, _) = stored(&db, 10_001);
+        assert_eq!(
+            op.row()
+                .message_history
+                .as_ref()
+                .unwrap()
+                .input
+                .materialize(),
+            json!(["initial"])
+        );
     }
 
     #[test]
-    fn staged_snapshots_share_prefixes_and_budget_the_expanded_input() {
-        use super::super::span_ops::StagedOp;
+    fn staged_requests_share_prefixes_and_budget_the_expanded_op() {
         let dir = tempfile::tempdir().unwrap();
-        let db = super::super::store::open_connection(&dir.path().join("native.sqlite")).unwrap();
+        let db = open(&dir);
         let mut messages = Messages::default();
         let mut previous = None;
         let mut held = Vec::new();
         for i in 1..=12 {
             messages.push(json!({"role":"user","content":"あ\n".repeat(2048)}));
+            let input = messages.clone();
             let reply = json!({"role":"assistant","content":i});
-            let mut item = op(&i.to_string(), messages.materialize(), Some(reply.clone()));
-            let full = StoredOp::encode(&item).unwrap();
-            item.row_mut().input = None;
-            item.row_mut().message_history = Some(messages.clone());
-            assert_eq!(StoredOp::encode(&item).unwrap(), full);
+            let output = messages.push(reply.clone());
+            let item = llm(
+                &i.to_string(),
+                Exchange::new(input).with_output([output]),
+                Some(reply),
+            );
+            let full = expanded(&item);
             let staged = StagedOp::new(item).unwrap();
             let record = staged.record();
             assert_eq!(record.bytes, full.len());
             assert!(record.value.len() < 1024);
-            let h = insert(&db, &record.value, record.messages.as_ref(), &mut previous)
-                .unwrap()
+            insert(&db, &record, &mut previous).unwrap();
+            let (bytes, base): (Vec<u8>, Option<u64>) = db
+                .query_row(
+                    "SELECT value,history_base FROM ops WHERE position=?",
+                    [i],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .unwrap();
-            let (bytes, base) = fetch(&db, h.position).unwrap();
             if i > 1 {
                 assert_eq!(base, Some(i - 1));
-                let delta: Delta = serde_json::from_slice(&bytes).unwrap();
-                assert!(
-                    matches!(delta.history.suffix,Suffix::MessagesDelta(tail) if tail.len()==1)
-                );
+                let row: Row<Box<RawValue>, Value> = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(row.input.len(), 1);
             }
-            held.push((h.share(staged.into_op()), full));
-            messages.push(reply);
+            held.push((staged.into_op(), full));
         }
         for (i, (live, expected)) in held.iter().enumerate() {
-            assert_eq!(StoredOp::encode(live).unwrap(), *expected);
-            assert_eq!(
-                StoredOp::encode(&stored(&db, i as u64 + 1)).unwrap(),
-                *expected
-            );
+            assert_eq!(expanded(live), *expected);
+            assert_eq!(expanded(&stored(&db, i as u64 + 1).0), *expected);
         }
     }
 
@@ -684,12 +509,9 @@ mod tests {
     fn media_is_extracted_without_mutating_a_shared_input() {
         let mut messages = Messages::default();
         messages.push(json!({"role":"user","content":"data:text/plain;base64,SGk="}));
-        let mut item = op("media", json!([]), None);
-        item.row_mut().input = None;
-        item.row_mut().message_history = Some(messages.clone());
-        let staged = super::super::span_ops::StagedOp::new(item).unwrap();
+        let staged = StagedOp::new(llm("media", Exchange::new(messages.clone()), None)).unwrap();
         let record = staged.record();
-        assert!(record.messages.is_none());
+        assert!(record.history.is_none());
         assert_eq!(record.blobs[0].data, b"Hi");
         assert_eq!(
             messages.materialize(),
@@ -698,9 +520,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_prune_rolls_back_the_delivery_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atomic.sqlite");
+        let storage = SessionStorage::at(&path).await.unwrap();
+        let route = crate::wire::SessionRoute::default();
+        storage.register(&route).await.unwrap();
+        let key = serde_json::to_string(&route).unwrap();
+        let mut history = Messages::default();
+        history.push(json!({"role":"user","content":"A".repeat(8192)}));
+        let first = history.clone();
+        history.push(json!({"role":"user","content":"more"}));
+        let mut reset = Messages::default();
+        reset.push(json!({"role":"user","content":"reset"}));
+        let expected = llm("c", Exchange::new(reset), Some(json!("separate output")));
+        storage
+            .commit_translation(Translated {
+                input: 1,
+                ops: vec![
+                    llm("a", Exchange::new(first), None),
+                    llm("b", Exchange::new(history), None),
+                    expected.clone(),
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_prune BEFORE DELETE ON ops BEGIN SELECT RAISE(FAIL,'prune failed'); END;").unwrap();
+        assert!(storage.remove_through(&key, 0, 2).await.is_err());
+        let head = |db: &Connection| -> u64 {
+            db.query_row("SELECT position FROM heads WHERE route=?", [&key], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(head(&db), 0);
+        db.execute_batch("DROP TRIGGER reject_prune").unwrap();
+        storage.remove_through(&key, 0, 2).await.unwrap();
+        assert_eq!(head(&db), 2);
+        drop(storage);
+        let reopened = SessionStorage::at(&path).await.unwrap();
+        let rows = reopened
+            .read_after(2, usize::MAX, std::time::Duration::MAX)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let sent = rows[0].op.for_send().await.unwrap();
+        assert_eq!(expanded(&sent), expanded(&expected));
+    }
+
+    #[tokio::test]
     async fn checkpoint_keeps_media_until_reset_and_send_reads_it_lazily() {
-        use super::super::span_ops::{Handoff, StagedOp};
-        use crate::collections::{SessionStorage, Translated};
+        use super::super::span_ops::Handoff;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("media.sqlite");
         let route = crate::wire::SessionRoute::default();
@@ -713,10 +585,7 @@ mod tests {
             messages
         });
         let stage = |messages: &Messages| {
-            let mut item = op("media", json!([]), None);
-            item.row_mut().input = None;
-            item.row_mut().message_history = Some(messages.clone());
-            StagedOp::new(item).unwrap()
+            StagedOp::new(llm("media", Exchange::new(messages.clone()), None)).unwrap()
         };
         let state = serde_json::to_vec(&messages).unwrap();
         assert!(!String::from_utf8_lossy(&state).contains("SGk="));
@@ -730,6 +599,7 @@ mod tests {
             })
             .await
             .unwrap();
+        drop(messages);
         storage.remove_through(&key, 0, 1).await.unwrap();
         drop(storage);
         let storage = SessionStorage::at(&path).await.unwrap();
@@ -772,6 +642,8 @@ mod tests {
             b"Hi"
         );
         assert!(queued.row().attachments.is_empty());
+        // The translator resets: nothing references the conversation anymore.
+        drop((queued, restored));
         storage
             .commit_translation(Translated {
                 input: 3,
