@@ -44,7 +44,7 @@ pub fn tool_approval_metadata(approval: Option<ToolApproval>) -> Value {
 
 /// Explicit requests on the message or turn that made them.
 #[derive(Serialize)]
-pub(crate) struct ExplicitSkillMetadata<'a> {
+pub struct ExplicitSkillMetadata<'a> {
     loaded_skill_names: &'a [String],
     loaded_skills: Vec<ExplicitSkill<'a>>,
 }
@@ -55,7 +55,7 @@ struct ExplicitSkill<'a> {
 }
 
 impl<'a> ExplicitSkillMetadata<'a> {
-    pub(crate) fn new(names: &'a [String]) -> Option<Self> {
+    pub fn new(names: &'a [String]) -> Option<Self> {
         (!names.is_empty()).then(|| Self {
             loaded_skill_names: names,
             loaded_skills: names.iter().map(|name| ExplicitSkill { name }).collect(),

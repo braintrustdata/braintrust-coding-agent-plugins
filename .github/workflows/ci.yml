@@ -436,7 +436,7 @@ jobs:
         run: make test-codex-mcp-loading
       - name: Check formatting
         if: runner.os == 'Linux'
-        run: cargo fmt --manifest-path bt-daemon/Cargo.toml -- --check
+        run: cargo fmt --manifest-path bt-daemon/Cargo.toml --all -- --check
       - name: Build daemon
         run: cargo build --manifest-path bt-daemon/Cargo.toml --all-features --locked
       - name: Test daemon

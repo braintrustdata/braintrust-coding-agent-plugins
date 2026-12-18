@@ -429,7 +429,7 @@ impl MessageHistory {
         if end < self.frozen_entries {
             self.reset();
         }
-        if self.snapshot.len() == 0 {
+        if self.snapshot.is_empty() {
             if let Some(system) = system {
                 self.snapshot
                     .push(json!({"role":"system","content":system}));

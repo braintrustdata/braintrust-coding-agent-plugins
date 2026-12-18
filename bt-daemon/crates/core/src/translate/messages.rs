@@ -10,9 +10,9 @@ use std::sync::{Arc, Weak};
 pub struct Messages(Option<Arc<Chunk>>);
 
 #[derive(Default)]
-pub(crate) struct WeakMessages(Weak<Chunk>);
+pub struct WeakMessages(Weak<Chunk>);
 impl WeakMessages {
-    pub(crate) fn upgrade(&self) -> Option<Messages> {
+    pub fn upgrade(&self) -> Option<Messages> {
         Some(Messages(Some(self.0.upgrade()?)))
     }
 }
@@ -38,16 +38,20 @@ impl Drop for Chunk {
 }
 
 impl Messages {
-    pub(crate) fn downgrade(&self) -> WeakMessages {
+    pub fn downgrade(&self) -> WeakMessages {
         WeakMessages(self.0.as_ref().map(Arc::downgrade).unwrap_or_default())
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |tail| tail.len)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Add a segment. Earlier segments, and every holder of them, are unchanged.
-    pub(crate) fn append(&mut self, values: impl IntoIterator<Item = Arc<Value>>) {
+    pub fn append(&mut self, values: impl IntoIterator<Item = Arc<Value>>) {
         let values: Vec<_> = values.into_iter().collect();
         if values.is_empty() {
             return;
@@ -56,7 +60,7 @@ impl Messages {
         let media = self.has_media() || values.iter().any(|v| crate::attachments::contains(v));
         // Each appended item adds its JSON and a comma except the first.
         let mut references = self.has_references();
-        let mut bytes = self.array_bytes() - usize::from(self.len() == 0);
+        let mut bytes = self.array_bytes() - usize::from(self.is_empty());
         for value in &values {
             let encoded = value.to_string();
             references |= encoded.contains(r#""_bt_attachment""#);
@@ -73,7 +77,7 @@ impl Messages {
     }
 
     /// Add one message, extending the newest segment while nothing shares it.
-    pub(crate) fn push(&mut self, value: Value) -> Arc<Value> {
+    pub fn push(&mut self, value: Value) -> Arc<Value> {
         let value = crate::attachments::history_message(value);
         // `get_mut` fails while any strong or weak reference shares the segment.
         if let Some(tail) = self.0.as_mut().and_then(Arc::get_mut) {
@@ -91,7 +95,7 @@ impl Messages {
 
     /// Continue from a native request that resends its complete history. An
     /// unchanged prefix is shared; any other change starts a new chain.
-    pub(crate) fn extend_from(&mut self, snapshot: Vec<Value>) {
+    pub fn extend_from(&mut self, snapshot: Vec<Value>) {
         let shared = self.len() <= snapshot.len()
             && self
                 .iter()
@@ -109,15 +113,15 @@ impl Messages {
         );
     }
 
-    pub(crate) fn field_bytes(&self) -> usize {
+    pub fn field_bytes(&self) -> usize {
         self.array_bytes() + r#","input":"#.len()
     }
 
-    pub(crate) fn has_references(&self) -> bool {
+    pub fn has_references(&self) -> bool {
         self.0.as_ref().is_some_and(|c| c.references)
     }
 
-    pub(crate) fn has_media(&self) -> bool {
+    pub fn has_media(&self) -> bool {
         self.0.as_ref().is_some_and(|c| c.media)
     }
 
@@ -126,7 +130,7 @@ impl Messages {
     }
 
     /// Every message from the last reset, in order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &Value> {
+    pub fn iter(&self) -> impl Iterator<Item = &Value> {
         let mut chunks = Vec::new();
         let mut current = self;
         while let Some(chunk) = &current.0 {
@@ -137,7 +141,7 @@ impl Messages {
     }
 
     /// The messages added after `base`, if this chain continues it.
-    pub(crate) fn since(&self, base: &Self) -> Option<Vec<&Arc<Value>>> {
+    pub fn since(&self, base: &Self) -> Option<Vec<&Arc<Value>>> {
         let base = base.0.as_ref()?;
         let mut current = self.0.as_ref()?;
         let mut chunks = Vec::new();
@@ -151,14 +155,14 @@ impl Messages {
         Some(chunks.into_iter().rev().flatten().collect())
     }
 
-    pub(crate) fn materialize(&self) -> Value {
+    pub fn materialize(&self) -> Value {
         Value::Array(self.iter().cloned().collect())
     }
 }
 
 /// Value equality ignores object order and the sign of zero. Both are
 /// preserved when the embedding CLI enables serde_json's preserve_order.
-pub(crate) fn same_message(left: &Value, right: &Value) -> bool {
+pub fn same_message(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Object(a), Value::Object(b)) => {
             a.len() == b.len()
@@ -200,8 +204,8 @@ impl<'de> Deserialize<'de> for Messages {
 /// then the messages it added. The next request continues after both.
 #[derive(Clone, Default)]
 pub struct Exchange {
-    pub(crate) input: Messages,
-    pub(crate) output: Arc<[Arc<Value>]>,
+    pub input: Messages,
+    pub output: Arc<[Arc<Value>]>,
 }
 
 impl Exchange {
@@ -214,7 +218,7 @@ impl Exchange {
 
     /// Messages this request added to its conversation, as later inputs
     /// repeat them. They must be the same instances the history holds.
-    pub(crate) fn with_output(mut self, output: impl IntoIterator<Item = Arc<Value>>) -> Self {
+    pub fn with_output(mut self, output: impl IntoIterator<Item = Arc<Value>>) -> Self {
         self.output = output.into_iter().collect();
         self
     }

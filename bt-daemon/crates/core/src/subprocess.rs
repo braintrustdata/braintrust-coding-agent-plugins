@@ -14,9 +14,9 @@ use std::process::Command;
 #[cfg(windows)]
 mod windows_daemon;
 #[cfg(windows)]
-pub(crate) use windows_daemon::spawn_detached_daemon;
+pub use windows_daemon::spawn_detached_daemon;
 
-pub(crate) fn background_command(program: impl AsRef<OsStr>) -> Command {
+pub fn background_command(program: impl AsRef<OsStr>) -> Command {
     let command = Command::new(program);
     #[cfg(windows)]
     let command = {
@@ -31,14 +31,14 @@ pub(crate) fn background_command(program: impl AsRef<OsStr>) -> Command {
 }
 
 /// Only foreground agent runs and interactive setup may inherit a terminal.
-pub(crate) fn interactive_command(program: impl AsRef<OsStr>) -> Command {
+pub fn interactive_command(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
 }
 
 /// Unix daemon startup detaches from the hook's process group. Windows daemon
 /// startup uses `spawn_detached_daemon` to constrain inherited handles.
 #[cfg(unix)]
-pub(crate) fn detached_daemon_command(program: impl AsRef<OsStr>) -> Command {
+pub fn detached_daemon_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     use std::os::unix::process::CommandExt;
     command.process_group(0);

@@ -12,7 +12,7 @@ use uuid::Uuid;
 /// a v4 uuid, pinned as a constant so it never changes across builds).
 const NAMESPACE: Uuid = Uuid::from_u128(0x8f2b_4e11_9c7a_4d3e_b6a1_5f0c_2d84_71ae);
 
-pub(crate) const SEP: char = '\u{1f}'; // ASCII unit separator; will not appear in ids/keys.
+pub const SEP: char = '\u{1f}'; // ASCII unit separator; will not appear in ids/keys.
 
 /// A stable namespace for one agent's native session. Source qualification
 /// prevents two agents that choose the same native session id from sharing
@@ -27,14 +27,14 @@ const IMPORT: &str = "\u{1f}import\u{1f}";
 /// journal, storage and delivery actors, so a run translates the native
 /// session from fresh state instead of continuing a live capture or an earlier
 /// import, and every destination receives the whole session.
-pub(crate) fn import_session_id(native: &str, run: &str) -> String {
+pub fn import_session_id(native: &str, run: &str) -> String {
     format!("{native}{IMPORT}{run}")
 }
 
 /// The native session a daemon-side session translates. Span ids, span
 /// metadata and sinks use it, so an import reproduces the native session's
 /// deterministic ids.
-pub(crate) fn native_session_id(session_id: &str) -> &str {
+pub fn native_session_id(session_id: &str) -> &str {
     session_id
         .split_once(IMPORT)
         .map_or(session_id, |(native, _)| native)

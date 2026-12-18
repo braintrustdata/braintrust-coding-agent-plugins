@@ -59,7 +59,7 @@ impl SessionRoute {
     }
 
     /// Delivery settings may change without moving held work to another destination.
-    pub(crate) fn same_destination(&self, other: &Self) -> bool {
+    pub fn same_destination(&self, other: &Self) -> bool {
         let identity = |route: &Self| Self {
             auth: route.auth.clone(),
             destination: route.destination.clone(),
@@ -83,7 +83,7 @@ impl SessionRoute {
     /// The route is then carried unchanged through live hooks, managed runs, and
     /// transcript import. Keeping validation here gives every public command the
     /// same contract and prevents individual agent shims from parsing JSON.
-    pub(crate) fn apply_additional_metadata(
+    pub fn apply_additional_metadata(
         &mut self,
         additional_metadata: Option<&str>,
     ) -> anyhow::Result<()> {
@@ -101,7 +101,7 @@ impl SessionRoute {
 
     /// Apply invocation-local root-span tags to a route. Trim whitespace and reject
     /// empty tags here; the set keeps route tags unique.
-    pub(crate) fn apply_tags(&mut self, tags: &[String]) -> anyhow::Result<()> {
+    pub fn apply_tags(&mut self, tags: &[String]) -> anyhow::Result<()> {
         if tags.is_empty() {
             return Ok(());
         }

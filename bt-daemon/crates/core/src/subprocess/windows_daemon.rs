@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
-pub(crate) fn spawn_detached_daemon(
+pub fn spawn_detached_daemon(
     program: &OsStr,
     args: &[OsString],
     log: Option<File>,

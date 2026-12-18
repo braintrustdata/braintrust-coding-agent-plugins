@@ -1,7 +1,7 @@
 use super::Reference;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct GrokReferences {
+pub struct GrokReferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

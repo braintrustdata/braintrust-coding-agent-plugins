@@ -3,7 +3,7 @@
 //! opaque encodings. Ordinary optional data uses Option instead.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum Field<T> {
+pub enum Field<T> {
     #[default]
     Missing,
     Null,
@@ -50,12 +50,12 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Field<T> {
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
-pub(crate) type Extensions = BTreeMap<String, Box<RawValue>>;
+pub type Extensions = BTreeMap<String, Box<RawValue>>;
 
 /// Serde buffers flattened fields, so RawValue cannot deserialize them
 /// directly. Materialize JSON only at this decoding boundary, then retain
 /// unknown values as opaque encodings rather than traversable data bags.
-pub(crate) fn deserialize_extensions<'de, D: serde::Deserializer<'de>>(
+pub fn deserialize_extensions<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Extensions, D::Error> {
     let fields = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;

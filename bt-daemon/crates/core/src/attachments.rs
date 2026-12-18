@@ -25,7 +25,7 @@ impl Attachment {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct AttachmentReference {
+pub struct AttachmentReference {
     #[serde(rename = "type")]
     kind: AttachmentReferenceType,
     key: String,
@@ -54,7 +54,7 @@ tokio::task_local! {
     static CAPTURE: std::cell::RefCell<Vec<Attachment>>;
 }
 
-pub(crate) fn capture_history<T>(operation: impl FnOnce() -> T) -> (T, Vec<Attachment>) {
+pub fn capture_history<T>(operation: impl FnOnce() -> T) -> (T, Vec<Attachment>) {
     CAPTURE.sync_scope(Default::default(), || {
         let result = operation();
         (result, CAPTURE.with(|files| files.take()))
@@ -62,7 +62,7 @@ pub(crate) fn capture_history<T>(operation: impl FnOnce() -> T) -> (T, Vec<Attac
 }
 
 /// Replace media before the translator retains the message or checkpoints it.
-pub(crate) fn history_message(mut value: Value) -> std::sync::Arc<Value> {
+pub fn history_message(mut value: Value) -> std::sync::Arc<Value> {
     let _ = CAPTURE.try_with(|files| capture(&mut value, &mut files.borrow_mut()));
     std::sync::Arc::new(value)
 }
@@ -88,7 +88,7 @@ impl Marker {
 }
 
 /// Collect the attachments a value references through capture markers.
-pub(crate) fn references(value: &Value, files: &mut Vec<Attachment>) {
+pub fn references(value: &Value, files: &mut Vec<Attachment>) {
     if let Some(marker) = Marker::parse(value) {
         if let (crate::json::Field::Value(filename), crate::json::Field::Value(content_type)) =
             (marker.filename, marker.content_type)
@@ -112,7 +112,7 @@ pub(crate) fn references(value: &Value, files: &mut Vec<Attachment>) {
 }
 
 /// Recognize native attachment-bearing content without opening files or fetching URLs.
-pub(crate) fn contains(value: &Value) -> bool {
+pub fn contains(value: &Value) -> bool {
     match value {
         Value::String(text) => text.starts_with("data:") && text.contains(";base64,"),
         Value::Array(items) => items.iter().any(contains),
@@ -137,7 +137,7 @@ pub(crate) fn contains(value: &Value) -> bool {
 
 /// Extract explicit inline media and native file blocks, preserving their position.
 /// Ordinary path strings and remote URLs are never dereferenced.
-pub(crate) fn capture(value: &mut Value, attachments: &mut Vec<Attachment>) {
+pub fn capture(value: &mut Value, attachments: &mut Vec<Attachment>) {
     let source = match value {
         Value::String(url) if url.starts_with("data:") => decode_url(url),
         Value::Object(map) => {
@@ -261,7 +261,7 @@ fn decode_url(url: &str) -> Option<(String, Vec<u8>)> {
     ))
 }
 
-pub(crate) fn materialize(
+pub fn materialize(
     value: &mut Value,
     references: &std::collections::HashMap<String, AttachmentReference>,
 ) {

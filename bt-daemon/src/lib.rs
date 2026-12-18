@@ -10,7 +10,7 @@
 //! The `cli` feature only gates the standalone binary and its logging
 //! subscriber.
 
-pub mod attachments;
+pub use bt_daemon_core::attachments;
 pub mod paths;
 
 mod agents;
@@ -24,9 +24,9 @@ mod dispatch;
 mod env;
 mod hook;
 mod hook_executable;
-mod ids;
+use bt_daemon_core::ids;
 mod journal;
-mod json;
+use bt_daemon_core::json;
 mod managed_run;
 mod pipeline;
 mod plugin_diagnostics;
@@ -39,22 +39,22 @@ mod settings;
 mod setup;
 mod sink;
 mod span_processor;
-mod subprocess;
+use bt_daemon_core::subprocess;
 mod system_trace_config;
 mod trace_command;
 mod trace_runtime;
 mod transcript_import;
-mod transcript_mirror;
+use bt_daemon_core::transcript_mirror;
 mod translate;
 mod transport;
 #[cfg(windows)]
 mod win_acl;
 
-pub mod wire;
 pub use args::{
     HookArgs, ImportArgs, ImportSource, ParentObjectType, RunArgs, RunHookCommand, RunSource,
     ServeArgs, StatusArgs,
 };
+pub use bt_daemon_core::wire;
 /// Install the daemon's logging: JSON to `daemon.log` in `data_dir` and plain
 /// text to standard error, each with its own level and both rotated by size.
 /// Returns `false` if the process already has a global subscriber.
