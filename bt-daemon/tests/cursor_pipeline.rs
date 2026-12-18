@@ -505,7 +505,7 @@ async fn late_response_is_delivered_and_checkpointed_without_another_hook() {
     let metadata = updated_usage.metadata.as_ref().unwrap();
     assert_eq!(metadata["token_usage_model_status"], "mixed");
     assert_eq!(metadata.get("model"), Some(&Value::Null));
-    assert_eq!(updated_usage.metrics.as_ref().unwrap()["tokens"], 24);
+    assert_eq!(updated_usage.metrics.as_ref().unwrap().tokens, Some(24));
 }
 
 #[tokio::test]

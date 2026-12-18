@@ -1,5 +1,5 @@
-use super::UsageMetrics;
 use crate::json::Extensions;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -39,21 +39,15 @@ pub(crate) struct CamelCaseUsage {
     pub extra: Extensions,
 }
 impl CamelCaseUsage {
-    pub fn metrics(&self) -> UsageMetrics {
-        UsageMetrics {
-            prompt_tokens: self.input_tokens.or(self.prompt_tokens).map(|n| n as f64),
-            completion_tokens: self
-                .output_tokens
-                .or(self.completion_tokens)
-                .map(|n| n as f64),
-            tokens: self.total_tokens.map(|n| n as f64),
-            prompt_cached_tokens: self
-                .cached_read_tokens
-                .or(self.cache_read_tokens)
-                .map(|n| n as f64),
-            prompt_cache_creation_tokens: self.cache_creation_tokens.map(|n| n as f64),
-            completion_reasoning_tokens: self.reasoning_tokens.map(|n| n as f64),
-            thinking_tokens: self.thinking_tokens.map(|n| n as f64),
+    pub fn metrics(&self) -> Metrics {
+        Metrics {
+            prompt_tokens: self.input_tokens.or(self.prompt_tokens),
+            completion_tokens: self.output_tokens.or(self.completion_tokens),
+            tokens: self.total_tokens,
+            prompt_cached_tokens: self.cached_read_tokens.or(self.cache_read_tokens),
+            prompt_cache_creation_tokens: self.cache_creation_tokens,
+            completion_reasoning_tokens: self.reasoning_tokens,
+            thinking_tokens: self.thinking_tokens,
             api_duration_ms: self
                 .api_duration_ms
                 .as_ref()
@@ -62,8 +56,8 @@ impl CamelCaseUsage {
                 .cost_usd_ticks
                 .as_ref()
                 .and_then(serde_json::Number::as_f64),
-            model_calls: self.model_calls.map(|n| n as f64),
-            ..UsageMetrics::default()
+            model_calls: self.model_calls,
+            ..Metrics::default()
         }
     }
 }

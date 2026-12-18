@@ -1,6 +1,6 @@
 //! Hook/export counters are snake_case, optional, and may be turn-cumulative.
 //! They are not the SDK's camelCase, required-counter MSP view types.
-pub(crate) use crate::agents::usage::TokenMetrics;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -45,8 +45,8 @@ impl TokenUsage {
             reasoning_tokens: delta(self.reasoning_tokens, previous.reasoning_tokens),
         }
     }
-    pub fn metrics(&self) -> TokenMetrics {
-        TokenMetrics {
+    pub fn metrics(&self) -> Metrics {
+        Metrics {
             prompt_tokens: self.input_tokens,
             completion_tokens: self.output_tokens,
             // Preserve the native alias precedence used before this refactor.
@@ -57,6 +57,7 @@ impl TokenUsage {
                 .input_tokens
                 .zip(self.output_tokens)
                 .map(|(i, o)| i.saturating_add(o)),
+            ..Metrics::default()
         }
     }
 }

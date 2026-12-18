@@ -2,6 +2,7 @@
 use super::{decode, parse_timestamp_ms, string_field};
 use crate::agents::usage::SnakeCaseUsage;
 use crate::translate::{Exchange, Messages, SpanRow, SpanType};
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -203,29 +204,26 @@ impl LlmCall {
             self.cache_creation_tokens
         };
         let prompt = self.prompt_tokens + self.cache_read_tokens + creation;
-        let mut metrics = Map::new();
-        metrics.insert("prompt_tokens".into(), json!(prompt));
-        metrics.insert("completion_tokens".into(), json!(self.completion_tokens));
-        metrics.insert("tokens".into(), json!(prompt + self.completion_tokens));
-        if let Some(tokens) = self.reasoning_tokens {
-            metrics.insert("completion_reasoning_tokens".into(), json!(tokens));
-        }
-        metrics.insert("prompt_cached_tokens".into(), json!(self.cache_read_tokens));
-        if has_split {
-            metrics.insert(
-                "prompt_cache_creation_5m_tokens".into(),
-                json!(self.cache_creation_5m_tokens),
-            );
-            metrics.insert(
-                "prompt_cache_creation_1h_tokens".into(),
-                json!(self.cache_creation_1h_tokens),
-            );
+        let (unsplit, split_5m, split_1h) = if has_split {
+            (
+                None,
+                Some(self.cache_creation_5m_tokens),
+                Some(self.cache_creation_1h_tokens),
+            )
         } else {
-            metrics.insert(
-                "prompt_cache_creation_tokens".into(),
-                json!(self.cache_creation_tokens),
-            );
-        }
+            (Some(self.cache_creation_tokens), None, None)
+        };
+        let metrics = Metrics {
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(self.completion_tokens),
+            tokens: Some(prompt + self.completion_tokens),
+            completion_reasoning_tokens: self.reasoning_tokens,
+            prompt_cached_tokens: Some(self.cache_read_tokens),
+            prompt_cache_creation_tokens: unsplit,
+            prompt_cache_creation_5m_tokens: split_5m,
+            prompt_cache_creation_1h_tokens: split_1h,
+            ..Metrics::default()
+        };
         let output = self.output_message();
         let mut metadata = Map::new();
         metadata.insert("model".into(), json!(self.model));
@@ -251,7 +249,7 @@ impl LlmCall {
             message_history: Some(Exchange::new(self.input).with_output(self.history_output)),
             output: Some(output),
             metadata: Some(Value::Object(metadata)),
-            metrics: Some(Value::Object(metrics)),
+            metrics: Some(metrics),
             error: self.error,
             ..Default::default()
         }
@@ -273,7 +271,7 @@ mod tests {
         assert_eq!(row.start_ms, Some(1000));
         assert_eq!(row.end_ms, None);
         assert!(row.is_finished());
-        assert_eq!(row.metrics.unwrap()["completion_tokens"], 5);
+        assert_eq!(row.metrics.unwrap().completion_tokens, Some(5));
     }
 
     #[test]

@@ -585,10 +585,7 @@ impl PiTranslator {
             self.pending_llms.remove(0)
         };
         let model = message.response_model();
-        let usage = &message.usage;
-        let prompt = usage.input + usage.cache_read + usage.cache_write;
-        let completion = usage.output;
-        let total = usage.total_tokens.unwrap_or(prompt + completion);
+        let mut metrics = message.usage.metrics();
         let output = message.normalized();
         let failed = matches!(message.stop_reason.as_deref(), Some("error" | "aborted"));
         let error = failed.then(|| message.error_message.clone()).flatten();
@@ -600,7 +597,7 @@ impl PiTranslator {
         } else {
             self.turn_output = Some(output.clone());
         }
-        let ttft = pending
+        metrics.time_to_first_token = pending
             .first_token_ms
             .map(|first| (first - pending.start_ms) as f64 / 1000.0);
         // Only a virtual selection differs from the physical model that answered.
@@ -624,13 +621,6 @@ impl PiTranslator {
         ) {
             metadata.extend(fields);
         }
-        // Pi prices unknown models at zero, which would override the backend's
-        // registry pricing, so only a positive Pi estimate is recorded.
-        let cost = usage
-            .cost
-            .as_ref()
-            .and_then(|cost| cost.total)
-            .filter(|total| total.is_finite() && *total > 0.0);
         vec![SpanOp::Insert(SpanRow {
             span_id: ids::span_id(
                 &self.session_id,
@@ -646,20 +636,7 @@ impl PiTranslator {
             message_history: Some(crate::translate::Exchange::new(pending.input)),
             output: Some(json!([output])),
             metadata: Some(metadata),
-            metrics: Some(without_nulls(json!({
-                "prompt_tokens": prompt,
-                "completion_tokens": completion,
-                "completion_reasoning_tokens": usage.reasoning,
-                "tokens": total,
-                "prompt_cached_tokens": usage.cache_read,
-                "prompt_cache_creation_tokens": usage.cache_write,
-                "prompt_cache_creation_5m_tokens": usage
-                    .cache_write1h
-                    .map(|long| (usage.cache_write - long).max(0)),
-                "prompt_cache_creation_1h_tokens": usage.cache_write1h,
-                "time_to_first_token": ttft,
-                "estimated_cost": cost,
-            }))),
+            metrics: Some(metrics),
             error,
             ..Default::default()
         })]

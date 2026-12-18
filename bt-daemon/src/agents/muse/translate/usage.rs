@@ -1,14 +1,15 @@
 //! Bounded, counted-once Muse reducer state. Native counter DTOs and arithmetic
 //! are independent of the translator in crate::agents::muse::usage.
-use crate::agents::muse::usage::{TokenMetrics, TokenUsage, UsageScope};
+use crate::agents::muse::usage::{TokenUsage, UsageScope};
 use crate::translate::recent::RecentMap;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct UsageTracker {
     turn_usage: RecentMap<String, TokenUsage>,
-    model_metrics: RecentMap<String, TokenMetrics>,
-    pub totals: TokenMetrics,
+    model_metrics: RecentMap<String, Metrics>,
+    pub totals: Metrics,
 }
 impl UsageTracker {
     pub fn record(
@@ -18,7 +19,7 @@ impl UsageTracker {
         usage: &TokenUsage,
         scope: UsageScope,
         request_was_open: bool,
-    ) -> TokenMetrics {
+    ) -> Metrics {
         let mut counters = usage.clone();
         if scope == UsageScope::Turn && request_was_open {
             if let Some(turn) = turn {
@@ -31,8 +32,7 @@ impl UsageTracker {
         let metrics = counters.metrics();
         if request_was_open && self.model_metrics.get(request).is_none() {
             self.totals.add(&metrics);
-            self.model_metrics
-                .insert(request.to_owned(), metrics.clone());
+            self.model_metrics.insert(request.to_owned(), metrics);
         }
         metrics
     }
@@ -57,6 +57,21 @@ mod tests {
         let reset = tracker.record(Some("turn"), "c", &first, UsageScope::Turn, true);
         assert_eq!(reset.tokens, Some(15));
         assert_eq!(reset.prompt_cached_tokens, None);
+    }
+    #[test]
+    fn usage_saved_before_metrics_were_shared_restores() {
+        let saved = json!({
+            "turn_usage": {"values": {"turn": {"input_tokens": 10}}, "order": ["turn"], "capacity": 64},
+            "model_metrics": {
+                "values": {"a": {"prompt_tokens": 10, "tokens": 15}},
+                "order": ["a"],
+                "capacity": 64
+            },
+            "totals": {"prompt_tokens": 10, "completion_tokens": 5, "tokens": 15}
+        });
+        let tracker: UsageTracker = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(tracker.totals.tokens, Some(15));
+        assert_eq!(serde_json::to_value(&tracker).unwrap(), saved);
     }
     #[test]
     fn per_model_alias_precedence_and_saturation() {

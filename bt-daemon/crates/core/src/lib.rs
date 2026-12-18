@@ -7,6 +7,7 @@ pub mod attachments;
 pub mod ids;
 pub mod json;
 pub mod subprocess;
+pub mod trace;
 pub mod transcript_mirror;
 pub mod translate;
 pub mod wire;

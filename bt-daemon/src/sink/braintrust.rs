@@ -798,15 +798,10 @@ fn build_log(row: &SpanRow, source: &str, is_merge: bool) -> anyhow::Result<Span
     builder = builder.metadata(metadata);
     let mut metrics = row
         .metrics
-        .as_ref()
-        .and_then(Value::as_object)
-        .map(|metrics| {
-            metrics
-                .iter()
-                .filter_map(|(k, v)| v.as_f64().map(|f| (k.clone(), f)))
-                .collect::<HashMap<String, f64>>()
-        })
-        .unwrap_or_default();
+        .iter()
+        .flat_map(|metrics| metrics.values())
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect::<HashMap<String, f64>>();
     // Submit terminal timing with the same tracked write as the span data.
     if let Some(end) = row.end_ms {
         metrics.insert("end".into(), ms_to_secs(end));
@@ -897,7 +892,10 @@ mod tests {
                 span_type: SpanType::Llm,
                 start_ms: Some(session_start + 1000),
                 end_ms: Some(session_start + 2000),
-                metrics: Some(json!({"completion_tokens": 8})),
+                metrics: Some(bt_daemon_core::trace::Metrics {
+                    completion_tokens: Some(8),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
         ])

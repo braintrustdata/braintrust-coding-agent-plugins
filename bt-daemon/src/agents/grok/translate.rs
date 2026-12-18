@@ -18,6 +18,7 @@ use crate::translate::{
     local_username, AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory,
 };
 use crate::wire::Envelope;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -229,9 +230,8 @@ struct OpenTurn {
     #[serde(default)]
     retired_before_completion: bool,
 }
-#[derive(Serialize, Deserialize)]
 struct TurnCompletion {
-    metrics: Option<Value>,
+    metrics: Option<Metrics>,
     error: Option<String>,
     late_merge_key: Option<String>,
 }
@@ -948,7 +948,7 @@ impl GrokTranslator {
                     return;
                 };
                 let usage = update.usage.as_ref();
-                let metrics = usage.map(usage_metrics);
+                let metrics = usage.map(NativeUsage::metrics);
                 let native_model_calls = usage.and_then(|value| value.model_calls);
                 let reconstructed_model_calls = turn.llm_span_ids.len() as u64;
                 if let (Some(llm_span_id), Some(metrics)) = (turn.llm_span_ids.last(), &metrics) {
@@ -956,7 +956,7 @@ impl GrokTranslator {
                         span_id: llm_span_id.clone(),
                         root_span_id: self.root_span_id.clone(),
                         parent_span_ids: vec![turn.span_id.clone()],
-                        metrics: Some(metrics.clone()),
+                        metrics: Some(*metrics),
                         metadata: Some(json!({
                             "usage_scope": "turn",
                             "usage_attribution": "last_llm"
@@ -1728,38 +1728,6 @@ fn content_value(content: &Value) -> Value {
         .get("text")
         .cloned()
         .unwrap_or_else(|| content.clone())
-}
-
-fn usage_metrics(usage: &NativeUsage) -> Value {
-    let mut metrics = Map::new();
-    if let Some(value) = &usage.input_tokens {
-        metrics.insert("prompt_tokens".into(), json!(value));
-    }
-    if let Some(value) = &usage.output_tokens {
-        metrics.insert("completion_tokens".into(), json!(value));
-    }
-    if let Some(value) = &usage.total_tokens {
-        metrics.insert("tokens".into(), json!(value));
-    }
-    if let Some(value) = &usage.cached_read_tokens {
-        metrics.insert("prompt_cached_tokens".into(), json!(value));
-    }
-    if let Some(value) = &usage.cache_creation_tokens {
-        metrics.insert("prompt_cache_creation_tokens".into(), json!(value));
-    }
-    if let Some(value) = &usage.reasoning_tokens {
-        metrics.insert("completion_reasoning_tokens".into(), json!(value));
-    }
-    if let Some(value) = &usage.api_duration_ms {
-        metrics.insert("api_duration_ms".into(), json!(value));
-    }
-    if let Some(value) = &usage.cost_usd_ticks {
-        metrics.insert("cost_usd_ticks".into(), json!(value));
-    }
-    if let Some(value) = &usage.model_calls {
-        metrics.insert("model_calls".into(), json!(value));
-    }
-    Value::Object(metrics)
 }
 
 /// Grok's readable failure text is in ACP `content`; `rawOutput` is its

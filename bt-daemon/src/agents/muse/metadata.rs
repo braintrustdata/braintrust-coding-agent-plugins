@@ -96,7 +96,7 @@ pub(crate) struct NotificationMetadata<'a> {
 #[derive(Serialize)]
 pub(crate) struct CompletionFingerprint<'a> {
     pub output: &'a Option<Value>,
-    pub metrics: &'a Option<Value>,
+    pub metrics: &'a Option<bt_daemon_core::trace::Metrics>,
     pub error: &'a Option<String>,
     pub metadata: &'a Option<Value>,
 }

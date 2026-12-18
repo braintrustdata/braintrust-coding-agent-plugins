@@ -336,9 +336,9 @@ fn hooks_and_full_transcript_build_model_and_tool_spans() {
     assert_eq!(llm.parent_span_ids, vec![turn.span_id.clone()]);
     assert_eq!(llm.input.as_ref().unwrap()[0]["role"], "user");
     assert_eq!(llm.output.as_ref().unwrap()[0]["role"], "assistant");
-    assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], 12.0);
-    assert_eq!(llm.metrics.as_ref().unwrap()["completion_tokens"], 7.0);
-    assert_eq!(llm.metrics.as_ref().unwrap()["tokens"], 19.0);
+    assert_eq!(llm.metrics.as_ref().unwrap().prompt_tokens, Some(12));
+    assert_eq!(llm.metrics.as_ref().unwrap().completion_tokens, Some(7));
+    assert_eq!(llm.metrics.as_ref().unwrap().tokens, Some(19));
 
     let tool = rows
         .values()
