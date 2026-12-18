@@ -1,13 +1,6 @@
 //! Managed runs: launch a coding agent with hooks injected for this
 //! invocation only, then flush the traces it produced.
 
-mod claude;
-mod codex;
-mod cursor;
-pub(crate) mod muse;
-mod opencode;
-mod pi;
-
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -158,8 +151,8 @@ async fn run_traced_inner(
         .map(|runtime| runtime.socket.clone())
         .unwrap_or_else(|| paths::socket_path(None));
     let mut injection = if args.source == RunSource::OpenCode {
-        let v2 = opencode::is_v2(&executable).await?;
-        opencode::inject_for_version(v2, &args.agent_args)?
+        let v2 = crate::agents::opencode::run::is_v2(&executable).await?;
+        crate::agents::opencode::run::inject_for_version(v2, &args.agent_args)?
     } else {
         agent.inject_with_context(&hook_command, &managed_run_id, &route, &socket)?
     };
@@ -168,13 +161,13 @@ async fn run_traced_inner(
             std::env::var_os("CODEX_BIN").unwrap_or_else(|| OsString::from("codex"));
         let cwd = std::env::current_dir()?;
         let (unix_command, windows_command) =
-            crate::managed_run::codex::managed_commands(&hook_command)?;
+            crate::agents::codex::run::managed_commands(&hook_command)?;
         let expected_command = if cfg!(windows) {
             windows_command
         } else {
             unix_command
         };
-        let trust_override = crate::codex_hooks::run_trust_override(
+        let trust_override = crate::agents::codex::hooks::run_trust_override(
             &executable_for_trust,
             &cwd,
             &injection.args,
@@ -211,7 +204,7 @@ async fn run_traced_inner(
         }
     }
     let budget_route = (args.source == RunSource::Claude
-        && claude::observes_budget_result(&args.agent_args))
+        && crate::agents::claude::run::observes_budget_result(&args.agent_args))
     .then(|| route.clone());
     let invocation_settings = serde_json::to_string(&settings::InvocationSettings::enabled(route))?;
     let mut command: tokio::process::Command = subprocess::interactive_command(&executable).into();
@@ -257,7 +250,7 @@ async fn run_traced_inner(
                 status
             };
             tokio::join!(wait, async {
-                match claude::observe_budget_result(child_stdout, tokio::io::stdout(), child_exited).await {
+                match crate::agents::claude::run::observe_budget_result(child_stdout, tokio::io::stdout(), child_exited).await {
                     Ok(session) => session,
                     Err(error) => {
                         if error.kind() != std::io::ErrorKind::BrokenPipe {
@@ -521,7 +514,7 @@ mod tests {
             .filter(|arg| arg.starts_with("hooks."))
             .collect();
         let manifest: serde_json::Value =
-            serde_json::from_str(super::codex::PACKAGED_HOOKS).unwrap();
+            serde_json::from_str(crate::agents::codex::run::PACKAGED_HOOKS).unwrap();
         let expected_events = manifest["hooks"].as_object().unwrap();
         assert_eq!(hook_overrides.len(), expected_events.len());
         assert!(hook_overrides
@@ -551,7 +544,7 @@ mod tests {
             Pi.inject(&test_run_hook_command(), "run").unwrap().args,
             vec![
                 OsString::from("-e"),
-                OsString::from(crate::setup::pi::plugin_spec()),
+                OsString::from(crate::agents::pi::setup::plugin_spec()),
             ]
         );
     }

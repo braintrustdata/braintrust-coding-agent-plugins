@@ -13,32 +13,22 @@ pub use messages::{Exchange, Messages};
 pub use shared::CowSpanOp;
 pub(crate) use shared::WeakSpanOp;
 
-mod antigravity;
-mod claude;
-mod codex;
-pub(crate) mod cursor;
 mod debug;
-mod decode;
-mod git;
-mod github_agentic_workflows;
-mod grok;
-mod muse;
-mod opencode;
-mod opencode_v2;
-mod pi;
-pub(crate) use claude::{
+pub(crate) mod decode;
+pub(crate) mod git;
+pub(crate) use crate::agents::claude::translate::{
     cli_fork_history, is_background_agent_launch, successful_subagent_handback_message,
     successful_workflow_output, task_notification_id as claude_task_notification_id,
     CliForkHistory, SubagentHook as ClaudeSubagentHook,
     TranscriptEnvelope as ClaudeTranscriptEnvelope, UserPromptHook as ClaudeUserPromptHook,
 };
-pub(crate) use pi::request_config as pi_request_config;
+pub(crate) use crate::agents::pi::translate::request_config as pi_request_config;
 mod origins;
 pub(crate) mod recent;
-mod state;
+pub(crate) mod state;
 pub(crate) use origins::WeakOrigins;
 pub(crate) use state::SinkFields;
-mod tool;
+pub(crate) mod tool;
 mod turn_lineage;
 pub use turn_lineage::TURN_SPAN_ID_KEY;
 

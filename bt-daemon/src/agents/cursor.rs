@@ -1,4 +1,8 @@
+pub(crate) mod import;
+pub(crate) mod run;
 pub(crate) mod schema;
+pub(crate) mod setup;
+pub(crate) mod translate;
 use super::{Agent, Identity, Register, Registrar};
 use std::sync::Arc;
 

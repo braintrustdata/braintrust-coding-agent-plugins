@@ -142,7 +142,7 @@ fn suppress_cursor_plugin_hook(args: &HookArgs) -> bool {
         args,
         &paths::cursor_config_dir(),
         std::env::var_os("CURSOR_PLUGIN_ROOT").is_some(),
-        std::env::var_os(crate::setup::cursor::USER_HOOK_ENV).is_some(),
+        std::env::var_os(crate::agents::cursor::setup::USER_HOOK_ENV).is_some(),
     )
 }
 
@@ -158,11 +158,11 @@ fn cursor_plugin_hook_is_redundant(
         && !user_hook
         && match args.event.as_deref() {
             Some(event) => {
-                crate::setup::cursor::user_capture_hook_is_installed_at(config_dir, event)
+                crate::agents::cursor::setup::user_capture_hook_is_installed_at(config_dir, event)
             }
             // Older launchers infer the event from stdin; suppress only when
             // every user capture registration is present.
-            None => crate::setup::cursor::capture_hooks_are_installed_at(config_dir),
+            None => crate::agents::cursor::setup::capture_hooks_are_installed_at(config_dir),
         }
 }
 
@@ -246,7 +246,7 @@ async fn capture_hook(
         {
             anyhow::bail!("managed context is only valid for an injected Muse hook");
         }
-        let context: crate::managed_run::muse::MuseManagedContext =
+        let context: crate::agents::muse::run::MuseManagedContext =
             serde_json::from_slice(&tokio::fs::read(path).await?)?;
         if context.managed_run_id.is_empty() || context.route.destination.is_none() {
             anyhow::bail!("Muse managed hook context is incomplete");
@@ -281,7 +281,7 @@ async fn capture_hook(
     if crate::translate::canonical_source_name(&args.source) == "muse"
         && event == "UserPromptSubmit"
     {
-        crate::muse::images::enrich(&mut payload);
+        crate::agents::muse::images::enrich(&mut payload);
     }
     if crate::translate::canonical_source_name(&args.source) == "codex" {
         // Codex names threads only in its shared index. The hook runs in
@@ -335,7 +335,7 @@ async fn capture_hook(
 
 fn resolve_dynamic_hook_versions(args: &mut HookArgs, payload: &serde_json::Value) {
     resolve_dynamic_hook_versions_with_muse_probe(args, payload, || {
-        crate::setup::muse::installed_muse_version()
+        crate::agents::muse::setup::installed_muse_version()
             .ok()
             .map(|version| version.to_string())
     });
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn cursor_capture_ownership_preserves_user_managed_and_uncovered_hooks() {
         let temp = tempfile::tempdir().unwrap();
-        let specs = crate::setup::cursor::persistent_specs().unwrap();
+        let specs = crate::agents::cursor::setup::persistent_specs().unwrap();
         let command = &specs.iter().find(|(event, _)| event == "stop").unwrap().1;
         let mut config = json!({"version":1,"hooks":{"stop":[{"command":command,"timeout":10,"failClosed":false}]}});
         let path = temp.path().join("hooks.json");
@@ -664,7 +664,7 @@ mod tests {
         ));
         for (event, command) in specs {
             config["hooks"][event] =
-                json!([crate::setup::cursor::capture_hook_entry(event, command).unwrap()]);
+                json!([crate::agents::cursor::setup::capture_hook_entry(event, command).unwrap()]);
         }
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(cursor_plugin_hook_is_redundant(

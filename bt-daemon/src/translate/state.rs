@@ -49,7 +49,7 @@ impl Row {
         self.value
     }
 }
-pub(super) mod row {
+pub(crate) mod row {
     use super::*;
     pub fn serialize<S: Serializer>(value: &SpanRow, serializer: S) -> Result<S::Ok, S::Error> {
         Row::from(value).serialize(serializer)
@@ -58,7 +58,7 @@ pub(super) mod row {
         Ok(Row::deserialize(deserializer)?.restore())
     }
 }
-pub(super) mod rows {
+pub(crate) mod rows {
     use super::*;
     pub fn serialize<S: Serializer>(
         value: &BTreeMap<String, SpanRow>,
@@ -81,7 +81,7 @@ pub(super) mod rows {
 }
 
 /// JSON objects cannot use tuple keys; continuation maps retain typed keys as pairs.
-pub(super) mod pairs {
+pub(crate) mod pairs {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::{collections::HashMap, hash::Hash};
     pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(

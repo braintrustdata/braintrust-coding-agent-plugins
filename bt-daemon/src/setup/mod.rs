@@ -4,15 +4,7 @@
 //! to them through the agent registry and owns the Braintrust settings file
 //! every agent shares.
 
-mod antigravity;
-mod claude;
-mod codex;
-mod common;
-pub(crate) mod cursor;
-mod grok;
-pub(crate) mod muse;
-mod opencode;
-pub(crate) mod pi;
+pub(crate) mod common;
 
 use crate::agents::{registrar, Agent};
 use crate::paths;

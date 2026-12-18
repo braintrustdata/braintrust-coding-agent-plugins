@@ -6,14 +6,14 @@
 //! an agent without a capability simply does not appear there.
 
 pub(crate) mod antigravity;
-mod claude;
+pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod cursor;
 pub(crate) mod github_agentic_workflows;
 pub(crate) mod grok;
-mod muse;
-mod opencode;
-mod pi;
+pub(crate) mod muse;
+pub(crate) mod opencode;
+pub(crate) mod pi;
 pub(crate) mod request;
 pub(crate) mod schema;
 pub(crate) mod usage;

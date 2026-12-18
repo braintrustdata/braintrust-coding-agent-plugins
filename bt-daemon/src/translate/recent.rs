@@ -10,7 +10,7 @@ use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
-pub(super) const RECENT_ID_CAPACITY: usize = 1_024;
+pub(crate) const RECENT_ID_CAPACITY: usize = 1_024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
@@ -51,7 +51,7 @@ impl<K: Eq + Hash + Clone> RecentSet<K> {
         true
     }
 
-    pub(super) fn remove(&mut self, value: &K) -> bool {
+    pub(crate) fn remove(&mut self, value: &K) -> bool {
         let removed = self.values.remove(value);
         if removed {
             self.order.retain(|candidate| candidate != value);
@@ -59,7 +59,7 @@ impl<K: Eq + Hash + Clone> RecentSet<K> {
         removed
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.values.clear();
         self.order.clear();
     }
@@ -70,7 +70,7 @@ impl<K: Eq + Hash + Clone> RecentSet<K> {
     serialize = "K: serde::Serialize, V: serde::Serialize",
     deserialize = "K: serde::Deserialize<'de> + Eq + Hash, V: serde::Deserialize<'de>"
 ))]
-pub(super) struct RecentMap<K, V> {
+pub(crate) struct RecentMap<K, V> {
     values: HashMap<K, V>,
     order: VecDeque<K>,
     capacity: usize,
@@ -87,7 +87,7 @@ impl<K, V> Default for RecentMap<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> RecentMap<K, V> {
-    pub(super) fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
+    pub(crate) fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
     {
@@ -95,14 +95,14 @@ impl<K: Eq + Hash + Clone, V> RecentMap<K, V> {
     }
 
     /// Mutable access that, unlike [`Self::insert`], keeps the entry's age.
-    pub(super) fn get_mut<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    pub(crate) fn get_mut<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
     {
         self.values.get_mut(key)
     }
 
-    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.order.retain(|candidate| candidate != &key);
         self.order.push_back(key.clone());
         let previous = self.values.insert(key, value);
@@ -114,11 +114,11 @@ impl<K: Eq + Hash + Clone, V> RecentMap<K, V> {
         previous
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.values.iter()
     }
 
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
         let removed = self.values.remove(key);
         if removed.is_some() {
             self.order.retain(|candidate| candidate != key);
