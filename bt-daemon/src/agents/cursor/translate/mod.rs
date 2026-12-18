@@ -6,13 +6,13 @@
 mod hooks;
 
 use crate::agents::cursor::schema::{Role, TranscriptRecord};
-use crate::agents::usage::TokenMetrics;
 use crate::translate::git::GitMetadataCache;
 use crate::translate::recent::{RecentMap, RecentSet};
 use crate::translate::{
     local_username, AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory,
 };
 use crate::{ids, wire::Envelope};
+use bt_daemon_core::trace::Metrics;
 use hooks::{
     CursorHook, Hook, ImportStopHook, PromptHook, ResponseHook, SessionEndHook, Specialized,
     StopHook, SubagentStartHook, SubagentStopHook, ToolHook, ToolPhase, TranscriptMirror,
@@ -126,7 +126,7 @@ struct Turn {
     boundary: i64,
     model_seq: u64,
     emitted_text: String,
-    usage: TokenMetrics,
+    usage: Metrics,
     #[serde(default)]
     usage_model: TurnModel,
 }
@@ -435,7 +435,7 @@ impl CursorTranslator {
             boundary: ts,
             model_seq: 0,
             emitted_text: String::new(),
-            usage: TokenMetrics::default(),
+            usage: Metrics::default(),
             usage_model: TurnModel::default(),
         };
         if let Some(g) = generation {
@@ -678,7 +678,7 @@ impl CursorTranslator {
             .map(|(generation, saved)| (generation.clone(), saved.clone()));
         if let Some((generation, mut saved)) = saved {
             saved.usage_model = copy.usage_model;
-            if saved.usage != TokenMetrics::default() {
+            if saved.usage != Metrics::default() {
                 ops.push(self.turn_usage_row(&saved, true));
             }
             self.prompt_generations.insert(generation, saved);
@@ -1452,12 +1452,10 @@ impl CursorTranslator {
         } else if let Some(model) = hook.usage_model() {
             turn.usage_model.observe(model);
         }
-        let previous_usage = turn.usage.clone();
+        let previous_usage = turn.usage;
         usage.merge_into(&mut turn.usage);
         if turn.usage != previous_usage
-            || (closed
-                && turn.usage != TokenMetrics::default()
-                && turn.usage_model != previous_model)
+            || (closed && turn.usage != Metrics::default() && turn.usage_model != previous_model)
         {
             ops.push(self.turn_usage_row(&turn, closed));
         }
@@ -1471,15 +1469,14 @@ impl CursorTranslator {
             &format!("Turn {}", turn.ordinal),
             SpanType::Task,
         );
-        let metrics = json!(turn.usage);
         // While the turn is running, later work may report another model.
         let metadata = if closed {
             turn.usage_model.metadata()
         } else {
             json!({"token_usage_scope":"turn"})
         };
-        let usage_id = ids::span_id(&self.namespace, &json!([metrics, metadata]).to_string());
-        row.metrics = Some(metrics);
+        let usage_id = ids::span_id(&self.namespace, &json!([turn.usage, metadata]).to_string());
+        row.metrics = Some(turn.usage);
         row.metadata = Some(metadata);
         // A stop/response can enrich a row already closed by a transcript boundary.
         row.late_merge_key = Some(format!("cursor-turn-usage:{}:{usage_id}", row.span_id));

@@ -944,7 +944,7 @@ impl OpenCodeV2Translator {
             id: data.message_id.clone(),
             messages,
         });
-        let metrics = Metrics::from_tokens(data.tokens.unwrap_or_default());
+        let metrics = data.tokens.unwrap_or_default().metrics();
         let provider = step
             .model
             .as_ref()
@@ -976,7 +976,7 @@ impl OpenCodeV2Translator {
             message_history: Some(shared_input(&mut s.conversation, input)),
             output: Some(span_value([assistant])),
             metadata: Some(span_value(metadata)),
-            metrics: Some(span_value(metrics)),
+            metrics: Some(metrics),
             error: data.error.map(|e| e.message),
             ..Default::default()
         })]
@@ -1077,7 +1077,7 @@ impl OpenCodeV2Translator {
             .as_ref()
             .and_then(|m| m.id.as_deref())
             .unwrap_or("unknown");
-        let metrics = Metrics::from_tokens(tokens.unwrap_or_default());
+        let metrics = tokens.unwrap_or_default().metrics();
         vec![SpanOp::Insert(SpanRow {
             span_id: ids::span_id(&self.daemon_session_id, &format!("llm:{sid}:{id}")),
             root_span_id: s.trace_root.clone(),
@@ -1095,7 +1095,7 @@ impl OpenCodeV2Translator {
                 message_id: id,
                 variant,
             })),
-            metrics: Some(span_value(metrics)),
+            metrics: Some(metrics),
             error,
             tags: Some(vec!["compaction".into()]),
             ..Default::default()

@@ -1,5 +1,5 @@
-use super::UsageMetrics;
 use crate::json::Extensions;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 
 /// Snake-case input/output usage (Codex/OpenAI-compatible and Claude fields).
@@ -81,26 +81,22 @@ pub(crate) struct CacheCreation {
     pub ephemeral_1h_input_tokens: Option<u64>,
 }
 impl SnakeCaseUsage {
-    pub fn metrics(&self) -> UsageMetrics {
+    pub fn metrics(&self) -> Metrics {
         let input_details = self.input_tokens_details.as_ref();
         let prompt_details = self.prompt_tokens_details.as_ref();
         let output_details = self.output_tokens_details.as_ref();
         let completion_details = self.completion_tokens_details.as_ref();
-        UsageMetrics {
-            prompt_tokens: self.input_tokens.or(self.prompt_tokens).map(|n| n as f64),
-            completion_tokens: self
-                .output_tokens
-                .or(self.completion_tokens)
-                .map(|n| n as f64),
-            tokens: self.total_tokens.or(self.tokens).map(|n| n as f64),
+        Metrics {
+            prompt_tokens: self.input_tokens.or(self.prompt_tokens),
+            completion_tokens: self.output_tokens.or(self.completion_tokens),
+            tokens: self.total_tokens.or(self.tokens),
             prompt_cached_tokens: self
                 .cached_input_tokens
                 .or(self.prompt_cached_tokens)
                 .or_else(|| input_details.and_then(|d| d.cached_tokens))
                 .or_else(|| prompt_details.and_then(|d| d.cached_tokens))
                 .or(self.cache_read_tokens)
-                .or(self.cache_read_input_tokens)
-                .map(|n| n as f64),
+                .or(self.cache_read_input_tokens),
             prompt_cache_creation_tokens: self
                 .prompt_cache_creation_tokens
                 .or_else(|| {
@@ -109,23 +105,21 @@ impl SnakeCaseUsage {
                 .or_else(|| {
                     prompt_details.and_then(|d| d.cache_creation_tokens.or(d.cache_write_tokens))
                 })
-                .or(self.cache_creation_input_tokens)
-                .map(|n| n as f64),
+                .or(self.cache_creation_input_tokens),
             completion_reasoning_tokens: self
                 .reasoning_output_tokens
                 .or(self.completion_reasoning_tokens)
                 .or(self.reasoning_tokens)
                 .or_else(|| output_details.and_then(|d| d.reasoning_tokens))
-                .or_else(|| completion_details.and_then(|d| d.reasoning_tokens))
-                .map(|n| n as f64),
-            thinking_tokens: self.thinking_tokens.map(|n| n as f64),
+                .or_else(|| completion_details.and_then(|d| d.reasoning_tokens)),
+            thinking_tokens: self.thinking_tokens,
             cost: self.cost,
             estimated_cost: self
                 .cost
                 .or(self.estimated_cost)
                 .or(self.total_cost)
                 .or(self.cost_usd),
-            ..UsageMetrics::default()
+            ..Metrics::default()
         }
     }
     pub fn is_empty(&self) -> bool {

@@ -1,6 +1,7 @@
 use super::{optional_integer, ToolCalls};
-use crate::agents::usage::{ProviderUsage, UsageMetrics};
+use crate::agents::usage::ProviderUsage;
 use crate::json::Extensions;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -53,7 +54,7 @@ pub(crate) struct TranscriptRecord {
 }
 
 impl TranscriptRecord {
-    pub fn token_metrics(&self) -> UsageMetrics {
+    pub fn token_metrics(&self) -> Metrics {
         let mut metrics = self
             .usage
             .as_ref()
@@ -64,14 +65,18 @@ impl TranscriptRecord {
                 || self.cache_read_tokens.is_some()
                 || self.output_tokens.is_some())
         {
-            if self.input_tokens.is_some() || self.cache_read_tokens.is_some() {
-                metrics.prompt_tokens = Some(
-                    self.input_tokens.unwrap_or_default()
-                        + self.cache_read_tokens.unwrap_or_default(),
-                );
+            // Planner counts are decoded as floats; saved state keeps them so.
+            let count = |n: f64| n.max(0.0).round() as u64;
+            let (input, cache_read) = (
+                self.input_tokens.map(count),
+                self.cache_read_tokens.map(count),
+            );
+            if input.is_some() || cache_read.is_some() {
+                metrics.prompt_tokens =
+                    Some(input.unwrap_or_default() + cache_read.unwrap_or_default());
             }
-            metrics.prompt_cached_tokens = self.cache_read_tokens.or(metrics.prompt_cached_tokens);
-            metrics.completion_tokens = self.output_tokens.or(metrics.completion_tokens);
+            metrics.prompt_cached_tokens = cache_read.or(metrics.prompt_cached_tokens);
+            metrics.completion_tokens = self.output_tokens.map(count).or(metrics.completion_tokens);
             metrics.tokens = None;
         }
         metrics.with_total()
@@ -117,10 +122,10 @@ mod tests {
         .unwrap();
 
         let metrics = record.token_metrics();
-        assert_eq!(metrics.prompt_tokens, Some(20.0));
-        assert_eq!(metrics.prompt_cached_tokens, Some(8.0));
-        assert_eq!(metrics.completion_tokens, Some(7.0));
-        assert_eq!(metrics.tokens, Some(27.0));
+        assert_eq!(metrics.prompt_tokens, Some(20));
+        assert_eq!(metrics.prompt_cached_tokens, Some(8));
+        assert_eq!(metrics.completion_tokens, Some(7));
+        assert_eq!(metrics.tokens, Some(27));
     }
 
     #[test]

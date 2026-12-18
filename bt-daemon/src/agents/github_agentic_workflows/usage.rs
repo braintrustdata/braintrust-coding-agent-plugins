@@ -1,4 +1,4 @@
-use crate::agents::usage::UsageMetrics;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 
 /// GitHub Agentic Workflows preserves the source's input/cache accounting convention.
@@ -61,7 +61,7 @@ impl Usage {
             .or(self.input_tokens_include_cache);
     }
 
-    pub(crate) fn metrics(&self) -> UsageMetrics {
+    pub(crate) fn metrics(&self) -> Metrics {
         let prompt_tokens = self
             .input_tokens
             .map(|input| {
@@ -74,20 +74,23 @@ impl Usage {
                 }
             })
             .and_then(|input| count(Some(input)));
-        UsageMetrics {
-            prompt_tokens,
-            completion_tokens: self.output_tokens,
-            prompt_cached_tokens: self.cache_read_input_tokens,
-            prompt_cache_creation_tokens: self.cache_creation_input_tokens,
-            completion_reasoning_tokens: self.reasoning_output_tokens,
-            tokens: self.total_tokens.or_else(|| {
-                count(
-                    prompt_tokens
-                        .zip(self.output_tokens)
-                        .map(|(input, output)| input + output),
-                )
-            }),
-            ..Default::default()
+        let tokens = self.total_tokens.or_else(|| {
+            count(
+                prompt_tokens
+                    .zip(self.output_tokens)
+                    .map(|(input, output)| input + output),
+            )
+        });
+        // `observe` admits only whole, exactly representable counts.
+        let whole = |value: Option<f64>| value.map(|value| value as u64);
+        Metrics {
+            prompt_tokens: whole(prompt_tokens),
+            completion_tokens: whole(self.output_tokens),
+            prompt_cached_tokens: whole(self.cache_read_input_tokens),
+            prompt_cache_creation_tokens: whole(self.cache_creation_input_tokens),
+            completion_reasoning_tokens: whole(self.reasoning_output_tokens),
+            tokens: whole(tokens),
+            ..Metrics::default()
         }
     }
 }
