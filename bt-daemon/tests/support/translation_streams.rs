@@ -70,23 +70,20 @@ pub fn native_streams() -> Vec<NativeStream> {
             })
             .collect();
     cases.push(("cursor".into(), events, None));
-    let records = [
-        json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"COMPLETED","content":"List files"}),
-        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"COMPLETED","content":"Inspecting","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}],"usage":{"inputTokens":12,"outputTokens":7,"totalTokens":19}}),
-        json!({"step_index":2,"source":"MODEL","type":"CORTEX_STEP_TYPE_RUN_COMMAND","status":"COMPLETED","content":"README","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"},"result":"README"}]}),
-    ];
-    let mut contents = String::new();
-    let mut boundaries = Vec::new();
-    for record in records {
-        contents.push_str(&serde_json::to_string(&record).unwrap());
-        contents.push('\n');
-        boundaries.push(contents.len());
-    }
+    let full_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/antigravity/checkpoint/transcript_full.jsonl");
+    let contents = std::fs::read_to_string(&full_path).unwrap();
+    let boundaries = contents
+        .split_inclusive('\n')
+        .scan(0, |end, line| {
+            *end += line.len();
+            Some(*end)
+        })
+        .collect::<Vec<_>>();
     let events = [("PreInvocation", boundaries[0]), ("PostInvocation", boundaries[1]), ("PostToolUse", boundaries[2]), ("Stop", boundaries[2])].into_iter().enumerate().map(|(i, (name, through))| {
         event("antigravity", name, i as i64 + 1, json!({"conversationId":"checkpoint","invocationNum":0,"initialNumSteps":1,"stepIdx":2,"fullyIdle":true,
             "transcriptPath":"/tmp/checkpoint/transcript.jsonl",
-            "_bt_transcript_observation":{"path":"/tmp/checkpoint/transcript.jsonl","observed_bytes":through,"full_path":"/tmp/checkpoint/transcript_full.jsonl","full_observed_bytes":through},
-            "_bt_transcript_snapshot":{"path":"/tmp/checkpoint/transcript_full.jsonl","contents":contents}}))
+            "_bt_transcript_observation":{"path":"/tmp/checkpoint/transcript.jsonl","observed_bytes":through,"full_path":full_path,"full_observed_bytes":through}}))
     }).collect();
     cases.push(("antigravity".to_owned(), events, None));
     let root =

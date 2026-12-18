@@ -1175,7 +1175,6 @@ mod tests {
         let events = transcript_envelopes(&transcript, ImportSource::Claude).unwrap();
         let context = SessionCtx {
             session_id: "session-a".into(),
-            config: None,
         };
         let mut translator = Registry::default_agents().create("claude-code", "session-a");
         let mut ops = Vec::new();
@@ -1829,7 +1828,6 @@ mod tests {
         ];
         let ctx = SessionCtx {
             session_id: "fork".into(),
-            config: None,
         };
         for events in [imported, live] {
             let mut translator = Registry::default_agents().create("claude-code", "fork");
@@ -1909,7 +1907,6 @@ mod tests {
             assert!(events.iter().all(|event| event.session_id == session));
             let ctx = SessionCtx {
                 session_id: session.clone(),
-                config: None,
             };
             let mut translator = Registry::default_agents().create("claude-code", &session);
             let mut ops = Vec::new();
@@ -2032,7 +2029,6 @@ mod tests {
         let mut translator = Registry::default_agents().create("claude-code", "session-a");
         let ctx = SessionCtx {
             session_id: "session-a".into(),
-            config: None,
         };
         let mut translate = |events: &[Envelope]| {
             let mut ops = Vec::new();
@@ -2198,7 +2194,6 @@ mod tests {
         let mut translator = Registry::default_agents().create("claude-code", "session");
         let ctx = SessionCtx {
             session_id: "session".into(),
-            config: None,
         };
         let mut ops = Vec::new();
         for event in events {

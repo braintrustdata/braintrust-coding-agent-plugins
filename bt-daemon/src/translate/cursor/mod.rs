@@ -278,8 +278,6 @@ impl TranscriptCursor {
 struct CursorTranslator {
     namespace: String,
     root: String,
-    trace_root: String,
-    root_parents: Vec<String>,
     started: bool,
     last_ms: i64,
     cwd: Option<String>,
@@ -310,9 +308,7 @@ impl CursorTranslator {
         let root = ids::span_id(namespace, "session");
         Self {
             namespace: namespace.into(),
-            trace_root: root.clone(),
             root,
-            root_parents: Vec::new(),
             started: false,
             last_ms: 0,
             cwd: None,
@@ -342,7 +338,7 @@ impl CursorTranslator {
         let turn_span_id = (parent != self.root).then(|| parent.clone());
         SpanRow {
             span_id: id,
-            root_span_id: self.trace_root.clone(),
+            root_span_id: self.root.clone(),
             parent_span_ids: vec![parent],
             turn_span_id,
             name: name.into(),
@@ -372,8 +368,7 @@ impl CursorTranslator {
             if previous_cwd != self.cwd {
                 ops.push(SpanOp::Merge(SpanRow {
                     span_id: self.root.clone(),
-                    root_span_id: self.trace_root.clone(),
-                    parent_span_ids: self.root_parents.clone(),
+                    root_span_id: self.root.clone(),
                     name: "Cursor session".into(),
                     span_type: SpanType::Task,
                     metadata: Some(json!({"workspace":self.cwd})),
@@ -383,8 +378,6 @@ impl CursorTranslator {
             return;
         }
         self.started = true;
-        self.trace_root = self.root.clone();
-        self.root_parents.clear();
         let mut metadata = json!({"source":"cursor", "session_id":ctx.session_id,
             "username":local_username(), "os":std::env::consts::OS, "workspace":self.cwd,
             "trace_cursor_version":e.source_version, "trace_plugin_version":e.plugin_version});
@@ -393,8 +386,7 @@ impl CursorTranslator {
         }
         ops.push(SpanOp::Insert(SpanRow {
             span_id: self.root.clone(),
-            root_span_id: self.trace_root.clone(),
-            parent_span_ids: self.root_parents.clone(),
+            root_span_id: self.root.clone(),
             name: "Cursor session".into(),
             span_type: SpanType::Task,
             start_ms: Some(e.ts_ms),
@@ -1671,7 +1663,7 @@ impl CursorTranslator {
             "Cursor session",
             SpanType::Task,
         );
-        row.parent_span_ids = self.root_parents.clone();
+        row.parent_span_ids = Vec::new();
         row.end_ms = Some(e.ts_ms);
         row.metadata = Some(json!({"status":end.reason,"final_status":end.final_status}));
         row.output = self
@@ -1787,8 +1779,7 @@ impl AgentTranslator for CursorTranslator {
         if self.started {
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: self.root.clone(),
-                root_span_id: self.trace_root.clone(),
-                parent_span_ids: self.root_parents.clone(),
+                root_span_id: self.root.clone(),
                 name: "Cursor session".into(),
                 span_type: SpanType::Task,
                 end_ms: Some(self.last_ms),

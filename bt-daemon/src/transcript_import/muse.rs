@@ -925,7 +925,6 @@ mod tests {
         let mut translator = registry.create("muse", "muse-export-fixture");
         let ctx = crate::translate::SessionCtx {
             session_id: "muse-export-fixture".into(),
-            config: None,
         };
         let mut rows = Vec::new();
         for event in &events {

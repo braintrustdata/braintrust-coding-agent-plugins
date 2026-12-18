@@ -86,9 +86,7 @@ struct PendingTool {
 #[derive(Serialize, Deserialize)]
 struct AntigravityTranslator {
     session_id: String,
-    session_span_id: String,
     root_span_id: String,
-    session_parent_span_ids: Vec<String>,
     root_open: bool,
     root_ended: bool,
     turn: Option<Turn>,
@@ -112,9 +110,7 @@ impl AntigravityTranslator {
         let root = ids::span_id(session_id, "root");
         Self {
             session_id: session_id.to_string(),
-            session_span_id: root.clone(),
             root_span_id: root,
-            session_parent_span_ids: Vec::new(),
             root_open: false,
             root_ended: false,
             turn: None,
@@ -173,9 +169,8 @@ impl AntigravityTranslator {
             .filter(|name| !name.is_empty())
             .unwrap_or("session");
         ops.push(SpanOp::Insert(SpanRow {
-            span_id: self.session_span_id.clone(),
+            span_id: self.root_span_id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: self.session_parent_span_ids.clone(),
             name: format!("Antigravity: {label}"),
             span_type: SpanType::Task,
             start_ms: Some(event.ts_ms),
@@ -193,11 +188,7 @@ impl AntigravityTranslator {
             .transcript_offsets
             .entry(source.path.clone())
             .or_default();
-        let records = if let Some(contents) = source.snapshot {
-            read_snapshot_records(&contents, offset, source.through)
-        } else {
-            read_file_records(&source.path, offset, source.through)
-        };
+        let records = read_file_records(&source.path, offset, source.through);
         for record in records {
             self.observe_record(record, event.ts_ms, ops);
         }
@@ -257,7 +248,7 @@ impl AntigravityTranslator {
         ops.push(SpanOp::Insert(SpanRow {
             span_id: span_id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: vec![self.session_span_id.clone()],
+            parent_span_ids: vec![self.root_span_id.clone()],
             name: format!("Turn {}", self.turn_count),
             span_type: SpanType::Task,
             is_turn: true,
@@ -282,7 +273,7 @@ impl AntigravityTranslator {
         self.turn
             .as_ref()
             .map(|turn| turn.span_id.clone())
-            .unwrap_or_else(|| self.session_span_id.clone())
+            .unwrap_or_else(|| self.root_span_id.clone())
     }
 
     fn pre_invocation(&mut self, event: &Envelope, hook: &HookPayload, ops: &mut Vec<SpanOp>) {
@@ -546,7 +537,7 @@ impl AntigravityTranslator {
             ops.push(SpanOp::Merge(SpanRow {
                 span_id: turn.span_id,
                 root_span_id: self.root_span_id.clone(),
-                parent_span_ids: vec![self.session_span_id.clone()],
+                parent_span_ids: vec![self.root_span_id.clone()],
                 end_ms: Some(ts_ms),
                 output: turn.last_output,
                 metadata: Some(json!({"turn_number":turn.number})),
@@ -562,9 +553,8 @@ impl AntigravityTranslator {
         }
         self.root_ended = true;
         ops.push(SpanOp::Merge(SpanRow {
-            span_id: self.session_span_id.clone(),
+            span_id: self.root_span_id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: self.session_parent_span_ids.clone(),
             end_ms: Some(ts_ms),
             error,
             ..Default::default()
@@ -622,7 +612,6 @@ fn tool_approval_from_hook(hook: &HookPayload) -> Option<ToolApproval> {
 struct TranscriptSource {
     path: String,
     through: u64,
-    snapshot: Option<String>,
 }
 
 fn transcript_source(event: &Envelope) -> Option<TranscriptSource> {
@@ -647,14 +636,9 @@ fn transcript_source(event: &Envelope) -> Option<TranscriptSource> {
             })?;
         (compact_path, through)
     };
-    let snapshot = fields
-        .snapshot
-        .filter(|snapshot| snapshot.path == path)
-        .map(|snapshot| snapshot.contents);
     Some(TranscriptSource {
         path: path.to_owned(),
         through,
-        snapshot,
     })
 }
 
@@ -670,17 +654,6 @@ fn read_file_records(path: &str, offset: &mut u64, through: u64) -> Vec<Transcri
         return Vec::new();
     }
     read_records(&mut std::io::BufReader::new(file), offset, through.min(len))
-}
-
-fn read_snapshot_records(contents: &str, offset: &mut u64, through: u64) -> Vec<TranscriptRecord> {
-    if *offset > contents.len() as u64 {
-        *offset = 0;
-    }
-    let mut reader = std::io::BufReader::new(std::io::Cursor::new(contents.as_bytes()));
-    if reader.seek(SeekFrom::Start(*offset)).is_err() {
-        return Vec::new();
-    }
-    read_records(&mut reader, offset, through.min(contents.len() as u64))
 }
 
 fn read_records<R: std::io::Read>(

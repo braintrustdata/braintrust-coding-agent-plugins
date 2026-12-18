@@ -1,6 +1,6 @@
 //! Route overlay is independent of native translation and never mutates shared ops.
 use crate::{
-    translate::{SpanOp, SpanType},
+    translate::{SpanOp, SpanRow, SpanType},
     wire::SessionConfig,
 };
 use std::collections::HashSet;
@@ -37,29 +37,40 @@ impl Prepare {
         }
     }
 
+    /// Whether `row` is a session root, remembering roots so later merges
+    /// that carry no hierarchy are still recognized.
+    fn is_root(&mut self, row: &SpanRow) -> bool {
+        let is_root = self.roots.contains(&row.span_id)
+            || (row.span_type == SpanType::Task
+                && row.parent_span_ids.is_empty()
+                && row.span_id == row.root_span_id);
+        if is_root {
+            self.roots.insert(row.span_id.clone());
+        }
+        is_root
+    }
+
+    /// Native subagent identity, which is independent of route attachment.
+    fn has_subagent_metadata(&self, row: &SpanRow) -> bool {
+        row.metadata.as_ref().is_some_and(|metadata| {
+            metadata.get("is_subagent").and_then(|v| v.as_bool()) == Some(true)
+                || (self.source == "codex" && metadata.get("agent_id").is_some())
+        })
+    }
+
+    /// Apply route settings to shared ops, copying only rows they change.
     pub fn apply_shared(&mut self, ops: &mut [super::live::SharedOp], config: &SessionConfig) {
         let (parent, root) = config.attached_span_ids();
+        let attached = parent.is_some() || root.is_some();
+        let customized = !config.tags.is_empty()
+            || config.additional_metadata.is_some()
+            || (self.source == "codex" && config.project_name().is_some());
         for op in ops {
             let insert = matches!(op.as_ref(), SpanOp::Insert(_));
-            let (SpanOp::Insert(row) | SpanOp::Merge(row)) = op.as_ref();
-            let is_root = self.roots.contains(&row.span_id)
-                || (row.span_type == SpanType::Task
-                    && row.parent_span_ids.is_empty()
-                    && row.span_id == row.root_span_id);
-            let subagent = row.metadata.as_ref().is_some_and(|metadata| {
-                metadata.get("is_subagent").and_then(|v| v.as_bool()) == Some(true)
-                    || (self.source == "codex" && metadata.get("agent_id").is_some())
-            });
-            if is_root {
-                self.roots.insert(row.span_id.clone());
-            }
-            let needs_overlay = parent.is_some()
-                || root.is_some()
-                || (insert
-                    && (is_root || subagent)
-                    && (!config.tags.is_empty()
-                        || config.additional_metadata.is_some()
-                        || (self.source == "codex" && config.project_name().is_some())));
+            let row = op.as_ref().row();
+            let is_root = self.is_root(row);
+            let needs_overlay =
+                attached || (insert && customized && (is_root || self.has_subagent_metadata(row)));
             if needs_overlay {
                 self.apply(std::slice::from_mut(op.make_mut()), config);
             }
@@ -71,24 +82,10 @@ impl Prepare {
         let root = root.or_else(|| parent.clone());
         for op in ops {
             let insert = matches!(op, SpanOp::Insert(_));
-            let (SpanOp::Insert(row) | SpanOp::Merge(row)) = op;
-            let is_root = self.roots.contains(&row.span_id)
-                || (row.span_type == SpanType::Task
-                    && row.parent_span_ids.is_empty()
-                    && row.span_id == row.root_span_id);
-            if is_root {
-                self.roots.insert(row.span_id.clone());
-            }
-            // Native subagent identity is independent of route attachment.
-            let is_subagent = row.span_type == SpanType::Task
-                && !row.is_turn
-                && row.metadata.as_ref().is_some_and(|metadata| {
-                    metadata
-                        .get("is_subagent")
-                        .and_then(|value| value.as_bool())
-                        == Some(true)
-                        || (self.source == "codex" && metadata.get("agent_id").is_some())
-                });
+            let row = op.row_mut();
+            let is_root = self.is_root(row);
+            let is_subagent =
+                row.span_type == SpanType::Task && !row.is_turn && self.has_subagent_metadata(row);
             if let Some(root) = &root {
                 row.root_span_id = root.clone();
             }
@@ -125,67 +122,11 @@ impl Prepare {
     }
 }
 
-/// Retain the public translator/import API: route settings are applied here,
-/// outside the native translators, while the daemon uses canonical output directly.
-pub(crate) struct ConfiguredTranslator {
-    inner: Box<dyn crate::translate::AgentTranslator>,
-    prepare: Prepare,
-}
-
-impl ConfiguredTranslator {
-    pub fn new(inner: Box<dyn crate::translate::AgentTranslator>, source: &str) -> Self {
-        Self {
-            inner,
-            prepare: Prepare::new(source),
-        }
-    }
-    fn apply(&mut self, mut ops: Vec<SpanOp>, ctx: &crate::translate::SessionCtx) -> Vec<SpanOp> {
-        for op in &mut ops {
-            op.row_mut().expand_input();
-        }
-        if let Some(config) = &ctx.config {
-            self.prepare.apply(&mut ops, config);
-        }
-        ops
-    }
-}
-
-impl crate::translate::TranslatorState for ConfiguredTranslator {
-    fn save_state(&self) -> anyhow::Result<Box<crate::translate::RawValue>> {
-        self.inner.save_state()
-    }
-    fn restore_state(&mut self, state: &crate::translate::RawValue) -> anyhow::Result<()> {
-        self.inner.restore_state(state)
-    }
-}
-
-impl crate::translate::AgentTranslator for ConfiguredTranslator {
-    fn handle(
-        &mut self,
-        env: &crate::wire::Envelope,
-        ctx: &crate::translate::SessionCtx,
-    ) -> anyhow::Result<Vec<SpanOp>> {
-        let ops = self.inner.handle(env, ctx)?;
-        Ok(self.apply(ops, ctx))
-    }
-    fn drain_pending(
-        &mut self,
-        ctx: &crate::translate::SessionCtx,
-    ) -> anyhow::Result<Option<Vec<SpanOp>>> {
-        let ops = self.inner.drain_pending(ctx)?;
-        Ok(ops.map(|ops| self.apply(ops, ctx)))
-    }
-    fn checkpoint(&mut self, ctx: &crate::translate::SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
-        let ops = self.inner.checkpoint(ctx)?;
-        Ok(self.apply(ops, ctx))
-    }
-    fn finalize(&mut self, ctx: &crate::translate::SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
-        let ops = self.inner.finalize(ctx)?;
-        Ok(self.apply(ops, ctx))
-    }
-    fn prepare_retirement(&mut self) {
-        self.inner.prepare_retirement();
-    }
+/// Route preparation for integration tests, which observe a translator's
+/// canonical output and the routed result separately.
+#[cfg(feature = "test-support")]
+pub fn apply_route(source: &str, config: &SessionConfig, ops: &mut [SpanOp]) {
+    Prepare::new(source).apply(ops, config);
 }
 
 #[cfg(test)]
@@ -216,7 +157,7 @@ mod tests {
     };
 
     #[test]
-    fn canonical_translation_does_not_depend_on_route_customization() {
+    fn route_settings_apply_to_a_copy_of_canonical_output() {
         let registry = Registry::default_agents();
         let env = Envelope {
             source: "claude-code".into(),
@@ -231,9 +172,8 @@ mod tests {
             config: None,
             payload: serde_json::json!({"cwd": "/workspace", "session_id": "neutral", "prompt": "hello"}),
         };
-        let plain = SessionCtx {
+        let ctx = SessionCtx {
             session_id: "neutral".into(),
-            config: None,
         };
         let config = SessionRoute {
             tags: ["route-tag".into()].into_iter().collect(),
@@ -249,23 +189,11 @@ mod tests {
             org_name: None,
             org_id: None,
         });
-        let customized = SessionCtx {
-            session_id: "neutral".into(),
-            config: Some(config.clone()),
-        };
-        let mut a = registry
+        let mut translator = registry
             .create_checked_with_session_namespace("claude-code", "neutral")
             .unwrap();
-        let mut b = registry
-            .create_checked_with_session_namespace("claude-code", "neutral")
-            .unwrap();
-        let canonical = a.handle(&env, &plain).unwrap();
+        let canonical = translator.handle(&env, &ctx).unwrap();
         assert!(!canonical.is_empty());
-        let other = b.handle(&env, &customized).unwrap();
-        assert_eq!(
-            serde_json::to_value(&canonical).unwrap(),
-            serde_json::to_value(other).unwrap()
-        );
         let mut routed = canonical.clone();
         Prepare::new("claude-code").apply(&mut routed, &config);
         let (SpanOp::Insert(root) | SpanOp::Merge(root)) = &routed[0];

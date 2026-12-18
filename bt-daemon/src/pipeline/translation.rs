@@ -326,7 +326,6 @@ impl Producer {
             .ok_or_else(|| anyhow::anyhow!("translator is missing"))?;
         let ctx = SessionCtx {
             session_id: crate::ids::native_session_id(&self.options.session_id).to_owned(),
-            config: None,
         };
         let (translator, (result, blobs)) = tokio::task::spawn_blocking(move || {
             let result =
@@ -1361,7 +1360,6 @@ pub(crate) mod tests {
             covered.push(agent.clone());
             let ctx = crate::translate::SessionCtx {
                 session_id: "checkpoint".into(),
-                config: None,
             };
             let translate = |split: Option<usize>| {
                 let mut translator = registry.create(&agent, "checkpoint");
@@ -1374,7 +1372,7 @@ pub(crate) mod tests {
                     }
                     ops.extend(translator.handle(event, &ctx).unwrap());
                 }
-                ops.extend(translator.flush(&ctx).unwrap());
+                ops.extend(translator.finalize(&ctx).unwrap());
                 serde_json::to_value(ops).unwrap()
             };
             let expected = translate(None);

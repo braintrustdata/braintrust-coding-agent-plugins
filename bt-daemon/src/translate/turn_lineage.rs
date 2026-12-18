@@ -92,10 +92,6 @@ impl AgentTranslator for TurnLineage {
     ) -> anyhow::Result<Vec<SpanOp>> {
         Ok(stamp(self.inner.finalize_at(ctx, bounds)?))
     }
-
-    fn flush(&mut self, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
-        Ok(stamp(self.inner.flush(ctx)?))
-    }
 }
 
 #[cfg(test)]

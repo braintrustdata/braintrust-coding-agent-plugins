@@ -11,8 +11,6 @@ const mockState = vi.hoisted(() => ({
   ompTui: false,
   hostName: "@earendil-works/pi-coding-agent",
   tuiLoads: 0,
-  legacyContinuation: undefined as Record<string, unknown> | undefined,
-  legacyContinuationFor: vi.fn(),
   logGate: undefined as Promise<void> | undefined,
   statusGate: undefined as Promise<void> | undefined,
   statusCalls: 0,
@@ -86,13 +84,6 @@ vi.mock("./config.ts", () => ({
   }),
 }));
 
-vi.mock("./legacy-session.ts", () => ({
-  legacyContinuationFor: (...args: unknown[]) => {
-    mockState.legacyContinuationFor(...args);
-    return mockState.legacyContinuation;
-  },
-}));
-
 vi.mock("./pi-package.ts", () => ({
   runningPiPackage: () => ({
     name: mockState.hostName,
@@ -137,8 +128,6 @@ describe("Pi daemon adapter", () => {
     mockState.ompTui = false;
     mockState.hostName = "@earendil-works/pi-coding-agent";
     mockState.tuiLoads = 0;
-    mockState.legacyContinuation = undefined;
-    mockState.legacyContinuationFor.mockClear();
     mockState.logGate = undefined;
     mockState.statusGate = undefined;
     mockState.statusCalls = 0;
@@ -452,28 +441,6 @@ describe("Pi daemon adapter", () => {
 
     await handlers.get("session_shutdown")?.({ reason: "quit" }, fakeContext());
     expect(mockState.logs.filter((log) => log.event === "message_update")).toHaveLength(2);
-  });
-
-  it("forwards legacy continuation state, read once per Pi session", async () => {
-    mockState.legacyContinuation = {
-      span: "legacy-root",
-      trace: "legacy-trace",
-      turns: 3,
-      tools: 7,
-    };
-    const ctx = fakeContext();
-    const handlers = await loadExtension();
-
-    await handlers.get("session_start")?.({ reason: "resume" }, ctx);
-    await handlers.get("context")?.({}, ctx);
-    await handlers.get("tool_execution_end")?.({}, ctx);
-    await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx);
-
-    expect(mockState.logs[0]?.payload).toMatchObject({
-      legacy_resume: mockState.legacyContinuation,
-    });
-    expect(mockState.legacyContinuationFor).toHaveBeenCalledTimes(1);
-    expect(mockState.legacyContinuationFor).toHaveBeenCalledWith("/tmp/session.jsonl");
   });
 
   it("forwards session names at startup and on every rename", async () => {
