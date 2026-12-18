@@ -3,7 +3,7 @@ use super::{ClaudeChildReference, Observation, Reference};
 /// Decode the known capture protocol once at the envelope boundary. Native
 /// agent data remains in the raw journal and is decoded by its own translator.
 #[derive(Default, serde::Deserialize)]
-pub(crate) struct TranscriptPayload {
+pub struct TranscriptPayload {
     #[serde(default, alias = "transcriptPath")]
     pub transcript_path: Option<String>,
     pub agent_transcript_path: Option<String>,

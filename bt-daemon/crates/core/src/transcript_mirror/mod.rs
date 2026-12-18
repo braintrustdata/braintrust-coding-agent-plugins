@@ -26,11 +26,11 @@ mod observation;
 mod payload;
 mod reference;
 
-pub(crate) use claude_child_reference::ClaudeChildReference;
-pub(crate) use grok_references::GrokReferences;
-pub(crate) use observation::Observation;
-pub(crate) use payload::TranscriptPayload;
-pub(crate) use reference::Reference;
+pub use claude_child_reference::ClaudeChildReference;
+pub use grok_references::GrokReferences;
+pub use observation::Observation;
+pub use payload::TranscriptPayload;
+pub use reference::Reference;
 
 /// Namespace for mirror file names (distinct from the span-id namespace).
 const NAMESPACE: Uuid = Uuid::from_u128(0x3d51_9a02_7c64_4b8f_9e17_a2c5_0d63_88f1);
@@ -177,7 +177,7 @@ pub async fn capture_generation(
 
 /// Best-effort age-based collection, mirroring journal GC. Mirrors are only
 /// useful for as long as their journal survives.
-pub(crate) async fn gc_old_mirrors(
+pub async fn gc_old_mirrors(
     data_dir: &Path,
     max_age: std::time::Duration,
     protected: &std::collections::HashSet<PathBuf>,

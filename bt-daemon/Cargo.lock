@@ -365,6 +365,7 @@ dependencies = [
  "base64 0.22.1",
  "braintrust-sdk-rust",
  "bt-daemon",
+ "bt-daemon-core",
  "bytes",
  "chrono",
  "clap",
@@ -399,6 +400,27 @@ dependencies = [
  "windows-sys 0.61.2",
  "wiremock",
  "zstd",
+]
+
+[[package]]
+name = "bt-daemon-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "braintrust-sdk-rust",
+ "mime_guess",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

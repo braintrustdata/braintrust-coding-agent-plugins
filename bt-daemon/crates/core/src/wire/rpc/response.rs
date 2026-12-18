@@ -13,7 +13,7 @@ pub struct Response {
 
 impl Response {
     /// Serialize a successful result, returning an internal RPC error if serialization fails.
-    pub(crate) fn serialized(id: RequestId, result: impl Serialize) -> Self {
+    pub fn serialized(id: RequestId, result: impl Serialize) -> Self {
         match serde_json::to_value(result) {
             Ok(value) => Self::ok(id, value),
             Err(error) => Self::err(

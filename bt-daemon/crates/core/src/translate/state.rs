@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 /// Row fields the wire format omits but delivery needs.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct SinkFields {
+pub struct SinkFields {
     late_merge_key: Option<String>,
     #[serde(default)]
     late_merge_version: Option<LateMergeVersion>,
@@ -49,7 +49,7 @@ impl Row {
         self.value
     }
 }
-pub(crate) mod row {
+pub mod row {
     use super::*;
     pub fn serialize<S: Serializer>(value: &SpanRow, serializer: S) -> Result<S::Ok, S::Error> {
         Row::from(value).serialize(serializer)
@@ -58,7 +58,7 @@ pub(crate) mod row {
         Ok(Row::deserialize(deserializer)?.restore())
     }
 }
-pub(crate) mod rows {
+pub mod rows {
     use super::*;
     pub fn serialize<S: Serializer>(
         value: &BTreeMap<String, SpanRow>,
@@ -81,7 +81,7 @@ pub(crate) mod rows {
 }
 
 /// JSON objects cannot use tuple keys; continuation maps retain typed keys as pairs.
-pub(crate) mod pairs {
+pub mod pairs {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::{collections::HashMap, hash::Hash};
     pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(

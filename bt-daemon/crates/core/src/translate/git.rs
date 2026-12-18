@@ -89,7 +89,7 @@ impl CacheState {
 }
 
 /// Daemon-wide Git metadata cache shared by all production translators.
-pub(crate) struct GitMetadataCache {
+pub struct GitMetadataCache {
     state: Mutex<CacheState>,
 }
 
@@ -105,7 +105,7 @@ impl GitMetadataCache {
     /// The process-wide cache shared by every translator. Repository entries
     /// are revalidated against the git directory before reuse and "not a
     /// repository" results expire, so sharing them across registries is safe.
-    pub(crate) fn shared() -> Arc<Self> {
+    pub fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<GitMetadataCache>> = OnceLock::new();
         SHARED.get_or_init(Arc::default).clone()
     }
@@ -164,7 +164,7 @@ impl GitMetadataCache {
         metadata
     }
 
-    pub(crate) fn enrich_rows(&self, cwd: Option<&str>, ops: &mut [SpanOp]) {
+    pub fn enrich_rows(&self, cwd: Option<&str>, ops: &mut [SpanOp]) {
         let Some(cwd) = cwd else { return };
         let metadata = self.metadata(cwd);
         if metadata.is_empty() {

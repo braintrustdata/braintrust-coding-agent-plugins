@@ -11,7 +11,7 @@ use std::fmt;
 
 /// A native payload that does not have the shape its translator expects.
 #[derive(Debug)]
-pub(crate) struct DecodeError {
+pub struct DecodeError {
     /// The agent source whose payload failed to decode.
     pub source: &'static str,
     /// What was being decoded, such as an event name.
@@ -36,7 +36,7 @@ impl std::error::Error for DecodeError {
 }
 
 /// Decode `value`, attributing a failure to `source` and `what`.
-pub(crate) fn decode<T: DeserializeOwned>(
+pub fn decode<T: DeserializeOwned>(
     source: &'static str,
     what: impl fmt::Display,
     value: &Value,
