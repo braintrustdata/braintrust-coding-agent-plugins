@@ -1,7 +1,7 @@
 //! Muse exports are streamed through the shared import processor.
 use super::*;
-use crate::muse::msp::{drain_stderr, MuseMspClient};
-use crate::transcript_import::muse::ReadMode;
+use crate::agents::muse::import::ReadMode;
+use crate::agents::muse::msp::{drain_stderr, MuseMspClient};
 use anyhow::Context;
 use std::ffi::OsString;
 use std::process::Stdio;
@@ -130,7 +130,7 @@ pub(super) async fn process_muse_snapshot(
     let parser = tokio::task::spawn_blocking(move || {
         let mut batch = Vec::with_capacity(128);
         let mut envelope_count = 0usize;
-        let ended = transcript_import::muse::for_each_snapshot_envelope_for_session(
+        let ended = crate::agents::muse::import::for_each_snapshot_envelope_for_session(
             &export_for_parser,
             &expected_id,
             mode,

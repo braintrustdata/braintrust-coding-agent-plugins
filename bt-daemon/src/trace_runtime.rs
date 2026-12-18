@@ -603,7 +603,7 @@ async fn doctor_output_at(
         );
     }
     if enabled && agent == DoctorAgent::Codex {
-        if let Err(error) = crate::codex_hooks::diagnose().await {
+        if let Err(error) = crate::agents::codex::hooks::diagnose().await {
             warnings.push(format!("{error:#}"));
         }
     }
@@ -616,7 +616,7 @@ async fn doctor_output_at(
         Err(error) => warnings.push(format!("{source} version inspection failed: {error}")),
     }
     if agent == DoctorAgent::Muse {
-        warnings.extend(crate::setup::muse::muse_doctor_warnings(
+        warnings.extend(crate::agents::muse::setup::muse_doctor_warnings(
             &paths::muse_config_dir(),
         ));
     }
@@ -768,7 +768,7 @@ async fn run_install_command(
         }
     }
     if codex {
-        crate::codex_hooks::activate().await?;
+        crate::agents::codex::hooks::activate().await?;
     }
     print_output(output, host.output_format)
 }
@@ -901,7 +901,7 @@ pub async fn run_trace_with_matches(
             let codex = matches!(update_args.agent, SetupAgent::Codex);
             let output = crate::run_update(update_args.agent)?;
             if codex {
-                crate::codex_hooks::activate().await?;
+                crate::agents::codex::hooks::activate().await?;
             }
             print_output(output, host.output_format)
         }
@@ -1715,7 +1715,7 @@ mod tests {
                 test_host(services.clone()),
             )
             .await;
-            if std::env::var_os(crate::setup::cursor::USER_HOOK_ENV).is_some() {
+            if std::env::var_os(crate::agents::cursor::setup::USER_HOOK_ENV).is_some() {
                 assert_eq!(result.unwrap_err().to_string(), "route requested");
                 assert_eq!(services.route_requests.lock().unwrap().len(), 1);
             } else {
@@ -1727,7 +1727,7 @@ mod tests {
 
         // Isolate environment-based ownership from concurrently running tests.
         let temp = tempfile::tempdir().unwrap();
-        let (_, command) = crate::setup::cursor::persistent_specs()
+        let (_, command) = crate::agents::cursor::setup::persistent_specs()
             .unwrap()
             .iter()
             .find(|(event, _)| event == "stop")
@@ -1753,9 +1753,9 @@ mod tests {
                 .env("CURSOR_PLUGIN_ROOT", temp.path())
                 .env_remove("_BT_TRACE_MANAGED_RUN")
                 .env_remove(crate::settings::INVOCATION_SETTINGS_ENV)
-                .env_remove(crate::setup::cursor::USER_HOOK_ENV);
+                .env_remove(crate::agents::cursor::setup::USER_HOOK_ENV);
             if user_hook {
-                child.env(crate::setup::cursor::USER_HOOK_ENV, "1");
+                child.env(crate::agents::cursor::setup::USER_HOOK_ENV, "1");
             }
             use std::io::Write;
             child

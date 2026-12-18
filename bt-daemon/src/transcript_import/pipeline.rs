@@ -165,7 +165,7 @@ pub async fn import_transcript(
         return import_transcripts(&[file.to_path_buf()], source, target).await;
     }
     if source == ImportSource::Muse {
-        let session_id = transcript_import::muse::session_id(file)?;
+        let session_id = crate::agents::muse::import::session_id(file)?;
         if attach {
             return muse_runtime::attach_muse_export(file, &session_id, false, target).await;
         }
@@ -217,7 +217,7 @@ pub async fn import_transcripts(
     let mut summaries = Vec::new();
     for file in files {
         if source == ImportSource::Muse {
-            let session_id = transcript_import::muse::session_id(file)?;
+            let session_id = crate::agents::muse::import::session_id(file)?;
             let ended =
                 muse_runtime::process_muse_export(&mut processor, file, &session_id).await?;
             let summary = if ended {
@@ -229,7 +229,7 @@ pub async fn import_transcripts(
             continue;
         }
         let entries = if source == ImportSource::GitHubAgenticWorkflows {
-            transcript_import::github_agentic_workflows::envelopes(file)?
+            crate::agents::github_agentic_workflows::import::envelopes(file)?
         } else {
             transcript_import::TranscriptTail::new(file.clone(), source)
                 .poll(true)
@@ -414,7 +414,7 @@ mod tests {
             &mut processor,
             &export,
             "muse-attach",
-            crate::transcript_import::muse::ReadMode::Attach,
+            crate::agents::muse::import::ReadMode::Attach,
             0,
         )
         .await
@@ -426,7 +426,7 @@ mod tests {
             &mut processor,
             &export,
             "muse-attach",
-            crate::transcript_import::muse::ReadMode::Attach,
+            crate::agents::muse::import::ReadMode::Attach,
             count,
         )
         .await
@@ -444,7 +444,7 @@ mod tests {
             &mut processor,
             &export,
             "muse-attach",
-            crate::transcript_import::muse::ReadMode::Attach,
+            crate::agents::muse::import::ReadMode::Attach,
             count,
         )
         .await

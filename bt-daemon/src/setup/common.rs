@@ -17,7 +17,7 @@ macro_rules! plugin_source {
         ))
     };
 }
-pub(super) use plugin_source;
+pub(crate) use plugin_source;
 
 /// Runs agent CLIs. Tests substitute a recording fake.
 pub(crate) trait CommandRunner {
@@ -93,7 +93,7 @@ impl CommandRunner for SystemCommandRunner {
 /// terminate it on timeout so a hung agent cannot hold up the report.
 pub(super) struct DoctorCommandRunner;
 
-pub(super) fn doctor_capture(
+pub(crate) fn doctor_capture(
     program: &str,
     args: &[&str],
     home: Option<&Path>,
@@ -148,7 +148,7 @@ impl CommandRunner for DoctorCommandRunner {
 
 /// An agent marketplace that distributes a Braintrust plugin. Codex and
 /// Claude Code share this flow; they differ in verbs and listing shapes.
-pub(super) struct Marketplace<List, Entry> {
+pub(crate) struct Marketplace<List, Entry> {
     pub program: &'static str,
     pub name: &'static str,
     pub source: &'static str,
@@ -224,7 +224,7 @@ impl<List: serde::de::DeserializeOwned, Entry> Marketplace<List, Entry> {
     }
 }
 
-pub(super) fn github_repo_matches(source: &str, expected: &str) -> bool {
+pub(crate) fn github_repo_matches(source: &str, expected: &str) -> bool {
     let source = source.trim().trim_end_matches('/');
     let source = source.strip_suffix(".git").unwrap_or(source);
     let source = source
@@ -234,13 +234,13 @@ pub(super) fn github_repo_matches(source: &str, expected: &str) -> bool {
     source == expected
 }
 
-pub(super) fn package_version(manifest: &str) -> anyhow::Result<String> {
+pub(crate) fn package_version(manifest: &str) -> anyhow::Result<String> {
     serde_json::from_str::<crate::agents::schema::PluginManifest>(manifest)?
         .version
         .ok_or_else(|| anyhow::anyhow!("package manifest has no string version"))
 }
 
-pub(super) fn npm_major_spec(package: &str, manifest: &str) -> anyhow::Result<String> {
+pub(crate) fn npm_major_spec(package: &str, manifest: &str) -> anyhow::Result<String> {
     let version = package_version(manifest)?;
     let major = version
         .split_once('.')
@@ -251,7 +251,7 @@ pub(super) fn npm_major_spec(package: &str, manifest: &str) -> anyhow::Result<St
     Ok(format!("{package}@^{major}"))
 }
 
-pub(super) fn version_is_older(installed: &str, expected: &str) -> bool {
+pub(crate) fn version_is_older(installed: &str, expected: &str) -> bool {
     let parse = |version: &str| {
         let mut parts = version.split(['.', '-', '+']);
         Some((
@@ -267,7 +267,7 @@ pub(super) fn version_is_older(installed: &str, expected: &str) -> bool {
 
 /// Whether the plugin version an agent CLI reports as JSON is older than the
 /// version in `manifest`. Any failure to determine it reports `false`.
-pub(super) fn installed_json_version_is_older<List: serde::de::DeserializeOwned>(
+pub(crate) fn installed_json_version_is_older<List: serde::de::DeserializeOwned>(
     program: &str,
     args: &[&str],
     find_version: impl Fn(&List) -> Option<&str>,
@@ -286,7 +286,7 @@ pub(super) fn installed_json_version_is_older<List: serde::de::DeserializeOwned>
 }
 
 /// Read a JSON object file; a missing file reads as an empty object.
-pub(super) fn load_object(path: &Path) -> anyhow::Result<Map<String, Value>> {
+pub(crate) fn load_object(path: &Path) -> anyhow::Result<Map<String, Value>> {
     match std::fs::read(path) {
         Ok(raw) => {
             let value: Value = serde_json::from_slice(&raw)
@@ -308,7 +308,7 @@ pub(super) fn load_object(path: &Path) -> anyhow::Result<Map<String, Value>> {
 /// A missing file the edit would leave empty is neither created nor locked,
 /// so removing configuration from an agent that was never configured does
 /// not create its directory.
-pub(super) fn edit_object(
+pub(crate) fn edit_object(
     path: &Path,
     access: FileAccess,
     mut edit: impl FnMut(&mut Map<String, Value>, bool) -> anyhow::Result<()>,
@@ -317,7 +317,7 @@ pub(super) fn edit_object(
 }
 
 /// Edit a typed agent configuration while preserving its extension fields.
-pub(super) fn edit_json<T>(
+pub(crate) fn edit_json<T>(
     path: &Path,
     access: FileAccess,
     mut edit: impl FnMut(&mut T, bool) -> anyhow::Result<()>,
@@ -344,7 +344,7 @@ where
     })
 }
 
-pub(super) fn load_json<T: serde::de::DeserializeOwned + Default>(
+pub(crate) fn load_json<T: serde::de::DeserializeOwned + Default>(
     path: &Path,
 ) -> anyhow::Result<T> {
     match std::fs::read(path) {
@@ -360,13 +360,13 @@ pub(super) fn load_json<T: serde::de::DeserializeOwned + Default>(
 /// Whether an atomic replacement keeps the directory's inherited access or is
 /// restricted to the current user before it is written and published.
 #[derive(Clone, Copy)]
-pub(super) enum FileAccess {
+pub(crate) enum FileAccess {
     Inherited,
     OwnerOnly,
 }
 
 #[cfg(test)]
-pub(super) fn write_object_atomic_with(
+pub(crate) fn write_object_atomic_with(
     path: &Path,
     object: Map<String, Value>,
     access: FileAccess,
@@ -384,7 +384,7 @@ pub(super) fn write_object_atomic_unlocked(
 }
 
 /// Serialize a concrete configuration under a caller-held native settings lock.
-pub(super) fn write_json_atomic_unlocked<T: serde::Serialize + ?Sized>(
+pub(crate) fn write_json_atomic_unlocked<T: serde::Serialize + ?Sized>(
     path: &Path,
     value: &T,
     access: FileAccess,
@@ -422,14 +422,14 @@ pub(super) fn write_json_atomic_unlocked<T: serde::Serialize + ?Sized>(
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::CommandRunner;
     use serde_json::Value;
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
 
     /// Records every command and answers JSON queries from a queue.
-    pub(in crate::setup) struct FakeRunner {
+    pub(crate) struct FakeRunner {
         responses: VecDeque<Value>,
         pub calls: Vec<String>,
         pub home_calls: Vec<(String, PathBuf)>,

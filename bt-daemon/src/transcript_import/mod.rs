@@ -7,15 +7,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Seek};
 use std::path::{Path, PathBuf};
 
-mod antigravity;
-mod claude;
-mod codex;
-mod cursor;
-mod github_agentic_workflows;
-pub(crate) mod muse;
 mod pipeline;
 
-pub(crate) use claude::{
+pub(crate) use crate::agents::claude::import::{
     subagent_launch, subagent_outcome, subagent_transcripts, SubagentLaunch, SubagentOutcome,
 };
 pub use pipeline::{import_transcript, import_transcripts, run_import, ImportTarget};
@@ -223,7 +217,7 @@ impl TranscriptLayout {
     }
 }
 
-fn find_jsonl_files(directory: &Path, matches: &mut Vec<PathBuf>) {
+pub(crate) fn find_jsonl_files(directory: &Path, matches: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -262,7 +256,7 @@ pub(crate) fn transcript_envelopes(
     source: ImportSource,
 ) -> anyhow::Result<Vec<Envelope>> {
     if source == ImportSource::GitHubAgenticWorkflows {
-        return github_agentic_workflows::envelopes(path);
+        return crate::agents::github_agentic_workflows::import::envelopes(path);
     }
     let mut records = IncrementalRecords::default();
     records.refresh_with_final_partial(path, true, false)?;
@@ -273,9 +267,9 @@ pub(crate) fn transcript_envelopes(
 /// grows.
 #[derive(Default)]
 pub(crate) struct IncrementalRecords {
-    values: Vec<Value>,
-    end_offsets: Vec<u64>,
-    read_offset: u64,
+    pub(crate) values: Vec<Value>,
+    pub(crate) end_offsets: Vec<u64>,
+    pub(crate) read_offset: u64,
     line_count: usize,
     modified: Option<std::time::SystemTime>,
     anchor: Vec<u8>,
@@ -543,7 +537,7 @@ impl TranscriptTail {
     }
 }
 
-fn read_jsonl_records(path: &Path) -> anyhow::Result<Vec<Value>> {
+pub(crate) fn read_jsonl_records(path: &Path) -> anyhow::Result<Vec<Value>> {
     let read_path = if !path.exists() && path.to_string_lossy().ends_with(".jsonl") {
         let compressed = path.with_extension("jsonl.zst");
         if compressed.exists() {
@@ -579,7 +573,7 @@ fn read_jsonl_records(path: &Path) -> anyhow::Result<Vec<Value>> {
         .collect()
 }
 
-fn read_complete_jsonl_records(path: &Path) -> anyhow::Result<Vec<Value>> {
+pub(crate) fn read_complete_jsonl_records(path: &Path) -> anyhow::Result<Vec<Value>> {
     let contents =
         std::fs::read(path).with_context(|| format!("read transcript {}", path.display()))?;
     let lines = contents.split(|byte| *byte == b'\n').collect::<Vec<_>>();
@@ -601,7 +595,7 @@ fn read_complete_jsonl_records(path: &Path) -> anyhow::Result<Vec<Value>> {
     Ok(records)
 }
 
-fn envelope(
+pub(crate) fn envelope(
     source: &str,
     source_version: Option<String>,
     session_id: &str,
@@ -624,7 +618,7 @@ fn envelope(
     }
 }
 
-fn timestamp_bounds(records: &[Value]) -> (i64, i64) {
+pub(crate) fn timestamp_bounds(records: &[Value]) -> (i64, i64) {
     let mut timestamps = records.iter().filter_map(timestamp_ms);
     let Some(first) = timestamps.next() else {
         return (0, 0);
@@ -634,17 +628,17 @@ fn timestamp_bounds(records: &[Value]) -> (i64, i64) {
     })
 }
 
-fn timestamp_ms(record: &Value) -> Option<i64> {
+pub(crate) fn timestamp_ms(record: &Value) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(record.get("timestamp")?.as_str()?)
         .ok()
         .map(|timestamp| timestamp.timestamp_millis())
 }
 
-fn string_at(record: &Value, pointer: &str) -> Option<String> {
+pub(crate) fn string_at(record: &Value, pointer: &str) -> Option<String> {
     record.pointer(pointer)?.as_str().map(str::to_owned)
 }
 
-fn file_session_id(path: &Path) -> String {
+pub(crate) fn file_session_id(path: &Path) -> String {
     path.file_stem()
         .and_then(|stem| stem.to_str())
         .filter(|stem| !stem.is_empty())
@@ -668,7 +662,9 @@ mod tests {
         std::fs::write(&transcript, "{}\n").unwrap();
 
         assert_eq!(
-            codex::layout(vec![root]).find("session-123").unwrap(),
+            crate::agents::codex::import::layout(vec![root])
+                .find("session-123")
+                .unwrap(),
             transcript
         );
     }
@@ -691,7 +687,9 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            codex::layout(vec![root]).discover().unwrap(),
+            crate::agents::codex::import::layout(vec![root])
+                .discover()
+                .unwrap(),
             vec![transcript.clone()]
         );
         let events = transcript_envelopes(&transcript, ImportSource::Codex).unwrap();
@@ -745,7 +743,9 @@ mod tests {
         std::fs::write(&transcript, "{}\n").unwrap();
 
         assert_eq!(
-            claude::layout(vec![root]).find("session-123").unwrap(),
+            crate::agents::claude::import::layout(vec![root])
+                .find("session-123")
+                .unwrap(),
             transcript
         );
     }
@@ -766,7 +766,7 @@ mod tests {
         std::fs::write(unrelated, "{}\n").unwrap();
 
         assert_eq!(
-            antigravity::layout(vec![root])
+            crate::agents::antigravity::import::layout(vec![root])
                 .find("conversation-123")
                 .unwrap(),
             transcript
@@ -789,13 +789,15 @@ mod tests {
         std::fs::write(&subagent, "{}\n").unwrap();
 
         assert_eq!(
-            cursor::layout(vec![root.clone()])
+            crate::agents::cursor::import::layout(vec![root.clone()])
                 .find("session-123")
                 .unwrap(),
             transcript
         );
         assert_eq!(
-            cursor::layout(vec![root]).discover().unwrap(),
+            crate::agents::cursor::import::layout(vec![root])
+                .discover()
+                .unwrap(),
             vec![transcript]
         );
     }
@@ -1009,7 +1011,7 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_session_ids() {
-        let error = codex::layout(vec![PathBuf::from("unused")])
+        let error = crate::agents::codex::import::layout(vec![PathBuf::from("unused")])
             .find("../session")
             .unwrap_err();
         assert!(error.to_string().contains("invalid session id"));
@@ -1023,14 +1025,14 @@ mod tests {
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
 
-        let missing = claude::layout(vec![first.clone(), second.clone()])
+        let missing = crate::agents::claude::import::layout(vec![first.clone(), second.clone()])
             .find("missing")
             .unwrap_err();
         assert!(missing.to_string().contains("no Claude Code transcript"));
 
         std::fs::write(first.join("duplicate.jsonl"), "{}\n").unwrap();
         std::fs::write(second.join("duplicate.jsonl"), "{}\n").unwrap();
-        let ambiguous = claude::layout(vec![first, second])
+        let ambiguous = crate::agents::claude::import::layout(vec![first, second])
             .find("duplicate")
             .unwrap_err();
         assert!(ambiguous
@@ -1065,7 +1067,9 @@ mod tests {
         std::fs::write(root.join("not-a-transcript.jsonl"), "{}\n").unwrap();
 
         assert_eq!(
-            codex::layout(vec![root]).discover().unwrap(),
+            crate::agents::codex::import::layout(vec![root])
+                .discover()
+                .unwrap(),
             vec![first, second]
         );
     }
@@ -1091,7 +1095,9 @@ mod tests {
         std::fs::write(project.join("notes.jsonl"), "{}\n").unwrap();
 
         assert_eq!(
-            claude::layout(vec![root]).discover().unwrap(),
+            crate::agents::claude::import::layout(vec![root])
+                .discover()
+                .unwrap(),
             vec![transcript]
         );
     }
@@ -1116,10 +1122,14 @@ mod tests {
         }
         std::fs::write(&path, &data).unwrap();
         assert_eq!(
-            claude::layout(vec![root]).discover().unwrap(),
+            crate::agents::claude::import::layout(vec![root])
+                .discover()
+                .unwrap(),
             vec![path.clone()]
         );
-        let events = claude::envelopes(&path, &records, &offsets, data.len() as u64).unwrap();
+        let events =
+            crate::agents::claude::import::envelopes(&path, &records, &offsets, data.len() as u64)
+                .unwrap();
         assert!(events.iter().all(|event| event.session_id == "fork"));
         assert_eq!(
             events
@@ -1132,8 +1142,13 @@ mod tests {
         let native_path = temp
             .path()
             .join("f716ae0f-06bd-4fe9-96c5-e831a5f77ced.jsonl");
-        let err =
-            claude::envelopes(&native_path, &records[..2], &offsets[..2], offsets[1]).unwrap_err();
+        let err = crate::agents::claude::import::envelopes(
+            &native_path,
+            &records[..2],
+            &offsets[..2],
+            offsets[1],
+        )
+        .unwrap_err();
         assert!(err
             .to_string()
             .contains("does not contain its filename session id"));
@@ -1394,7 +1409,7 @@ mod tests {
         )
         .unwrap();
 
-        let events = codex::envelopes(&parent, &records).unwrap();
+        let events = crate::agents::codex::import::envelopes(&parent, &records).unwrap();
         assert!(events.iter().any(|event| {
             event.event == "SubagentStart" && event.payload["agent_id"] == json!("child-a")
         }));
@@ -1428,7 +1443,7 @@ mod tests {
             json!({"timestamp":"2026-01-01T00:00:01Z","type":"session_meta","payload":{"id":"thread-a"}}),
             json!({"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"task_complete"}}),
         ];
-        let events = codex::envelopes(&rollout, &records).unwrap();
+        let events = crate::agents::codex::import::envelopes(&rollout, &records).unwrap();
         let captured = json!({"thread_id": "thread-a", "name": "Review update failure"});
         assert_eq!(events[0].event, "SessionStart");
         assert_eq!(events[0].payload["_bt_codex_thread_name"], captured);
@@ -1448,7 +1463,8 @@ mod tests {
             json!({"timestamp":"2026-01-01T00:00:04Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}),
             json!({"timestamp":"2026-01-01T00:00:05Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2"}}),
         ];
-        let events = codex::envelopes(Path::new("rollout.jsonl"), &records).unwrap();
+        let events =
+            crate::agents::codex::import::envelopes(Path::new("rollout.jsonl"), &records).unwrap();
 
         assert_eq!(events.first().unwrap().event, "SessionStart");
         assert_eq!(events.last().unwrap().event, "Stop");
@@ -1895,10 +1911,12 @@ mod tests {
         let mut roots = Vec::new();
         for agent in ["a1", "a2"] {
             let path = transcript(agent);
-            let launch = claude::subagent_launch(&path).unwrap().unwrap();
+            let launch = crate::agents::claude::import::subagent_launch(&path)
+                .unwrap()
+                .unwrap();
             assert!(launch.prompt.contains(&format!("/tmp/{agent}/outputs/")));
             assert_eq!(launch.cwd.as_deref(), Some(Path::new("/tmp/project")));
-            let outcome = claude::subagent_outcome(&path).unwrap();
+            let outcome = crate::agents::claude::import::subagent_outcome(&path).unwrap();
             assert_eq!(outcome.final_message, Some(format!("done {agent}")));
             assert_eq!(outcome.end_ms.unwrap() - outcome.start_ms.unwrap(), 1000);
 
