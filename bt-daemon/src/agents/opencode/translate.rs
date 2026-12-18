@@ -1009,12 +1009,7 @@ impl OpenCodeTranslator {
             return Vec::new();
         }
         let turn = state.current_turn_span_id.clone();
-        let tokens = info.tokens.as_ref().cloned().unwrap_or_default();
-        let cache_read = tokens.cache.read;
-        let cache_write = tokens.cache.write;
-        let prompt = tokens.prompt_tokens();
-        let completion = tokens.output;
-        let reasoning = tokens.reasoning;
+        let metrics = info.tokens.as_ref().cloned().unwrap_or_default().metrics();
         let content = state.output_parts.remove(mid).unwrap_or_default();
         let calls = state.tool_calls.remove(mid).unwrap_or_default();
         let mut assistant = json!({"role":"assistant","content":content});
@@ -1094,9 +1089,7 @@ impl OpenCodeTranslator {
             message_history: Some(crate::translate::Exchange::new(input).with_output(response)),
             output: Some(Value::Array(vec![assistant])),
             metadata: Some(metadata),
-            metrics: Some(
-                json!({"prompt_tokens":prompt,"completion_tokens":completion,"tokens":tokens.total_tokens(),"prompt_cached_tokens":cache_read,"prompt_cache_creation_tokens":cache_write,"reasoning_tokens":reasoning}),
-            ),
+            metrics: Some(metrics),
             error: info.error.as_ref().map(|error| format_error(Some(error))),
             tags: (info.summary || info.compaction).then(|| vec!["compaction".into()]),
             ..Default::default()

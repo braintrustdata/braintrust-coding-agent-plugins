@@ -22,6 +22,8 @@ pub(crate) use crate::agents::claude::translate::{
 pub(crate) use crate::agents::pi::translate::request_config as pi_request_config;
 mod origins;
 pub(crate) use origins::WeakOrigins;
+#[cfg(any(test, feature = "test-support"))]
+mod op_record;
 mod turn_lineage;
 pub use turn_lineage::TURN_SPAN_ID_KEY;
 
@@ -104,9 +106,12 @@ impl Registry {
         let factory = factory.ok_or_else(|| {
             anyhow::anyhow!("no translator factory for coding-agent source {canonical:?}")
         })?;
-        Ok(Box::new(turn_lineage::TurnLineage::new(
+        let translator: Box<dyn AgentTranslator> = Box::new(turn_lineage::TurnLineage::new(
             factory.create(session_namespace),
-        )))
+        ));
+        #[cfg(any(test, feature = "test-support"))]
+        let translator = op_record::wrap(translator, session_namespace);
+        Ok(translator)
     }
 
     /// Create the canonical translator for a known source and native session,

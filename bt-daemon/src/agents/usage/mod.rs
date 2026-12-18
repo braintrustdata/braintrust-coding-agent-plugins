@@ -10,16 +10,12 @@ mod opencode_tokens;
 mod pi_usage;
 mod provider_usage;
 mod snake_case_usage;
-mod token_metrics;
-mod usage_metrics;
 
 pub(crate) use camel_case_usage::CamelCaseUsage;
 pub(crate) use opencode_tokens::OpenCodeTokens;
 pub(crate) use pi_usage::PiUsage;
 pub(crate) use provider_usage::ProviderUsage;
 pub(crate) use snake_case_usage::SnakeCaseUsage;
-pub(crate) use token_metrics::TokenMetrics;
-pub(crate) use usage_metrics::UsageMetrics;
 
 #[cfg(test)]
 mod tests {
@@ -45,8 +41,8 @@ mod tests {
         ] {
             let usage: ProviderUsage = serde_json::from_value(raw.clone()).unwrap();
             assert_eq!(matches!(&usage, ProviderUsage::CamelCase(_)), camel);
-            assert_eq!(usage.metrics().prompt_tokens, Some(10.0));
-            assert_eq!(usage.metrics().completion_tokens, Some(2.0));
+            assert_eq!(usage.metrics().prompt_tokens, Some(10));
+            assert_eq!(usage.metrics().completion_tokens, Some(2));
             assert_eq!(serde_json::to_value(usage).unwrap(), raw);
         }
     }
@@ -76,11 +72,11 @@ mod tests {
             "output_tokens_details":{"reasoning_tokens":1},"cost":0.25,"total_cost":99
         })).unwrap();
         let metrics = usage.metrics().with_total();
-        assert_eq!(metrics.prompt_tokens, Some(10.0));
-        assert_eq!(metrics.tokens, Some(12.0));
-        assert_eq!(metrics.prompt_cached_tokens, Some(3.0));
-        assert_eq!(metrics.prompt_cache_creation_tokens, Some(4.0));
-        assert_eq!(metrics.completion_reasoning_tokens, Some(1.0));
+        assert_eq!(metrics.prompt_tokens, Some(10));
+        assert_eq!(metrics.tokens, Some(12));
+        assert_eq!(metrics.prompt_cached_tokens, Some(3));
+        assert_eq!(metrics.prompt_cache_creation_tokens, Some(4));
+        assert_eq!(metrics.completion_reasoning_tokens, Some(1));
         assert_eq!(metrics.estimated_cost, Some(0.25));
     }
 

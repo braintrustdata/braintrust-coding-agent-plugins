@@ -10,6 +10,7 @@ use crate::ids;
 use crate::translate::{
     local_username, AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory,
 };
+use bt_daemon_core::trace::Metrics;
 mod usage;
 use crate::wire::Envelope;
 use serde::{Deserialize, Serialize};
@@ -131,7 +132,7 @@ impl MuseTranslator {
         key: &str,
         ts: i64,
         output: Option<Value>,
-        metrics: Option<Value>,
+        metrics: Option<Metrics>,
         error: Option<String>,
     ) -> Vec<SpanOp> {
         let Some(open) = map.remove(key) else {
@@ -293,7 +294,7 @@ impl MuseTranslator {
             id,
             e.ts_ms,
             output.clone(),
-            metrics.map(serde_json::to_value).transpose()?,
+            metrics,
             hook.body.outcome.error_message(),
         );
         for op in &mut closed {
@@ -357,7 +358,7 @@ impl MuseTranslator {
                 span_id: self.root_id.clone(),
                 root_span_id: self.root_id.clone(),
                 output,
-                metrics: Some(serde_json::to_value(&self.usage.totals)?),
+                metrics: Some(self.usage.totals),
                 clear_error: std::mem::take(&mut self.root_retired) && error.is_none(),
                 error,
                 late_merge_key: Some(format!("muse:turn:{id}:{}", e.ts_ms)),
@@ -473,7 +474,7 @@ impl AgentTranslator for MuseTranslator {
                         },
                         clear_error: std::mem::take(&mut self.root_retired) && error.is_none(),
                         error,
-                        metrics: Some(serde_json::to_value(&self.usage.totals)?),
+                        metrics: Some(self.usage.totals),
                         late_merge_key: Some(format!("muse:session:end:{}", e.ts_ms)),
                         late_merge_version: Some(crate::translate::LateMergeVersion {
                             ts_ms: e.ts_ms,
@@ -653,7 +654,7 @@ mod tests {
             })
             .expect("LLM start span");
         let llm_end = translator.handle(&events[3], &ctx).unwrap();
-        assert!(llm_end.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.span_id == llm_id && row.output == Some(json!("echo: hello hook probe")) && row.metrics.as_ref().and_then(|m| m.get("prompt_tokens")) == Some(&json!(0)))));
+        assert!(llm_end.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.span_id == llm_id && row.output == Some(json!("echo: hello hook probe")) && row.metrics.is_some_and(|m| m.prompt_tokens == Some(0)))));
         let turn_end = translator.handle(&events[4], &ctx).unwrap();
         assert!(turn_end.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.output == Some(json!("echo: hello hook probe")))));
         assert!(translator.handle(&events[1], &ctx).unwrap().is_empty());
@@ -706,7 +707,7 @@ mod tests {
             1
         );
         let root = ids::span_id("muse-fixture-session", "root");
-        assert!(rows.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.span_id == root && row.output == Some(json!("t2")) && row.metrics.as_ref().unwrap()["tokens"] == 10 && row.late_merge_key.is_some())));
+        assert!(rows.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.span_id == root && row.output == Some(json!("t2")) && row.metrics.as_ref().unwrap().tokens == Some(10) && row.late_merge_key.is_some())));
         assert!(rows.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.metadata.as_ref().is_some_and(|m| m["response_id"] == "native-response"))));
     }
 
@@ -767,7 +768,7 @@ mod tests {
                 step + 3,
             );
             let rows = translator.handle(&complete, &ctx).unwrap();
-            assert!(rows.iter().any(|op|matches!(op,SpanOp::Merge(row) if row.metrics.as_ref().is_some_and(|m|m["prompt_tokens"] == 10 && m["completion_tokens"] == 5))));
+            assert!(rows.iter().any(|op|matches!(op,SpanOp::Merge(row) if row.metrics.as_ref().is_some_and(|m|m.prompt_tokens == Some(10) && m.completion_tokens == Some(5)))));
             assert!(translator.handle(&complete, &ctx).unwrap().is_empty());
         }
         let rows = translator
@@ -781,7 +782,7 @@ mod tests {
             )
             .unwrap();
         let root = ids::span_id("muse-fixture-session", "root");
-        assert!(rows.iter().any(|op|matches!(op,SpanOp::Merge(row) if row.span_id == root && row.metrics.as_ref().is_some_and(|m|m["prompt_tokens"] == 20 && m["completion_tokens"] == 10 && m["tokens"] == 30))));
+        assert!(rows.iter().any(|op|matches!(op,SpanOp::Merge(row) if row.span_id == root && row.metrics.as_ref().is_some_and(|m|m.prompt_tokens == Some(20) && m.completion_tokens == Some(10) && m.tokens == Some(30)))));
     }
 
     #[test]
@@ -931,7 +932,7 @@ mod tests {
         );
         translator.handle(&start, &ctx).unwrap();
         let completed = translator.handle(&event("PostLLMCall", json!({"request_id":"r1","status":"failed","usage":{"input_tokens":3,"output_tokens":1,"cached_tokens":2,"reasoning_tokens":1}}), 1003), &ctx).unwrap();
-        assert!(completed.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.error.as_deref() == Some("Muse operation failed") && row.metrics.as_ref().and_then(|m| m.get("tokens")) == Some(&json!(4)) && row.metrics.as_ref().and_then(|m| m.get("prompt_cached_tokens")) == Some(&json!(2)))));
+        assert!(completed.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.error.as_deref() == Some("Muse operation failed") && row.metrics.is_some_and(|m| m.tokens == Some(4) && m.prompt_cached_tokens == Some(2)))));
     }
 
     #[test]

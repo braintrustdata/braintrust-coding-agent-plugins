@@ -188,29 +188,6 @@ pub(super) struct LlmMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant: Option<&'a str>,
 }
-#[derive(Serialize)]
-pub(super) struct Metrics {
-    pub prompt_tokens: i64,
-    pub completion_tokens: i64,
-    pub tokens: i64,
-    pub prompt_cached_tokens: i64,
-    pub prompt_cache_creation_tokens: i64,
-    pub reasoning_tokens: i64,
-}
-impl Metrics {
-    pub fn from_tokens(t: super::event::Tokens) -> Self {
-        let prompt = t.prompt_tokens();
-        Self {
-            prompt_tokens: prompt,
-            completion_tokens: t.output,
-            tokens: t.total_tokens(),
-            prompt_cached_tokens: t.cache.read,
-            prompt_cache_creation_tokens: t.cache.write,
-            reasoning_tokens: t.reasoning,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

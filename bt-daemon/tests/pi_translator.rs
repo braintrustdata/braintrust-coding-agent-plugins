@@ -443,8 +443,8 @@ fn pi_builds_turn_llm_tool_compaction_and_shutdown_spans() {
     // Cache reads and writes are part of the prompt; the 1h write and the
     // reasoning tokens are subsets that Pi has already counted.
     assert_eq!(
-        first_llm.metrics.as_ref().unwrap(),
-        &json!({
+        json!(first_llm.metrics.unwrap()),
+        json!({
             "prompt_tokens": 12,
             "completion_tokens": 2,
             "completion_reasoning_tokens": 1,
@@ -481,7 +481,7 @@ fn pi_builds_turn_llm_tool_compaction_and_shutdown_spans() {
         .values()
         .find(|r| r.span_type == SpanType::Llm && r.span_id != first_llm.span_id)
         .unwrap();
-    let continued_metrics = continued_llm.metrics.as_ref().unwrap();
+    let continued_metrics = json!(continued_llm.metrics.unwrap());
     for unreported in [
         "completion_reasoning_tokens",
         "prompt_cache_creation_1h_tokens",

@@ -6,7 +6,6 @@
 //! so replay observes exactly the records that existed when each hook fired.
 
 use crate::agents::antigravity::schema::{optional_integer, ToolCall, ToolCalls, TranscriptRecord};
-use crate::agents::usage::UsageMetrics;
 use crate::ids;
 use crate::transcript_mirror::TranscriptPayload;
 use crate::translate::git::GitMetadataCache;
@@ -17,6 +16,7 @@ use crate::translate::{
     local_username, AgentTranslator, SessionCtx, SpanOp, SpanRow, SpanType, TranslatorFactory,
 };
 use crate::wire::Envelope;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -808,12 +808,12 @@ fn planned_tool_start(records: &[TranscriptRecord], name: Option<&str>, step: i6
     })
 }
 
-fn token_metrics(records: &[TranscriptRecord]) -> Option<Value> {
-    let mut metrics = UsageMetrics::default();
+fn token_metrics(records: &[TranscriptRecord]) -> Option<Metrics> {
+    let mut metrics = Metrics::default();
     for record in records {
-        metrics.observe(record.token_metrics());
+        metrics.observe(&record.token_metrics());
     }
-    (!metrics.is_empty()).then(|| json!(metrics))
+    (!metrics.is_empty()).then_some(metrics)
 }
 
 fn nonempty_value(value: Value) -> Option<Value> {
@@ -842,8 +842,8 @@ mod usage_tests {
         ]))
         .unwrap();
         assert_eq!(
-            token_metrics(&records).unwrap(),
-            json!({"prompt_tokens":10.0,"completion_tokens":2.0,"tokens":12.0})
+            json!(token_metrics(&records).unwrap()),
+            json!({"prompt_tokens":10,"completion_tokens":2,"tokens":12})
         );
         assert!(token_metrics(&records[1..]).is_none());
     }
@@ -857,8 +857,8 @@ mod usage_tests {
         ]))
         .unwrap();
         assert_eq!(
-            token_metrics(&records).unwrap(),
-            json!({"prompt_tokens":12.0,"completion_tokens":2.0,"prompt_cached_tokens":3.0})
+            json!(token_metrics(&records).unwrap()),
+            json!({"prompt_tokens":12,"completion_tokens":2,"prompt_cached_tokens":3})
         );
     }
 }

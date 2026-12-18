@@ -462,7 +462,7 @@ impl GitHubAgenticWorkflowsTranslator {
         let mut usage = Usage::default();
         usage.observe(event.usage);
         let metrics = usage.metrics();
-        row.metrics = (!metrics.is_empty()).then(|| json!(metrics));
+        row.metrics = (!metrics.is_empty()).then_some(metrics);
         row.error = (event.status == "failed").then(|| "Model call failed".into());
         let mut metadata = serde_json::Map::from_iter([
             ("call_id".into(), json!(event.call_id)),
@@ -611,7 +611,7 @@ impl AgentTranslator for GitHubAgenticWorkflowsTranslator {
         );
         row.output = output;
         let metrics = self.usage.metrics();
-        row.metrics = (!metrics.is_empty()).then(|| json!(metrics));
+        row.metrics = (!metrics.is_empty()).then_some(metrics);
         let mut metadata = serde_json::Map::new();
         if let Some(turns) = self.num_turns {
             metadata.insert("num_turns".into(), json!(turns));
