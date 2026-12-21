@@ -1,5 +1,5 @@
 use super::document::{Action, ContentPart, Document, Model, Source, Timing, Trajectory, Usage};
-use crate::SpanType;
+use crate::{SpanRow, SpanType};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, FixedOffset};
 use serde::Serialize;
@@ -17,32 +17,19 @@ pub(super) struct Plan {
     pub action_count: usize,
 }
 
-#[derive(Serialize)]
 pub(super) struct Row {
     id: Uuid,
-    span_id: Uuid,
     root_span_id: Uuid,
     span_parents: Vec<Uuid>,
-    span_attributes: Attributes,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    name: String,
+    kind: SpanType,
     created: Option<DateTime<FixedOffset>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<Value>, // Native content or tool-defined arguments.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<Value>,  // Native content or tool-defined arguments.
     output: Option<Value>, // Native content or projected model messages.
-    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     metrics: Metrics,
     metadata: Metadata,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct Attributes {
-    name: String,
-    #[serde(rename = "type")]
-    kind: SpanType,
 }
 
 #[derive(Serialize)]
@@ -55,7 +42,14 @@ struct Metadata {
 }
 
 #[derive(Serialize)]
-struct InputMessage<'a> {
+#[serde(untagged)]
+enum InputMessage<'a> {
+    Content(ContentMessage<'a>),
+    Assistant(ToolRequest<'a>),
+}
+
+#[derive(Serialize)]
+struct ContentMessage<'a> {
     role: &'static str,
     content: Value, // A text or structured ATIF content payload.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,7 +59,7 @@ struct InputMessage<'a> {
 #[derive(Serialize)]
 struct ModelChoice<'a> {
     finish_reason: &'static str,
-    message: ToolRequest<'a>,
+    message: &'a ToolRequest<'a>,
 }
 
 #[derive(Serialize)]
@@ -155,13 +149,10 @@ impl Row {
     fn new(id: Uuid, name: &str, kind: SpanType, model: Option<&Model>, atif: Value) -> Self {
         Self {
             id,
-            span_id: id,
             root_span_id: id,
             span_parents: Vec::new(),
-            span_attributes: Attributes {
-                name: name.to_owned(),
-                kind,
-            },
+            name: name.to_owned(),
+            kind,
             created: None,
             input: None,
             output: None,
@@ -174,6 +165,26 @@ impl Row {
             },
             tags: Vec::new(),
         }
+    }
+
+    pub(super) fn into_span(self) -> Result<(SpanRow, Option<DateTime<FixedOffset>>)> {
+        let row = SpanRow {
+            span_id: self.id.to_string(),
+            root_span_id: self.root_span_id.to_string(),
+            parent_span_ids: self.span_parents.iter().map(Uuid::to_string).collect(),
+            name: self.name,
+            span_type: self.kind,
+            start_ms: self.created.map(|time| time.timestamp_millis()),
+            end_ms: self.metrics.end.map(|secs| (secs * 1000.0).round() as i64),
+            input: self.input,
+            output: self.output,
+            error: self.error,
+            metrics: Some(serde_json::to_value(self.metrics)?),
+            metadata: Some(serde_json::to_value(self.metadata)?),
+            tags: (!self.tags.is_empty()).then_some(self.tags),
+            ..Default::default()
+        };
+        Ok((row, self.created))
     }
 
     fn set_timing(&mut self, timing: &Timing, usage: Option<&Usage>) -> Result<()> {
@@ -310,6 +321,7 @@ fn project_trajectory(
 
             let content = render_content(step.content.as_deref().unwrap_or_default())?;
             let mut tool_calls = Vec::new();
+            let mut tool_replies = Vec::new();
             if step.source == Source::Agent {
                 if !next_input.is_empty() {
                     row.input = Some(serde_json::to_value(std::mem::take(&mut next_input))?);
@@ -330,11 +342,11 @@ fn project_trajectory(
                 if step.source == Source::User && root.input.is_none() {
                     root.input = Some(content.clone());
                 }
-                next_input.push(InputMessage {
+                next_input.push(InputMessage::Content(ContentMessage {
                     role: name,
                     content: content.clone(),
                     tool_call_id: None,
-                });
+                }));
                 row.input = Some(content.clone());
             }
 
@@ -367,11 +379,11 @@ fn project_trajectory(
                             function: FunctionCall { name, arguments },
                         });
                         if let Some(output) = &spans[&aid].output {
-                            next_input.push(InputMessage {
+                            tool_replies.push(InputMessage::Content(ContentMessage {
                                 role: "tool",
                                 tool_call_id: Some(&action.action_id),
                                 content: output.clone(),
-                            });
+                            }));
                         }
                     }
                 }
@@ -381,14 +393,18 @@ fn project_trajectory(
                 row.output = if tool_calls.is_empty() {
                     content
                 } else {
-                    Some(serde_json::to_value([ModelChoice {
+                    let request = ToolRequest {
+                        role: "assistant",
+                        content,
+                        tool_calls,
+                    };
+                    let output = serde_json::to_value([ModelChoice {
                         finish_reason: "tool_calls",
-                        message: ToolRequest {
-                            role: "assistant",
-                            content,
-                            tool_calls,
-                        },
-                    }])?)
+                        message: &request,
+                    }])?;
+                    next_input.push(InputMessage::Assistant(request));
+                    next_input.extend(tool_replies);
+                    Some(output)
                 };
             }
             spans.insert(sid, row);

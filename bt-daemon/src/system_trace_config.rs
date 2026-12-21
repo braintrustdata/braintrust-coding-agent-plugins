@@ -174,7 +174,7 @@ impl Policy {
         Some(effective)
     }
 
-    fn read(path: &Path) -> Self {
+    pub(crate) fn read(path: &Path) -> Self {
         match SystemTraceConfig::load(path) {
             Ok(config) => Self::Valid(config.span_plugins),
             Err(error) => Self::Invalid(format!("{error:#}")),

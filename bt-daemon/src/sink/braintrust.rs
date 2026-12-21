@@ -34,7 +34,7 @@ const QUEUE_FLUSH_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 type SpanWrite = Completion<DeliveryReceipt, WriteError>;
 
 #[cfg(any(test, feature = "test-support"))]
-fn configure_test_sdk_runtime() -> braintrust_sdk_rust::Result<()> {
+pub(crate) fn configure_test_sdk_runtime() -> braintrust_sdk_rust::Result<()> {
     use braintrust_sdk_rust::{configure_service, ServiceConfig, ServiceRuntime};
 
     // Test cases have independent Tokio runtimes. Give the process-wide SDK

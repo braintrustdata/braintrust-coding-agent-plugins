@@ -164,7 +164,21 @@ async fn imports_and_replays_through_the_mounted_trace_command() -> Result<()> {
         step("main", 2)["output"][0]["message"]["tool_calls"][1]["id"],
         "inspect"
     );
-    assert_eq!(step("main", 3)["input"][1]["tool_call_id"], "inspect");
+    assert_eq!(
+        step("main", 3)["input"],
+        json!([
+            {
+                "role": "assistant",
+                "content": "Reading it.",
+                "tool_calls": [
+                    {"id": "read", "type": "function", "function": {"name": "read_file", "arguments": r#"{"path":"fixture.txt"}"#}},
+                    {"id": "inspect", "type": "function", "function": {"name": "inspect_file", "arguments": r#"{"path":"fixture.txt"}"#}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "read", "content": "fixture contents"},
+            {"role": "tool", "tool_call_id": "inspect", "content": "inspection complete"}
+        ])
+    );
     assert_eq!(action("read")["output"], "fixture contents");
     assert_eq!(action("read")["created"], "2026-01-01T00:00:03Z");
     assert_eq!(action("read")["metrics"]["end"], 1767225605.0);

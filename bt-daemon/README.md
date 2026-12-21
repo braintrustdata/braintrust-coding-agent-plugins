@@ -364,7 +364,9 @@ A consolidated ATIF v2 JSONL file imports as trajectory, step, and action
 spans in project logs. Recorded timings, branch lineage, and inclusive token
 counts are preserved. The same source identities produce the same span IDs
 when retried. Dry-run validates the file and reports counts and root span IDs
-offline. Input limits are 16 MiB per line, 64 MiB per file, and 50,000 spans.
+offline. Before uploading, the importer runs the global span plugins across
+the whole file. A configuration or plugin failure stops the upload. Input
+limits are 16 MiB per line, 64 MiB per file, and 50,000 spans.
 
 ## Build and test
 
