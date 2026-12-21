@@ -12,8 +12,8 @@
 //! saved transcript records. The `_bt_` prefix is the daemon's reserved
 //! namespace, so these names cannot collide with a native Cursor hook.
 
-use crate::agents::usage::TokenMetrics;
 use crate::translate::decode::{decode, DecodeError};
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -291,7 +291,7 @@ pub(super) struct TurnUsage {
 }
 
 impl TurnUsage {
-    pub fn merge_into(&self, metrics: &mut TokenMetrics) {
+    pub fn merge_into(&self, metrics: &mut Metrics) {
         // Response and stop can carry overlapping or partial snapshots.
         metrics.prompt_tokens = self.input_tokens.or(metrics.prompt_tokens);
         metrics.completion_tokens = self.output_tokens.or(metrics.completion_tokens);

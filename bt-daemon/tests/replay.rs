@@ -1401,8 +1401,8 @@ async fn github_agentic_workflows_import_uses_the_same_source_for_both_names() {
     assert_eq!(
         root_end["metrics"],
         json!({
-            "prompt_tokens":10.0, "completion_tokens":5.0, "tokens":15.0,
-            "prompt_cached_tokens":4.0,
+            "prompt_tokens":10, "completion_tokens":5, "tokens":15,
+            "prompt_cached_tokens":4,
         })
     );
     assert_eq!(root_end["metadata"]["total_cost_usd"], 0.0);

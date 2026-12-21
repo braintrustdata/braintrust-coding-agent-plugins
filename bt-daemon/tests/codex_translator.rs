@@ -118,7 +118,7 @@ fn reduce(ops: Vec<SpanOp>) -> HashMap<String, SpanRow> {
                     e.input = r.input.clone();
                 }
                 if r.metrics.is_some() {
-                    e.metrics = r.metrics.clone();
+                    e.metrics = r.metrics;
                 }
                 if r.error.is_some() {
                     e.error = r.error.clone();
@@ -246,9 +246,9 @@ fn codex_happy_path_builds_session_turn_llm_tool_tree() {
     assert!(llm.end_ms.is_some(), "llm closed by token_count");
     assert_eq!(llm.start_ms, Some(1_767_225_602_000));
     let m = llm.metrics.as_ref().unwrap();
-    assert_eq!(m["prompt_tokens"], json!(100.0));
-    assert_eq!(m["completion_tokens"], json!(20.0));
-    assert_eq!(m["tokens"], json!(120.0));
+    assert_eq!(m.prompt_tokens, Some(100));
+    assert_eq!(m.completion_tokens, Some(20));
+    assert_eq!(m.tokens, Some(120));
     assert_eq!(
         llm.output.as_ref().unwrap()[0]["summary"][0],
         json!({ "type": "summary_text", "text": "I'll run ls" })
@@ -1503,11 +1503,8 @@ fn tool_and_llm_payloads_preserve_original_contract() {
         first.output.as_ref().unwrap()["tool_calls"][0]["function"]["arguments"],
         json!("{\"cmd\":\"cat /tmp/review/SKILL.md\",\"sandbox_permissions\":\"require_escalated\",\"justification\":\"Need access\",\"prefix_rule\":[\"cat\"]}")
     );
-    assert_eq!(first.metrics.as_ref().unwrap()["cost"], json!(0.25));
-    assert_eq!(
-        first.metrics.as_ref().unwrap()["estimated_cost"],
-        json!(0.25)
-    );
+    assert_eq!(first.metrics.as_ref().unwrap().cost, Some(0.25));
+    assert_eq!(first.metrics.as_ref().unwrap().estimated_cost, Some(0.25));
     let second_input = second.input.as_ref().unwrap().as_array().unwrap();
     assert_eq!(second_input.last().unwrap()["role"], json!("tool"));
     assert_eq!(second_input.last().unwrap()["tool_call_id"], json!("c1"));
@@ -1906,10 +1903,7 @@ fn codex_compaction_relabels_turn_and_adds_compaction_llm() {
         1,
         "encrypted compaction entry should not be exposed as a kept message"
     );
-    assert_eq!(
-        llm.metrics.as_ref().unwrap()["prompt_tokens"],
-        json!(5000.0)
-    );
+    assert_eq!(llm.metrics.as_ref().unwrap().prompt_tokens, Some(5000));
     assert!(llm.end_ms.is_some());
 }
 
@@ -3016,7 +3010,7 @@ fn codex_token_count_after_retirement_clears_the_missing_usage_note() {
     let llms = llm_rows(&rows);
     assert_eq!(llms.len(), 1, "{llms:?}");
     let llm = llms[0];
-    assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], json!(10.0));
+    assert_eq!(llm.metrics.as_ref().unwrap().prompt_tokens, Some(10));
     assert!(
         llm_metadata(llm)["usage_unavailable_reason"].is_null(),
         "{:?}",
@@ -3036,7 +3030,7 @@ fn codex_llm_opened_by_the_retirement_catch_up_is_reinserted_after_resume() {
     let llms = llm_rows(&rows);
     assert_eq!(llms.len(), 1, "{llms:?}");
     let llm = llms[0];
-    assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], json!(10.0));
+    assert_eq!(llm.metrics.as_ref().unwrap().prompt_tokens, Some(10));
     assert!(
         !llm_metadata(llm).contains_key("usage_unavailable_reason"),
         "{:?}",

@@ -216,13 +216,9 @@ fn claude_real_fixture_matches_session_turn_tool_and_token_contract() {
 
     let total = |key: &str| -> u64 {
         llms.iter()
-            .map(|row| {
-                row.metrics
-                    .as_ref()
-                    .and_then(|m| m.get(key))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            })
+            .flat_map(|row| row.metrics.iter().flat_map(|m| m.values()))
+            .filter(|(name, _)| *name == key)
+            .map(|(_, value)| value as u64)
             .sum()
     };
     assert_eq!(total("prompt_tokens"), 187_216);
@@ -1923,8 +1919,8 @@ fn claude_handbacks_continue_the_originating_human_turn_with_real_model_work() {
                 llm.output.as_ref().unwrap()["content"],
                 "The fork finished."
             );
-            assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], 10);
-            assert_eq!(llm.metrics.as_ref().unwrap()["completion_tokens"], 5);
+            assert_eq!(llm.metrics.as_ref().unwrap().prompt_tokens, Some(10));
+            assert_eq!(llm.metrics.as_ref().unwrap().completion_tokens, Some(5));
         }
     }
 }
@@ -2317,9 +2313,7 @@ fn claude_fork_inherits_parent_history_without_recounting_parent_work() {
         );
         assert_eq!(
             llms.iter()
-                .map(|row| row.metrics.as_ref().unwrap()["completion_tokens"]
-                    .as_u64()
-                    .unwrap())
+                .map(|row| row.metrics.unwrap().completion_tokens.unwrap())
                 .sum::<u64>(),
             15
         );
@@ -2740,7 +2734,7 @@ fn claude_late_model_records_keep_prompt_ownership_across_turns() {
             "{request}"
         );
         assert_eq!(llm.output.as_ref().unwrap()["content"], answer);
-        assert_eq!(llm.metrics.as_ref().unwrap()["completion_tokens"], tokens);
+        assert_eq!(json!(llm.metrics.unwrap().completion_tokens), tokens);
     }
     let first = rows.values().find(|r| r.name == "Turn 1").unwrap();
     let tool = rows
@@ -2966,7 +2960,7 @@ fn claude_finalization_drains_observed_late_response() {
         .unwrap();
     assert_eq!(llm.parent_span_ids, vec![turn.span_id.clone()]);
     assert_eq!(llm.output.as_ref().unwrap()["content"], "late answer");
-    assert_eq!(llm.metrics.as_ref().unwrap()["completion_tokens"], 7);
+    assert_eq!(llm.metrics.as_ref().unwrap().completion_tokens, Some(7));
 }
 
 #[test]
@@ -3380,16 +3374,13 @@ fn claude_preserves_reported_thinking_without_double_counting_tokens() {
     let thinking = json!([{"id":"reasoning","content":"Check the file."}]);
     assert_eq!(first.output.as_ref().unwrap()["reasoning"], thinking);
     let metrics = first.metrics.as_ref().unwrap();
-    assert_eq!(metrics["completion_reasoning_tokens"], 4);
-    assert_eq!(metrics["completion_tokens"], 10);
-    assert_eq!(metrics["tokens"], 12);
+    assert_eq!(metrics.completion_reasoning_tokens, Some(4));
+    assert_eq!(metrics.completion_tokens, Some(10));
+    assert_eq!(metrics.tokens, Some(12));
     let second = call("second");
     assert_eq!(second.input.as_ref().unwrap()[0]["reasoning"], thinking);
     assert!(second.output.as_ref().unwrap().get("reasoning").is_none());
-    assert_eq!(
-        second.metrics.as_ref().unwrap()["completion_reasoning_tokens"],
-        0
-    );
+    assert_eq!(second.metrics.unwrap().completion_reasoning_tokens, Some(0));
 }
 
 #[test]

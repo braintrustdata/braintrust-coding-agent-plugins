@@ -123,7 +123,7 @@ fn opencode_builds_turn_llm_tool_and_closes_the_session() {
         .find(|r| r.span_type == SpanType::Llm)
         .unwrap();
     assert_eq!(llm.metadata.as_ref().unwrap()["variant"], "high");
-    assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], 12);
+    assert_eq!(llm.metrics.as_ref().unwrap().prompt_tokens, Some(12));
     assert_eq!(llm.output.as_ref().unwrap()[0]["content"], "world");
     let tool = rows
         .values()
@@ -1054,7 +1054,7 @@ fn opencode_v2_reduces_native_text_session_without_session_created() {
         llm.output,
         Some(json!([{"role":"assistant","content":"world!"}]))
     );
-    assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], 3);
+    assert_eq!(llm.metrics.as_ref().unwrap().prompt_tokens, Some(3));
     assert_eq!(llm.parent_span_ids, vec![turn.span_id.clone()]);
 }
 
@@ -1917,10 +1917,8 @@ fn opencode_v2_records_reasoning_usage_timing_and_error() {
         "first second"
     );
     assert_eq!(
-        llm.metrics,
-        Some(
-            json!({"prompt_tokens":19,"completion_tokens":3,"tokens":24,"prompt_cached_tokens":5,"prompt_cache_creation_tokens":4,"reasoning_tokens":2})
-        )
+        json!(llm.metrics),
+        json!({"prompt_tokens":19,"completion_tokens":3,"tokens":24,"prompt_cached_tokens":5,"prompt_cache_creation_tokens":4,"reasoning_tokens":2})
     );
     let root = rows.values().find(|r| r.name == "OpenCode").unwrap();
     assert_eq!(root.error.as_deref(), Some("provider failure"));

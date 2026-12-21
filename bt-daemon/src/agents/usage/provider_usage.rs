@@ -1,5 +1,6 @@
-use super::{CamelCaseUsage, SnakeCaseUsage, UsageMetrics};
+use super::{CamelCaseUsage, SnakeCaseUsage};
 use crate::json::Extensions;
+use bt_daemon_core::trace::Metrics;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -38,11 +39,11 @@ impl<'de> Deserialize<'de> for ProviderUsage {
     }
 }
 impl ProviderUsage {
-    pub fn metrics(&self) -> UsageMetrics {
+    pub fn metrics(&self) -> Metrics {
         match self {
             Self::SnakeCase(usage) => usage.metrics(),
             Self::CamelCase(usage) => usage.metrics(),
-            Self::Unknown(_) => UsageMetrics::default(),
+            Self::Unknown(_) => Metrics::default(),
         }
     }
 }

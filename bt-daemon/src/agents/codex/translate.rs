@@ -1470,7 +1470,7 @@ impl CodexTranslator {
             end_ms: Some(end),
             output,
             metadata: usage_metadata,
-            metrics: metrics.map(|metrics| json!(metrics)),
+            metrics,
             ..Default::default()
         }));
         let _ = ts;

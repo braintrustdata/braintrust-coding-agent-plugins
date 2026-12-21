@@ -410,12 +410,12 @@ fn grok_transcript_builds_turn_llm_and_tool_spans_with_aggregate_usage() {
         ]))
     );
     let metrics = turn_merge.metrics.as_ref().unwrap();
-    assert_eq!(metrics["prompt_tokens"], 100);
-    assert_eq!(metrics["completion_tokens"], 20);
-    assert_eq!(metrics["prompt_cached_tokens"], 40);
-    assert_eq!(metrics["model_calls"], 2);
-    assert_eq!(metrics["cost_usd_ticks"], 12);
-    assert!(metrics.get("estimated_cost").is_none());
+    assert_eq!(metrics.prompt_tokens, Some(100));
+    assert_eq!(metrics.completion_tokens, Some(20));
+    assert_eq!(metrics.prompt_cached_tokens, Some(40));
+    assert_eq!(metrics.model_calls, Some(2));
+    assert_eq!(metrics.cost_usd_ticks, Some(12.0));
+    assert!(metrics.estimated_cost.is_none());
     assert!(!ops.iter().any(
         |op| matches!(op, SpanOp::Merge(row) if row.span_id == llms[0].span_id && row.metrics.is_some()),
     ));
@@ -570,9 +570,9 @@ fn grok_single_call_usage_and_missing_tool_start_are_recovered() {
     assert_eq!(llm.name, "grok-4.6 call 1");
     assert!(ops.iter().any(|op| {
         matches!(op, SpanOp::Merge(row) if row.span_id == llm.span_id
-            && row.metrics.as_ref().is_some_and(|metrics| metrics["tokens"] == 12
-                && metrics["cost_usd_ticks"] == 25000000
-                && metrics.get("estimated_cost").is_none()))
+            && row.metrics.as_ref().is_some_and(|metrics| metrics.tokens == Some(12)
+                && metrics.cost_usd_ticks == Some(25000000.0)
+                && metrics.estimated_cost.is_none()))
     }));
     assert!(ops.iter().any(|op| {
         matches!(op, SpanOp::Insert(row) if row.span_type == SpanType::Tool && row.metadata.as_ref().is_some_and(|metadata| metadata["missing_start"] == true))
@@ -662,7 +662,7 @@ fn grok_edge_fixture_preserves_turns_skips_malformed_records_and_marks_mismatche
     ));
     assert!(ops.iter().any(|op| {
         matches!(op, SpanOp::Merge(row) if row.span_id == first_turn_llms[1].span_id
-        && row.metrics.as_ref().is_some_and(|metrics| metrics["model_calls"] == 3)
+        && row.metrics.as_ref().is_some_and(|metrics| metrics.model_calls == Some(3))
         && row.metadata.as_ref().is_some_and(|metadata| {
             metadata["usage_scope"] == "turn"
                 && metadata["usage_attribution"] == "last_llm"
@@ -674,7 +674,7 @@ fn grok_edge_fixture_preserves_turns_skips_malformed_records_and_marks_mismatche
         .unwrap();
     assert!(ops.iter().any(|op| {
         matches!(op, SpanOp::Merge(row) if row.span_id == second_llm.span_id
-            && row.metrics.as_ref().is_some_and(|metrics| metrics["model_calls"] == 1))
+            && row.metrics.as_ref().is_some_and(|metrics| metrics.model_calls == Some(1)))
     }));
     let cancelled_merges: Vec<_> = ops
         .iter()
@@ -723,7 +723,7 @@ fn grok_partial_records_are_retried_and_complete_malformed_lines_do_not_stall() 
     assert!(second
         .iter()
         .any(|op| matches!(op, SpanOp::Insert(row) if row.span_type == SpanType::Llm)));
-    assert!(second.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.metrics.as_ref().is_some_and(|metrics| metrics["model_calls"] == 1))));
+    assert!(second.iter().any(|op| matches!(op, SpanOp::Merge(row) if row.metrics.as_ref().is_some_and(|metrics| metrics.model_calls == Some(1)))));
 }
 
 #[test]
@@ -748,7 +748,7 @@ fn grok_processes_a_complete_terminal_record_without_a_trailing_newline() {
 
     assert!(ops.iter().any(|op| {
         matches!(op, SpanOp::Merge(row)
-            if row.metrics.as_ref().is_some_and(|metrics| metrics["tokens"] == 7))
+            if row.metrics.as_ref().is_some_and(|metrics| metrics.tokens == Some(7)))
     }));
     assert!(ops.iter().any(|op| {
         matches!(op, SpanOp::Merge(row)

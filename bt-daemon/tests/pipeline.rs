@@ -2475,8 +2475,8 @@ fn assert_claude_late_response(recording: &RouteRecordingSinkFactory) {
         llm.output.as_ref().unwrap()["content"],
         "the late final answer"
     );
-    assert_eq!(llm.metrics.as_ref().unwrap()["prompt_tokens"], 13);
-    assert_eq!(llm.metrics.as_ref().unwrap()["completion_tokens"], 7);
+    assert_eq!(llm.metrics.as_ref().unwrap().prompt_tokens, Some(13));
+    assert_eq!(llm.metrics.as_ref().unwrap().completion_tokens, Some(7));
 }
 
 #[tokio::test]
@@ -3967,13 +3967,13 @@ async fn packaged_grok_hook_replays_bounded_transcripts_to_isolated_debug_routes
         })
         .expect("native session_end must deliver the final turn metrics");
     let metrics = turn_close.metrics.as_ref().unwrap();
-    assert_eq!(metrics["prompt_tokens"], 100);
-    assert_eq!(metrics["completion_tokens"], 20);
-    assert_eq!(metrics["tokens"], 120);
-    assert_eq!(metrics["prompt_cached_tokens"], 40);
-    assert_eq!(metrics["model_calls"], 2);
-    assert_eq!(metrics["cost_usd_ticks"], 12);
-    assert!(metrics.get("estimated_cost").is_none());
+    assert_eq!(metrics.prompt_tokens, Some(100));
+    assert_eq!(metrics.completion_tokens, Some(20));
+    assert_eq!(metrics.tokens, Some(120));
+    assert_eq!(metrics.prompt_cached_tokens, Some(40));
+    assert_eq!(metrics.model_calls, Some(2));
+    assert_eq!(metrics.cost_usd_ticks, Some(12.0));
+    assert!(metrics.estimated_cost.is_none());
     let children: Vec<_> = unique_rows
         .iter()
         .filter(|row| row["span_type"] == "llm" || row["span_type"] == "tool")
