@@ -28,8 +28,4 @@ impl Reference {
     pub fn captured_prefix(&self) -> Option<(&str, u64)> {
         Some((self.mirror.as_deref()?, self.through?))
     }
-
-    pub fn matches_path(&self, path: &str) -> bool {
-        self.path.as_deref() == Some(path)
-    }
 }

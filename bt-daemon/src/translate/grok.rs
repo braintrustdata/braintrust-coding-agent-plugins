@@ -336,9 +336,7 @@ struct PendingWork {
 #[derive(Serialize, Deserialize)]
 struct GrokTranslator {
     session_id: String,
-    session_span_id: String,
     root_span_id: String,
-    session_parent_span_ids: Vec<String>,
     root_open: bool,
     root_closed: bool,
     root_generation: u32,
@@ -378,9 +376,7 @@ impl GrokTranslator {
         let root = ids::span_id(session_id, "session");
         Self {
             session_id: session_id.to_string(),
-            session_span_id: root.clone(),
             root_span_id: root,
-            session_parent_span_ids: Vec::new(),
             root_open: false,
             root_closed: false,
             root_generation: 0,
@@ -433,9 +429,8 @@ impl GrokTranslator {
             self.root_open = true;
             self.root_generation = self.root_generation.saturating_add(1);
             ops.push(SpanOp::Merge(SpanRow {
-                span_id: self.session_span_id.clone(),
+                span_id: self.root_span_id.clone(),
                 root_span_id: self.root_span_id.clone(),
-                parent_span_ids: self.session_parent_span_ids.clone(),
                 end_ms: Some(ts_ms),
                 metadata: Some(json!({
                     "resumed": true,
@@ -446,8 +441,6 @@ impl GrokTranslator {
             }));
             return;
         }
-        self.root_span_id = self.session_span_id.clone();
-        self.session_parent_span_ids.clear();
         self.root_open = true;
 
         let mut metadata = serde_json::Map::new();
@@ -473,9 +466,8 @@ impl GrokTranslator {
             metadata.insert("plugin_version".into(), json!(version));
         }
         ops.push(SpanOp::Insert(SpanRow {
-            span_id: self.session_span_id.clone(),
+            span_id: self.root_span_id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: self.session_parent_span_ids.clone(),
             name: name.into(),
             span_type: SpanType::Task,
             start_ms: Some(ts_ms),
@@ -499,16 +491,15 @@ impl GrokTranslator {
         }
         self.session_name = Some(title.clone());
         ops.push(SpanOp::Merge(SpanRow {
-            span_id: self.session_span_id.clone(),
+            span_id: self.root_span_id.clone(),
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: self.session_parent_span_ids.clone(),
             name: title.clone(),
             ..Default::default()
         }));
     }
 
     fn sync_user_input(&mut self, ops: &mut Vec<SpanOp>) {
-        let session_span_id = self.session_span_id.clone();
+        let session_span_id = self.root_span_id.clone();
         let Some(turn) = self.current_turn.as_mut() else {
             return;
         };
@@ -649,7 +640,7 @@ impl GrokTranslator {
                 ops.push(SpanOp::Insert(SpanRow {
                     span_id: span_id.clone(),
                     root_span_id: self.root_span_id.clone(),
-                    parent_span_ids: vec![self.session_span_id.clone()],
+                    parent_span_ids: vec![self.root_span_id.clone()],
                     name: format!("Turn {}", self.turn_seq),
                     span_type: SpanType::Task,
                     is_turn: true,
@@ -1211,7 +1202,7 @@ impl GrokTranslator {
         ops.push(SpanOp::Merge(SpanRow {
             span_id: turn.span_id,
             root_span_id: self.root_span_id.clone(),
-            parent_span_ids: vec![self.session_span_id.clone()],
+            parent_span_ids: vec![self.root_span_id.clone()],
             end_ms: Some(end_ms),
             output: Some(turn.assistant_output.into_value()),
             metadata: Some(Value::Object(metadata)),
@@ -1388,9 +1379,8 @@ impl GrokTranslator {
                     self.root_open = false;
                     self.root_closed = true;
                     ops.push(SpanOp::Merge(SpanRow {
-                        span_id: self.session_span_id.clone(),
+                        span_id: self.root_span_id.clone(),
                         root_span_id: self.root_span_id.clone(),
-                        parent_span_ids: self.session_parent_span_ids.clone(),
                         end_ms: Some(terminal_ms),
                         late_merge_key: Some(format!("session:terminal:{}", self.root_generation)),
                         ..Default::default()
@@ -1481,9 +1471,8 @@ impl AgentTranslator for GrokTranslator {
             self.root_open = false;
             self.root_closed = true;
             ops.push(SpanOp::Merge(SpanRow {
-                span_id: self.session_span_id.clone(),
+                span_id: self.root_span_id.clone(),
                 root_span_id: self.root_span_id.clone(),
-                parent_span_ids: self.session_parent_span_ids.clone(),
                 end_ms: Some(self.last_ts_ms),
                 late_merge_key: Some(format!("session:finalize:{}", self.root_generation)),
                 ..Default::default()

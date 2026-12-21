@@ -68,7 +68,6 @@ fn opencode_builds_turn_llm_tool_and_closes_the_session() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = vec![
         event(
@@ -141,7 +140,6 @@ fn late_tool_attachment(mime: &str) -> SpanRow {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         event(
@@ -217,7 +215,6 @@ fn opencode_idle_updates_a_resumable_session_root() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = vec![
         event(
@@ -297,7 +294,6 @@ fn opencode_compaction_replaces_old_prefix_and_preserves_native_tail() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = vec![
         event(
@@ -422,23 +418,21 @@ fn opencode_child_sessions_share_the_parent_trace_root() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: Some(
-            SessionRoute {
-                tags: ["nested".into()].into_iter().collect(),
-                additional_metadata: Some(
-                    json!({"team":"pipeline", "source":"override", "_bt_private":true}),
-                ),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
+    let config = SessionRoute {
+        tags: ["nested".into()].into_iter().collect(),
+        additional_metadata: Some(
+            json!({"team":"pipeline", "source":"override", "_bt_private":true}),
+        ),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
     let mut ops = translator
         .handle(
             &event(
@@ -463,6 +457,7 @@ fn opencode_child_sessions_share_the_parent_trace_root() {
             )
             .unwrap(),
     );
+    bt_daemon::apply_route("opencode", &config, &mut ops);
     assert!(assert_turn_lineage(&ops, |row| row.name.starts_with("Turn ")) >= 2);
     let roots: Vec<_> = ops
         .iter()
@@ -500,22 +495,20 @@ fn opencode_additional_metadata_reaches_roots_without_overriding_session_fields(
     components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: Some(
-            SessionRoute {
-                destination: Some(TraceDestination::ParentSpan { components }),
-                additional_metadata: Some(json!({"team": "platform", "source": "custom"})),
-                tags: ["ci".into(), "docs".into()].into_iter().collect(),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
+    let config = SessionRoute {
+        destination: Some(TraceDestination::ParentSpan { components }),
+        additional_metadata: Some(json!({"team": "platform", "source": "custom"})),
+        tags: ["ci".into(), "docs".into()].into_iter().collect(),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
     let mut ops = translator
         .handle(
             &event(
@@ -538,6 +531,7 @@ fn opencode_additional_metadata_reaches_roots_without_overriding_session_fields(
             )
             .unwrap(),
     );
+    bt_daemon::apply_route("opencode", &config, &mut ops);
     let inserted_root = ops
         .iter()
         .find_map(|op| match op {
@@ -569,7 +563,6 @@ fn opencode_checkpoint_preserves_session_state_for_later_turns() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     translator
         .handle(
@@ -609,7 +602,6 @@ fn opencode_finalization_closes_a_missing_tool_completion() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for envelope in [
@@ -637,7 +629,6 @@ fn opencode_distinguishes_denied_tools_from_failed_executions() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         event(
@@ -720,7 +711,6 @@ fn opencode_permission_dtos_accept_wrapped_request_and_info_reply() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for envelope in [
@@ -766,7 +756,6 @@ fn opencode_ignores_unknown_fields_at_typed_reducer_boundaries() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for envelope in [
@@ -814,7 +803,6 @@ fn opencode_ignores_malformed_typed_events_without_failing_the_session() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     translator
         .handle(
@@ -870,7 +858,6 @@ fn opencode_accepts_flattened_tool_hook_payloads() {
     let mut translator = registry.create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for envelope in [
@@ -919,20 +906,18 @@ fn opencode_idle_root_merge_keeps_external_parent() {
     components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: Some(
-            SessionRoute {
-                destination: Some(TraceDestination::ParentSpan { components }),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
+    let config = SessionRoute {
+        destination: Some(TraceDestination::ParentSpan { components }),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
     let mut ops = translator
         .handle(
             &event(
@@ -965,6 +950,7 @@ fn opencode_idle_root_merge_keeps_external_parent() {
             .unwrap(),
     );
 
+    bt_daemon::apply_route("opencode", &config, &mut ops);
     let root_span_id = ops
         .iter()
         .find_map(|op| match op {
@@ -993,7 +979,6 @@ fn opencode_v2_reduces_native_text_session_without_session_created() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     // Shapes observed from OpenCode 2.2.5 with a local mock model.
     let events = [
@@ -1078,7 +1063,6 @@ fn opencode_v2_emits_tool_span_from_native_events() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         (
@@ -1134,7 +1118,6 @@ fn opencode_v2_preserves_attached_images_in_turn_and_model_input() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         (
@@ -1187,7 +1170,6 @@ fn opencode_v2_resume_keeps_the_first_native_event_after_synthetic_start() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for (i, name, data) in [
@@ -1245,7 +1227,6 @@ fn opencode_v2_compaction_preserves_native_model_context_after_resume() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         (
@@ -1345,7 +1326,6 @@ fn opencode_v2_distinguishes_denied_and_failed_tools() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         (
@@ -1437,7 +1417,6 @@ fn opencode_v2_compaction_keeps_native_tail_without_context_hook() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         (
@@ -1530,7 +1509,6 @@ fn opencode_v2_permission_denied_before_tool_call_creates_one_tool_span() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         (
@@ -1589,7 +1567,6 @@ fn opencode_v2_preserves_provider_defined_context_and_tool_content() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         (
@@ -1669,7 +1646,6 @@ fn opencode_v2_native_compaction_window_is_scoped_to_its_model() {
         let mut translator = Registry::default_agents().create("opencode", "root-session");
         let ctx = SessionCtx {
             session_id: "root-session".into(),
-            config: None,
         };
         let mut compact =
             json!({"sessionID":"s","text":"","model":{"id":"same","providerID":"test"}});
@@ -1742,7 +1718,6 @@ fn opencode_v2_preserves_opaque_provider_compaction_output() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let native =
         json!([{"role":"assistant","content":null,"provider_specific":{"continuation":"opaque"}}]);
@@ -1797,7 +1772,6 @@ fn opencode_v2_checkpoint_resume_and_finalize_preserve_session_and_close_missing
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for e in [
@@ -1884,7 +1858,6 @@ fn opencode_v2_records_reasoning_usage_timing_and_error() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         v2_event(
@@ -1958,7 +1931,6 @@ fn opencode_v2_ignores_malformed_unknown_cancelled_and_replayed_events() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     for e in [
         v2_event(
@@ -2015,24 +1987,22 @@ fn opencode_v2_routes_resumed_nested_sessions_under_external_parent() {
     components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: Some(
-            SessionRoute {
-                destination: Some(TraceDestination::ParentSpan { components }),
-                additional_metadata: Some(
-                    json!({"team":"pipeline","source":"override","_bt_private":true}),
-                ),
-                tags: ["nested".into()].into_iter().collect(),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
+    let config = SessionRoute {
+        destination: Some(TraceDestination::ParentSpan { components }),
+        additional_metadata: Some(
+            json!({"team":"pipeline","source":"override","_bt_private":true}),
+        ),
+        tags: ["nested".into()].into_iter().collect(),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
     let events = [
         v2_event("session.created", 1, json!({"sessionID":"parent"})),
         v2_event(
@@ -2071,10 +2041,11 @@ fn opencode_v2_routes_resumed_nested_sessions_under_external_parent() {
             json!({"sessionID":"parent","inboxID":"j"}),
         ),
     ];
-    let ops = events
+    let mut ops = events
         .iter()
         .flat_map(|e| translator.handle(e, &ctx).unwrap())
         .collect::<Vec<_>>();
+    bt_daemon::apply_route("opencode", &config, &mut ops);
     assert_merges_preserve_insert_identity(&ops);
     let root_insert = ops
         .iter()
@@ -2117,7 +2088,6 @@ fn opencode_v2_reused_tool_call_ids_are_scoped_to_the_assistant_step() {
     let mut t = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         v2_event(
@@ -2186,7 +2156,6 @@ fn opencode_v2_reuses_session_state_after_failure_interruption_and_child_success
         let mut t = Registry::default_agents().create("opencode", "root-session");
         let ctx = SessionCtx {
             session_id: "root-session".into(),
-            config: None,
         };
         let events = [
             v2_event(
@@ -2259,7 +2228,6 @@ fn opencode_v2_preserves_tool_text_and_model_metadata() {
     let mut t = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         v2_event(
@@ -2318,7 +2286,6 @@ fn opencode_v2_repeated_native_compaction_uses_replacement_window_as_input() {
     let mut t = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         v2_event(
@@ -2381,7 +2348,6 @@ fn opencode_v2_permission_denial_is_scoped_to_the_assistant_step() {
     let mut t = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         v2_event(
@@ -2456,7 +2422,6 @@ fn opencode_v2_top_level_resume_after_interruption_keeps_turn_numbers() {
     let mut t = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let events = [
         v2_event(
@@ -2505,7 +2470,6 @@ fn opencode_v2_interrupted_denial_does_not_suppress_later_tool_calls() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let turn = |inbox: &str| {
         [
@@ -2578,7 +2542,6 @@ fn opencode_marks_only_requested_skill_loads_explicit() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let prompt = "/skills:review then follow docs/.agents/skills/docs-gap/SKILL.md";
     let mut events = vec![event(
@@ -2638,7 +2601,6 @@ fn opencode_v2_marks_prompt_skills_explicit() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let mut events = vec![
         (
@@ -2735,7 +2697,6 @@ fn opencode_session_titles_rename_session_spans_and_the_last_title_wins() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let updated = |ts, info: serde_json::Value| {
         event(
@@ -2822,7 +2783,6 @@ fn opencode_v2_session_renames_rename_session_spans_and_the_last_title_wins() {
     let mut translator = Registry::default_agents().create("opencode", "root-session");
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let renamed = |ts, session: &str, title: &str| {
         v2_event(
@@ -2889,7 +2849,6 @@ fn opencode_session_names_survive_translator_state_restore() {
     let registry = Registry::default_agents();
     let ctx = SessionCtx {
         session_id: "root-session".into(),
-        config: None,
     };
     let rename = |ts, title: &str| {
         v2_event(

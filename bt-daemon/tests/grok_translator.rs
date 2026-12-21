@@ -61,7 +61,6 @@ fn envelope(updates_through: u64, events_through: u64) -> Envelope {
 fn ctx() -> SessionCtx {
     SessionCtx {
         session_id: "grok-session".into(),
-        config: None,
     }
 }
 fn expected_username() -> String {
@@ -1305,20 +1304,18 @@ fn grok_attached_session_merges_keep_the_external_parent() {
     components.root_span_id = Some("external-root".parse().unwrap());
     let attached = SessionCtx {
         session_id: "grok-session".into(),
-        config: Some(
-            SessionRoute {
-                destination: Some(TraceDestination::ParentSpan { components }),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
+    let attached_config = SessionRoute {
+        destination: Some(TraceDestination::ParentSpan { components }),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
 
     let temp = tempfile::tempdir().unwrap();
     let updates_path = temp.path().join("updates.jsonl");
@@ -1342,6 +1339,7 @@ fn grok_attached_session_merges_keep_the_external_parent() {
     let mut ops = translator.handle(&end, &attached).unwrap();
     ops.extend(translator.finalize(&attached).unwrap());
 
+    bt_daemon::apply_route("grok", &attached_config, &mut ops);
     let root = ops
         .iter()
         .find_map(|op| match op {

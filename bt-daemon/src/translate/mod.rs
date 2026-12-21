@@ -45,7 +45,7 @@ pub use turn_lineage::TURN_SPAN_ID_KEY;
 use debug::DebugTranslatorFactory;
 
 use crate::agents::{registrar, Agent};
-use crate::wire::{Envelope, SessionConfig};
+use crate::wire::Envelope;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -197,11 +197,10 @@ impl SpanOp {
 
 /// Cross-cutting per-session context handed to the translator on each call.
 /// The translator's own state lives in the translator instance; this carries
-/// only what the dispatcher owns.
+/// only what the dispatcher owns. Route settings never reach translators:
+/// route preparation applies them to the canonical output.
 pub struct SessionCtx {
     pub session_id: String,
-    /// Latest config seen for this session (auth, project, span-attach ids).
-    pub config: Option<SessionConfig>,
 }
 
 /// A translator's durable continuation: what it still needs from consumed
@@ -276,12 +275,6 @@ pub trait AgentTranslator: Send + TranslatorState {
     ) -> anyhow::Result<Vec<SpanOp>> {
         self.finalize(ctx)
     }
-
-    /// Backward-compatible terminal flush used by transcript import callers.
-    /// Live delivery barriers use [`Self::checkpoint`] instead.
-    fn flush(&mut self, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
-        self.finalize(ctx)
-    }
 }
 
 /// Builds translator instances for an agent's hook source. Each agent type
@@ -343,21 +336,6 @@ impl Registry {
         self.factories.contains_key(canonical).then_some(canonical)
     }
 
-    pub fn create_checked(
-        &self,
-        source: &str,
-        session_id: &str,
-    ) -> anyhow::Result<Box<dyn AgentTranslator>> {
-        let canonical = self
-            .canonical_source(source)
-            .ok_or_else(|| anyhow::anyhow!("unsupported coding-agent source {source:?}"))?;
-        let namespace = crate::ids::session_namespace(canonical, session_id);
-        let translator = self.create_checked_with_session_namespace(canonical, &namespace)?;
-        Ok(Box::new(
-            crate::pipeline::prepare::ConfiguredTranslator::new(translator, canonical),
-        ))
-    }
-
     pub(crate) fn create_checked_with_session_namespace(
         &self,
         source: &str,
@@ -375,12 +353,72 @@ impl Registry {
         )))
     }
 
-    /// Create a known translator. Production ingress uses
-    /// [`Self::create_checked`] and returns an RPC error for unsupported
-    /// sources; this convenience remains for focused tests.
+    /// Create the canonical translator for a known source and native session,
+    /// as the daemon does. Route settings are applied later by route
+    /// preparation, never by the translator. Panics for an unknown source.
     pub fn create(&self, source: &str, session_id: &str) -> Box<dyn AgentTranslator> {
-        self.create_checked(source, session_id)
-            .unwrap_or_else(|error| panic!("{error}"))
+        let canonical = self
+            .canonical_source(source)
+            .unwrap_or_else(|| panic!("unsupported coding-agent source {source:?}"));
+        let namespace = crate::ids::session_namespace(canonical, session_id);
+        let inner = self
+            .create_checked_with_session_namespace(canonical, &namespace)
+            .unwrap_or_else(|error| panic!("{error}"));
+        Box::new(Materialized(inner))
+    }
+}
+
+/// The public translator API returns rows with their model inputs expanded.
+/// The daemon keeps shared message histories until delivery instead.
+struct Materialized(Box<dyn AgentTranslator>);
+
+impl Materialized {
+    fn expand(mut ops: Vec<SpanOp>) -> Vec<SpanOp> {
+        for op in &mut ops {
+            op.row_mut().expand_input();
+        }
+        ops
+    }
+}
+
+impl TranslatorState for Materialized {
+    fn save_state(&self) -> anyhow::Result<Box<RawValue>> {
+        self.0.save_state()
+    }
+    fn restore_state(&mut self, state: &RawValue) -> anyhow::Result<()> {
+        self.0.restore_state(state)
+    }
+}
+
+impl AgentTranslator for Materialized {
+    fn handle(&mut self, event: &Envelope, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
+        self.0.handle(event, ctx).map(Self::expand)
+    }
+    fn drain_pending(&mut self, ctx: &SessionCtx) -> anyhow::Result<Option<Vec<SpanOp>>> {
+        Ok(self.0.drain_pending(ctx)?.map(Self::expand))
+    }
+    fn checkpoint(&mut self, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
+        self.0.checkpoint(ctx).map(Self::expand)
+    }
+    fn finalize(&mut self, ctx: &SessionCtx) -> anyhow::Result<Vec<SpanOp>> {
+        self.0.finalize(ctx).map(Self::expand)
+    }
+    fn prepare_retirement(&mut self) {
+        self.0.prepare_retirement();
+    }
+    fn checkpoint_at(
+        &mut self,
+        ctx: &SessionCtx,
+        bounds: &HashMap<String, u64>,
+    ) -> anyhow::Result<Vec<SpanOp>> {
+        self.0.checkpoint_at(ctx, bounds).map(Self::expand)
+    }
+    fn finalize_at(
+        &mut self,
+        ctx: &SessionCtx,
+        bounds: &HashMap<String, u64>,
+    ) -> anyhow::Result<Vec<SpanOp>> {
+        self.0.finalize_at(ctx, bounds).map(Self::expand)
     }
 }
 

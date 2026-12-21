@@ -80,7 +80,6 @@ fn pi_records_the_running_host_identity() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let mut start = event("session_start", 1, json!({"reason":"new"}));
     start.source_version = Some("18.12.6".into());
@@ -106,7 +105,6 @@ fn pi_captures_custom_trigger_input_and_keeps_following_spans_in_its_turn() {
     let mut translator = Registry::default_agents().create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let events = [
         event(
@@ -156,7 +154,6 @@ fn pi_attributes_a_resolved_skill_command_to_its_turn() {
     let mut translator = Registry::default_agents().create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let expanded = "<skill name=\"review\" location=\"/repo/skills/review/SKILL.md\">\nInstructions\n</skill>\n\nInspect";
     let events = [
@@ -195,7 +192,6 @@ fn pi_preserves_prompt_images_and_native_context_and_tool_images() {
     let mut translator = Registry::default_agents().create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let images = json!([
         {"type":"image","data":"cG5n","mimeType":"image/png"},
@@ -289,7 +285,6 @@ fn pi_handles_image_only_prompts_and_absent_images() {
         let mut translator = Registry::default_agents().create("pi", "pi-session");
         let ctx = SessionCtx {
             session_id: "pi-session".into(),
-            config: None,
         };
         let ops = translator
             .handle(&event("before_agent_start", 1, native.clone()), &ctx)
@@ -312,7 +307,6 @@ fn pi_builds_turn_llm_tool_compaction_and_shutdown_spans() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let events = vec![
         event("session_start", 1, json!({"reason":"new"})),
@@ -554,22 +548,20 @@ fn pi_additional_metadata_reaches_roots_without_overriding_session_fields() {
     components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: Some(
-            SessionRoute {
-                destination: Some(TraceDestination::ParentSpan { components }),
-                additional_metadata: Some(json!({"team": "platform", "source": "custom"})),
-                tags: ["ci".into(), "docs".into()].into_iter().collect(),
-                ..SessionRoute::default()
-            }
-            .with_auth(BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            }),
-        ),
     };
+    let config = SessionRoute {
+        destination: Some(TraceDestination::ParentSpan { components }),
+        additional_metadata: Some(json!({"team": "platform", "source": "custom"})),
+        tags: ["ci".into(), "docs".into()].into_iter().collect(),
+        ..SessionRoute::default()
+    }
+    .with_auth(BackendAuth {
+        token: "test".into(),
+        api_url: None,
+        app_url: None,
+        org_name: None,
+        org_id: None,
+    });
     let mut start_event = event("session_start", 1, json!({"reason":"new"}));
     start_event.payload["trace_settings"] = json!({
         "additional_metadata": {"team": "payload"},
@@ -585,6 +577,7 @@ fn pi_additional_metadata_reaches_roots_without_overriding_session_fields() {
             )
             .unwrap(),
     );
+    bt_daemon::apply_route("pi", &config, &mut ops);
     let inserted_root = ops
         .iter()
         .find_map(|op| match op {
@@ -608,157 +601,11 @@ fn pi_additional_metadata_reaches_roots_without_overriding_session_fields() {
 }
 
 #[test]
-fn pi_adopts_a_legacy_root_and_continues_its_turn_sequence() {
-    let registry = Registry::default_agents();
-    let mut translator = registry.create("pi", "daemon-session");
-    let ctx = SessionCtx {
-        session_id: "daemon-session".into(),
-        config: None,
-    };
-    let mut start = event("session_start", 1, json!({"reason":"resume"}));
-    start.payload["legacy_resume"] = json!({
-        "span":"legacy-root",
-        "trace":"legacy-trace-root",
-        "parent":"upstream-parent",
-        "turns":3,
-        "tools":7,
-    });
-
-    let mut ops = translator.handle(&start, &ctx).unwrap();
-    assert!(
-        ops.is_empty(),
-        "the existing legacy root must not be reinserted"
-    );
-    ops.extend(
-        translator
-            .handle(
-                &event("before_agent_start", 2, json!({"prompt":"continue"})),
-                &ctx,
-            )
-            .unwrap(),
-    );
-    ops.extend(
-        translator
-            .handle(&event("agent_end", 3, json!({"messages":[]})), &ctx)
-            .unwrap(),
-    );
-    ops.extend(
-        translator
-            .handle(
-                &event("session_shutdown", 4, json!({"reason":"quit"})),
-                &ctx,
-            )
-            .unwrap(),
-    );
-
-    let turn = ops
-        .iter()
-        .find_map(|op| match op {
-            SpanOp::Insert(row) if row.name == "Turn 4" => Some(row),
-            _ => None,
-        })
-        .expect("first daemon turn continues the legacy sequence");
-    assert_eq!(turn.root_span_id, "legacy-trace-root");
-    assert_eq!(turn.parent_span_ids, ["legacy-root"]);
-    assert!(ops
-        .iter()
-        .all(|op| !matches!(op, SpanOp::Insert(row) if row.name == "Pi")));
-
-    let root = ops
-        .iter()
-        .find_map(|op| match op {
-            SpanOp::Merge(row) if row.span_id == "legacy-root" => Some(row),
-            _ => None,
-        })
-        .expect("shutdown updates the adopted root");
-    assert_eq!(root.root_span_id, "legacy-trace-root");
-    assert_eq!(root.parent_span_ids, ["upstream-parent"]);
-    assert_eq!(root.metadata.as_ref().unwrap()["total_turns"], 4);
-    assert_eq!(root.metadata.as_ref().unwrap()["total_tool_calls"], 7);
-}
-
-#[test]
-fn pi_does_not_reapply_legacy_counters_when_a_migrated_session_reopens() {
-    let registry = Registry::default_agents();
-    let mut translator = registry.create("pi", "daemon-session");
-    let ctx = SessionCtx {
-        session_id: "daemon-session".into(),
-        config: None,
-    };
-    let mut legacy_start = event("session_start", 1, json!({"reason":"resume"}));
-    legacy_start.payload["legacy_resume"] = json!({
-        "span":"legacy-root",
-        "trace":"legacy-trace-root",
-        "turns":3,
-        "tools":7,
-    });
-
-    translator.handle(&legacy_start, &ctx).unwrap();
-    translator
-        .handle(
-            &event(
-                "before_agent_start",
-                2,
-                json!({"prompt":"first daemon turn"}),
-            ),
-            &ctx,
-        )
-        .unwrap();
-    translator
-        .handle(
-            &event("session_shutdown", 3, json!({"reason":"quit"})),
-            &ctx,
-        )
-        .unwrap();
-
-    let mut reopened = event("session_start", 4, json!({"reason":"resume"}));
-    reopened.payload["legacy_resume"] = legacy_start.payload["legacy_resume"].clone();
-    let mut ops = translator.handle(&reopened, &ctx).unwrap();
-    ops.extend(
-        translator
-            .handle(
-                &event(
-                    "before_agent_start",
-                    5,
-                    json!({"prompt":"second daemon turn"}),
-                ),
-                &ctx,
-            )
-            .unwrap(),
-    );
-    ops.extend(
-        translator
-            .handle(
-                &event("session_shutdown", 6, json!({"reason":"quit"})),
-                &ctx,
-            )
-            .unwrap(),
-    );
-
-    assert!(ops
-        .iter()
-        .any(|op| matches!(op, SpanOp::Insert(row) if row.name == "Turn 5")));
-    assert!(ops
-        .iter()
-        .all(|op| !matches!(op, SpanOp::Insert(row) if row.name == "Turn 4")));
-    let root = ops
-        .iter()
-        .find_map(|op| match op {
-            SpanOp::Merge(row) if row.span_id == "legacy-root" => Some(row),
-            _ => None,
-        })
-        .expect("reopened session updates the adopted root");
-    assert_eq!(root.metadata.as_ref().unwrap()["total_turns"], 5);
-    assert_eq!(root.metadata.as_ref().unwrap()["total_tool_calls"], 7);
-}
-
-#[test]
 fn pi_checkpoint_preserves_the_open_session_and_turn() {
     let registry = Registry::default_agents();
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     translator
         .handle(&event("session_start", 1, json!({"reason":"new"})), &ctx)
@@ -793,7 +640,6 @@ fn pi_finalization_closes_missing_llm_and_tool_events() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     for envelope in [
         event("before_agent_start", 1, json!({"prompt":"work"})),
@@ -838,7 +684,6 @@ fn pi_ignores_unknown_native_fields_at_typed_event_boundaries() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     for envelope in [
@@ -881,7 +726,6 @@ fn pi_ignores_malformed_typed_events_without_failing_the_session() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     translator
         .handle(
@@ -919,7 +763,6 @@ fn pi_tool_errors_keep_the_native_failure_cause() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     // Pi reports every thrown tool error as `{content:[{type:"text",text}],details:{}}`,
     // and bash appends its terminal status after the captured command output.
@@ -1027,7 +870,6 @@ fn pi_nests_tool_calls_made_by_other_tools() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     // Pi 1.0 codemode runs `tools.<name>()` through `ctx.executeTool()`. Each
@@ -1089,7 +931,6 @@ fn pi_llm_spans_record_the_physical_dispatch_of_a_virtual_model() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let context = |ts, model: serde_json::Value| {
         let mut envelope = event("context", ts, json!({"messages":[]}));
@@ -1145,7 +986,6 @@ fn pi_llm_metadata_selects_request_configuration_across_provider_payloads() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let schema = json!({"type":"object","properties":{"path":{"type":"string"}}});
     let payloads = [
@@ -1248,7 +1088,6 @@ fn pi_turn_and_root_carry_last_assistant_output() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let events = vec![
         event("session_start", 1, json!({"reason":"new"})),
@@ -1308,7 +1147,6 @@ fn pi_errored_message_is_not_a_turn_or_root_outcome() {
     let mut translator = registry.create("pi", "pi-session");
     let ctx = SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     };
     let events = vec![
         event("session_start", 1, json!({"reason":"new"})),
@@ -1350,7 +1188,6 @@ const INTERRUPTED: &str = "Interrupted before completion";
 fn pi_ctx() -> SessionCtx {
     SessionCtx {
         session_id: "pi-session".into(),
-        config: None,
     }
 }
 
@@ -1742,35 +1579,4 @@ fn pi_default_root_name_includes_the_native_session_id() {
         })
         .collect();
     assert_eq!(names, ["Again", default.as_str()]);
-}
-
-#[test]
-fn pi_adopted_legacy_root_restores_the_session_id_default_when_cleared() {
-    let native = "01a25705-081e-776c-a5d6-681f7860b0d4";
-    let registry = Registry::default_agents();
-    let mut translator = registry.create("pi", "daemon-session");
-    let mut start = event("session_start", 1, json!({"reason":"resume"}));
-    start.payload["native_session_id"] = json!(native);
-    start.payload["legacy_resume"] = json!({
-        "span":"legacy-root",
-        "trace":"legacy-trace-root",
-        "turns":3,
-        "tools":7,
-    });
-    let mut ops = Vec::new();
-    feed(
-        &mut translator,
-        vec![start, renamed(2, Some("Named")), renamed(3, None)],
-        &mut ops,
-    );
-    let names: Vec<_> = ops
-        .iter()
-        .filter_map(|op| match op {
-            SpanOp::Merge(row) if row.span_id == "legacy-root" && !row.name.is_empty() => {
-                Some(row.name.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(names, ["Named".to_string(), format!("Pi: {native}")]);
 }

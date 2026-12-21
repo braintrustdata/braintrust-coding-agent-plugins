@@ -174,7 +174,6 @@ fn codex_happy_path_builds_session_turn_llm_tool_tree() {
     let mut tr = reg.create("codex", "sess-1");
     let ctx = SessionCtx {
         session_id: "sess-1".into(),
-        config: None,
     };
 
     let mut ops = Vec::new();
@@ -196,7 +195,7 @@ fn codex_happy_path_builds_session_turn_llm_tool_tree() {
         tr.handle(&envelope("sess-1", "Stop", tpath, json!({})), &ctx)
             .unwrap(),
     );
-    ops.extend(tr.flush(&ctx).unwrap());
+    ops.extend(tr.finalize(&ctx).unwrap());
 
     assert_merges_preserve_insert_identity(&ops);
     let rows = reduce(ops);
@@ -303,7 +302,6 @@ fn interrupt_hook_closes_aborted_work_without_a_later_hook_or_flush() {
     let mut translator = Registry::default_agents().create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let mut ops = translator
         .handle(&envelope("s", "SessionStart", path, json!({})), &ctx)
@@ -374,12 +372,11 @@ fn codex_turn_aborted_closes_open_work_as_interrupted() {
     let mut translator = Registry::default_agents().create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let mut ops = translator
         .handle(&envelope("s", "SessionStart", path, json!({})), &ctx)
         .unwrap();
-    ops.extend(translator.flush(&ctx).unwrap());
+    ops.extend(translator.finalize(&ctx).unwrap());
     assert_merges_preserve_insert_identity(&ops);
     let rows = reduce(ops);
     let turn = find(&rows, SpanType::Task, "turn: t1");
@@ -650,7 +647,6 @@ fn replay_codex_request_records(records: Vec<(&str, Value)>) -> HashMap<String, 
     let mut translator = Registry::default_agents().create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let ops = translator
         .handle(
@@ -682,7 +678,6 @@ fn codex_root_preserves_canonical_source_across_lifecycle_events() {
         let mut translator = registry.create("codex", &session_id);
         let ctx = SessionCtx {
             session_id: session_id.clone(),
-            config: None,
         };
         let mut ops = translator
             .handle(
@@ -754,7 +749,6 @@ fn codex_trailing_injected_user_row_does_not_replace_hook_prompt() {
     let mut translator = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -803,7 +797,6 @@ fn codex_native_prompt_ignores_surrounding_injected_user_rows() {
     let mut translator = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -830,7 +823,6 @@ fn codex_incremental_reads_advance_offset() {
     let mut tr = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
 
     let mut f = std::fs::File::create(&transcript).unwrap();
@@ -905,7 +897,6 @@ fn codex_large_catch_up_emits_bounded_batches() {
     let mut translator = reg.create("codex", "large");
     let ctx = SessionCtx {
         session_id: "large".into(),
-        config: None,
     };
     let mut next = Some(
         translator
@@ -967,7 +958,6 @@ fn codex_import_checkpoints_preserve_native_turn_boundaries() {
     let mut translator = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let first = translator
         .handle(
@@ -1023,7 +1013,6 @@ fn codex_stop_closes_turn_before_late_task_complete() {
     let mut tr = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let mut stop = envelope(
         "s",
@@ -1033,7 +1022,7 @@ fn codex_stop_closes_turn_before_late_task_complete() {
     );
     stop.ts_ms = 1_767_225_604_000;
     let mut ops = tr.handle(&stop, &ctx).unwrap();
-    ops.extend(tr.flush(&ctx).unwrap());
+    ops.extend(tr.finalize(&ctx).unwrap());
     let rows = reduce(ops);
 
     let turn = find(&rows, SpanType::Task, "turn: t1");
@@ -1064,7 +1053,6 @@ fn codex_stop_preserves_reply_when_end_precedes_start() {
     let mut translator = Registry::default_agents().create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(translator.handle(&stop, &ctx).unwrap());
     let turn = find(&rows, SpanType::Task, "turn: t1");
@@ -1097,7 +1085,6 @@ fn codex_finalize_omits_end_for_turn_started_after_last_reply() {
     let mut translator = Registry::default_agents().create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let start = envelope("s", "SessionStart", transcript.to_str().unwrap(), json!({}));
     let mut ops = translator.handle(&start, &ctx).unwrap();
@@ -1133,7 +1120,6 @@ fn codex_later_stop_extends_session_root_through_resumed_turn() {
     let mut translator = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let mut ops = translator
         .handle(&envelope("s", "Stop", path, json!({})), &ctx)
@@ -1152,7 +1138,7 @@ fn codex_later_stop_extends_session_root_through_resumed_turn() {
             .handle(&envelope("s", "Stop", path, json!({})), &ctx)
             .unwrap(),
     );
-    ops.extend(translator.flush(&ctx).unwrap());
+    ops.extend(translator.finalize(&ctx).unwrap());
 
     let root_refresh_keys = ops
         .iter()
@@ -1182,26 +1168,28 @@ fn append(path: &std::path::Path, v: Value) {
     writeln!(f, "{}", line(v)).unwrap();
 }
 
-fn configured_ctx(session_id: &str, additional_metadata: Value) -> SessionCtx {
-    SessionCtx {
-        session_id: session_id.into(),
-        config: Some(SessionConfig {
-            auth: BackendAuth {
-                token: "test-token".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            },
-            destination: Some(bt_daemon::wire::TraceDestination::ProjectLogs {
-                project_id: None,
-                project_name: Some("team-project".into()),
-            }),
-            flush_mode: FlushMode::FireAndForget,
-            additional_metadata: Some(additional_metadata),
-            tags: ["ci".into(), "docs".into()].into_iter().collect(),
-            span_plugins: Vec::new(),
+fn routed(config: &SessionConfig, mut ops: Vec<SpanOp>) -> Vec<SpanOp> {
+    bt_daemon::apply_route("codex", config, &mut ops);
+    ops
+}
+
+fn configured(additional_metadata: Value) -> SessionConfig {
+    SessionConfig {
+        auth: BackendAuth {
+            token: "test-token".into(),
+            api_url: None,
+            app_url: None,
+            org_name: None,
+            org_id: None,
+        },
+        destination: Some(bt_daemon::wire::TraceDestination::ProjectLogs {
+            project_id: None,
+            project_name: Some("team-project".into()),
         }),
+        flush_mode: FlushMode::FireAndForget,
+        additional_metadata: Some(additional_metadata),
+        tags: ["ci".into(), "docs".into()].into_iter().collect(),
+        span_plugins: Vec::new(),
     }
 }
 
@@ -1213,17 +1201,21 @@ fn codex_attached_root_uses_the_external_trace_root() {
     let path = transcript.to_str().unwrap();
 
     let mut translator = Registry::default_agents().create("codex", "attached");
-    let mut ctx = configured_ctx("attached", json!({}));
+    let ctx = SessionCtx {
+        session_id: "attached".into(),
+    };
+    let mut config = configured(json!({}));
     let mut components = SpanComponents::new(SpanObjectType::ProjectLogs);
     components.span_id = Some("external-parent".parse().unwrap());
     components.root_span_id = Some("external-root".parse().unwrap());
-    ctx.config.as_mut().unwrap().destination = Some(TraceDestination::ParentSpan { components });
+    config.destination = Some(TraceDestination::ParentSpan { components });
 
-    let rows = reduce(
+    let rows = reduce(routed(
+        &config,
         translator
             .handle(&envelope("attached", "SessionStart", path, json!({})), &ctx)
             .unwrap(),
-    );
+    ));
     let root = find(&rows, SpanType::Task, "codex: myapp");
     assert_ne!(root.span_id, root.root_span_id);
     assert_eq!(root.root_span_id, "external-root");
@@ -1249,7 +1241,6 @@ fn late_task_complete_is_correlated_by_turn_id() {
     let mut translator = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let mut ops = translator
         .handle(&envelope("s", "SessionStart", path, json!({})), &ctx)
@@ -1345,8 +1336,12 @@ fn root_preserves_config_input_and_git_metadata() {
 
     let reg = Registry::default_agents();
     let mut translator = reg.create("codex", "s");
-    let ctx = configured_ctx("s", json!({ "team": "platform", "model": "wrong" }));
-    let rows = reduce(
+    let ctx = SessionCtx {
+        session_id: "s".into(),
+    };
+    let config = configured(json!({ "team": "platform", "model": "wrong" }));
+    let rows = reduce(routed(
+        &config,
         translator
             .handle(
                 &envelope(
@@ -1358,7 +1353,7 @@ fn root_preserves_config_input_and_git_metadata() {
                 &ctx,
             )
             .unwrap(),
-    );
+    ));
     let root = find(&rows, SpanType::Task, "codex: repo");
     let metadata = root.metadata.as_ref().unwrap();
     assert_eq!(metadata["team"], json!("platform"));
@@ -1429,7 +1424,6 @@ fn tool_and_llm_payloads_preserve_original_contract() {
     let mut translator = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -1566,7 +1560,6 @@ fn codex_successful_structured_tool_outputs_do_not_populate_error() {
     let mut translator = registry.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -1687,7 +1680,6 @@ fn codex_command_polling_records_the_terminal_result() {
     let mut translator = Registry::default_agents().create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let mut ops = translator
         .handle(&envelope("s", "SessionStart", path, json!({})), &ctx)
@@ -1775,7 +1767,6 @@ fn codex_mcp_error_results_keep_the_content_text() {
     let mut translator = registry.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -1813,7 +1804,6 @@ fn missing_tool_output_is_an_error() {
     let mut translator = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -1863,7 +1853,6 @@ fn codex_compaction_relabels_turn_and_adds_compaction_llm() {
     let mut tr = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
 
     let mut ops = Vec::new();
@@ -1940,7 +1929,6 @@ fn codex_hook_identified_compaction_is_not_a_user_turn() {
     let mut tr = reg.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
 
     let mut ops = Vec::new();
@@ -2029,7 +2017,6 @@ fn codex_user_image_parts_are_preserved_in_turn_and_llm_inputs() {
     let mut translator = registry.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -2130,7 +2117,6 @@ fn codex_compaction_replaces_history_for_following_llms() {
     let mut translator = registry.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -2188,7 +2174,6 @@ fn codex_tool_result_json_images_are_structured_in_following_llm_inputs() {
     let mut translator = registry.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -2247,7 +2232,6 @@ fn codex_untagged_replacement_history_preserves_native_order() {
     let mut translator = registry.create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let rows = reduce(
         translator
@@ -2306,7 +2290,10 @@ fn codex_subagent_with_malformed_optional_type_nests_under_spawning_turn() {
 
     let reg = Registry::default_agents();
     let mut tr = reg.create("codex", "s");
-    let ctx = configured_ctx("s", json!({"team":"pipeline"}));
+    let ctx = SessionCtx {
+        session_id: "s".into(),
+    };
+    let config = configured(json!({"team":"pipeline"}));
 
     let mut ops = Vec::new();
     // The spawn_agent transcript record is first observed on this same
@@ -2384,6 +2371,7 @@ fn codex_subagent_with_malformed_optional_type_nests_under_spawning_turn() {
         .unwrap(),
     );
 
+    let ops = routed(&config, ops);
     assert_merges_preserve_insert_identity(&ops);
     // The subagent's own turn and model call roll up to the spawning user turn.
     assert!(assert_turn_lineage(&ops, |row| row.name.starts_with("turn: ")) >= 5);
@@ -2432,7 +2420,6 @@ fn codex_subagent_stop_omits_end_for_turn_started_after_last_reply() {
     let mut translator = Registry::default_agents().create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let start = envelope("s", "SubagentStart", path, json!({ "agent_id": "a1" }));
     let mut ops = translator.handle(&start, &ctx).unwrap();
@@ -2501,7 +2488,6 @@ fn codex_rollout_routing_ignores_future_fields() {
     let mut translator = reg.create("codex", "sess-1");
     let ctx = SessionCtx {
         session_id: "sess-1".into(),
-        config: None,
     };
     let ops = translator
         .handle(
@@ -2535,20 +2521,20 @@ fn codex_root_source_merge_after_stop_keeps_external_parent() {
     components.root_span_id = Some("external-root".parse().unwrap());
     let ctx = SessionCtx {
         session_id: "attached-session".into(),
-        config: Some(SessionConfig {
-            auth: BackendAuth {
-                token: "test".into(),
-                api_url: None,
-                app_url: None,
-                org_name: None,
-                org_id: None,
-            },
-            destination: Some(TraceDestination::ParentSpan { components }),
-            flush_mode: FlushMode::FireAndForget,
-            additional_metadata: None,
-            tags: Default::default(),
-            span_plugins: Vec::new(),
-        }),
+    };
+    let config = SessionConfig {
+        auth: BackendAuth {
+            token: "test".into(),
+            api_url: None,
+            app_url: None,
+            org_name: None,
+            org_id: None,
+        },
+        destination: Some(TraceDestination::ParentSpan { components }),
+        flush_mode: FlushMode::FireAndForget,
+        additional_metadata: None,
+        tags: Default::default(),
+        span_plugins: Vec::new(),
     };
     let registry = Registry::default_agents();
     let mut translator = registry.create("codex", "attached-session");
@@ -2577,8 +2563,9 @@ fn codex_root_source_merge_after_stop_keeps_external_parent() {
             )
             .unwrap(),
     );
-    ops.extend(translator.flush(&ctx).unwrap());
+    ops.extend(translator.finalize(&ctx).unwrap());
 
+    bt_daemon::apply_route("codex", &config, &mut ops);
     let root_span_id = ops
         .iter()
         .find_map(|op| match op {
@@ -2618,7 +2605,6 @@ fn codex_root_records_last_turn_output_on_stop() {
     let mut tr = reg.create("codex", "sess-outcome");
     let ctx = SessionCtx {
         session_id: "sess-outcome".into(),
-        config: None,
     };
 
     let mut ops = Vec::new();
@@ -2638,7 +2624,7 @@ fn codex_root_records_last_turn_output_on_stop() {
         tr.handle(&envelope("sess-outcome", "Stop", tpath, json!({})), &ctx)
             .unwrap(),
     );
-    ops.extend(tr.flush(&ctx).unwrap());
+    ops.extend(tr.finalize(&ctx).unwrap());
 
     let rows = reduce(ops);
     let turn = find(&rows, SpanType::Task, "turn: t1");
@@ -2674,7 +2660,6 @@ fn codex_steering_and_interleaved_tools_replay_deterministically() {
     }
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let replay = || {
         let mut translator = Registry::default_agents().create("codex", "s");
@@ -2684,7 +2669,7 @@ fn codex_steering_and_interleaved_tools_replay_deterministically() {
                 &ctx,
             )
             .unwrap();
-        ops.extend(translator.flush(&ctx).unwrap());
+        ops.extend(translator.finalize(&ctx).unwrap());
         assert_merges_preserve_insert_identity(&ops);
         reduce(ops)
     };
@@ -2735,7 +2720,6 @@ fn translate_rollout(records: Vec<Value>) -> HashMap<String, SpanRow> {
     let mut translator = Registry::default_agents().create("codex", "s");
     let ctx = SessionCtx {
         session_id: "s".into(),
-        config: None,
     };
     let mut ops = translator
         .handle(
@@ -2743,7 +2727,7 @@ fn translate_rollout(records: Vec<Value>) -> HashMap<String, SpanRow> {
             &ctx,
         )
         .unwrap();
-    ops.extend(translator.flush(&ctx).unwrap());
+    ops.extend(translator.finalize(&ctx).unwrap());
     assert_merges_preserve_insert_identity(&ops);
     reduce(ops)
 }
@@ -2961,7 +2945,6 @@ fn replay_codex_retirement(
     let registry = Registry::default_agents();
     let ctx = SessionCtx {
         session_id: "retired".into(),
-        config: None,
     };
     let mut ops = Vec::new();
 
@@ -3118,7 +3101,6 @@ fn codex_llms_closed_normally_get_no_usage_note() {
     }
     let ctx = SessionCtx {
         session_id: "plain".into(),
-        config: None,
     };
     let mut translator = Registry::default_agents().create("codex", "plain");
     let mut ops = Vec::new();
@@ -3168,7 +3150,6 @@ fn codex_thread_name_renames_the_session_root_and_the_last_name_wins() {
     let mut translator = registry.create("codex", "thread-a");
     let ctx = SessionCtx {
         session_id: "thread-a".into(),
-        config: None,
     };
 
     // A name captured before the root opens becomes its initial name.
@@ -3299,7 +3280,6 @@ fn codex_thread_name_after_the_root_opens_renames_it() {
     let mut translator = Registry::default_agents().create("codex", "thread-a");
     let ctx = SessionCtx {
         session_id: "thread-a".into(),
-        config: None,
     };
     let mut ops = Vec::new();
     handle_and_drain(
@@ -3333,7 +3313,6 @@ fn codex_thread_name_applies_to_an_imported_session() {
     let mut translator = Registry::default_agents().create("codex", session);
     let ctx = SessionCtx {
         session_id: session.into(),
-        config: None,
     };
     let mut ops = Vec::new();
     handle_and_drain(
