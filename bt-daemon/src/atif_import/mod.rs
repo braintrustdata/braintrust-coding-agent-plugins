@@ -27,15 +27,15 @@ const BATCH_ROWS: usize = 500;
 #[allow(clippy::large_enum_variant)]
 pub enum TraceImportArgs {
     Session(crate::ImportArgs),
-    File(FileImportArgs),
+    Atif(AtifImportArgs),
 }
 
 impl Args for TraceImportArgs {
     fn augment_args(command: Command) -> Command {
         crate::ImportArgs::augment_args(command)
             .subcommand_negates_reqs(true)
-            .subcommand(FileImportArgs::augment_args(
-                Command::new("file").about("Import a consolidated ATIF v2 file"),
+            .subcommand(AtifImportArgs::augment_args(
+                Command::new("atif").about("Import a consolidated ATIF v2 file"),
             ))
     }
 
@@ -46,7 +46,7 @@ impl Args for TraceImportArgs {
 
 impl FromArgMatches for TraceImportArgs {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
-        let Some(file) = matches.subcommand_matches("file") else {
+        let Some(atif) = matches.subcommand_matches("atif") else {
             return crate::ImportArgs::from_arg_matches(matches).map(Self::Session);
         };
         // Reject explicit session-only flags while allowing host globals and
@@ -54,8 +54,8 @@ impl FromArgMatches for TraceImportArgs {
         // Dispatch reports the conflict because the host expects typed
         // conversion from already parsed Clap matches to succeed.
         let session = crate::ImportArgs::augment_args(Command::new("import"));
-        let mut file = FileImportArgs::from_arg_matches(file)?;
-        file.session_argument = session
+        let mut atif = AtifImportArgs::from_arg_matches(atif)?;
+        atif.session_argument = session
             .get_arguments()
             .find(|arg| {
                 matches.value_source(arg.get_id().as_str())
@@ -65,7 +65,7 @@ impl FromArgMatches for TraceImportArgs {
                 arg.get_long()
                     .map_or_else(|| arg.get_id().to_string(), |long| format!("--{long}"))
             });
-        Ok(Self::File(file))
+        Ok(Self::Atif(atif))
     }
 
     fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
@@ -75,7 +75,7 @@ impl FromArgMatches for TraceImportArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct FileImportArgs {
+pub struct AtifImportArgs {
     /// Consolidated ATIF v2 JSONL file.
     pub path: PathBuf,
     /// Validate and summarize the file offline.
@@ -85,7 +85,7 @@ pub struct FileImportArgs {
     session_argument: Option<String>,
 }
 
-pub(crate) struct FileImport {
+pub(crate) struct AtifImport {
     plan: Plan,
     dry_run: bool,
 }
@@ -232,8 +232,8 @@ fn prepare_rows(
     Ok((prepared, policy))
 }
 
-impl FileImport {
-    pub(crate) fn read(args: FileImportArgs) -> Result<Self> {
+impl AtifImport {
+    pub(crate) fn read(args: AtifImportArgs) -> Result<Self> {
         if let Some(arg) = args.session_argument {
             anyhow::bail!("{arg} is only supported for coding-agent session imports");
         }
@@ -418,7 +418,7 @@ mod tests {
             let policy_path = &policy_path;
             async move {
                 let plan = Document::read(fixture.as_slice())?.plan()?;
-                FileImport::upload(plan.rows, auth, "test".into(), policy_path).await
+                AtifImport::upload(plan.rows, auth, "test".into(), policy_path).await
             }
         };
 

@@ -971,8 +971,8 @@ pub async fn run_trace_with_matches(
                 host.output_format,
             )
         }
-        TraceCommand::Import(crate::TraceImportArgs::File(args)) => {
-            let import = crate::atif_import::FileImport::read(args)?;
+        TraceCommand::Import(crate::TraceImportArgs::Atif(args)) => {
+            let import = crate::atif_import::AtifImport::read(args)?;
             let target = if import.dry_run() {
                 None
             } else {

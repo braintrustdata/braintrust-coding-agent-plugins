@@ -356,8 +356,8 @@ change the configuration.
 ## Import consolidated ATIF v2 traces
 
 ```sh
-bt trace import file trajectory.atif.jsonl --project my-project
-bt trace import file trajectory.atif.jsonl --dry-run --json
+bt trace import atif trajectory.atif.jsonl --project my-project
+bt trace import atif trajectory.atif.jsonl --dry-run --json
 ```
 
 A consolidated ATIF v2 JSONL file imports as trajectory, step, and action

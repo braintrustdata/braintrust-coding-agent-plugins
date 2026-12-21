@@ -95,7 +95,7 @@ async fn imports_and_replays_through_the_mounted_trace_command() -> Result<()> {
     lines[1..].reverse();
     std::fs::write(shuffled.path(), lines.join("\n"))?;
     for file in [fixture, shuffled.path().to_str().unwrap()] {
-        let cli = Cli::try_parse_from(["trace", "import", "file", file])?;
+        let cli = Cli::try_parse_from(["trace", "import", "atif", file])?;
         run_trace_with_matches(
             cli.trace,
             context(Host {
@@ -201,9 +201,9 @@ async fn dry_run_never_resolves_auth_or_project() -> Result<()> {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/trajectory.atif.jsonl"
     );
-    let cli = Cli::try_parse_from(["trace", "import", "--json", "file", fixture, "--dry-run"])?;
+    let cli = Cli::try_parse_from(["trace", "import", "--json", "atif", fixture, "--dry-run"])?;
     run_trace_with_matches(cli.trace, context(Offline), None).await?;
-    let conflict = Cli::try_parse_from(["trace", "import", "--tag", "ci", "file", fixture])?;
+    let conflict = Cli::try_parse_from(["trace", "import", "--tag", "ci", "atif", fixture])?;
     let error = run_trace_with_matches(conflict.trace, context(Offline), None)
         .await
         .unwrap_err();
@@ -214,10 +214,19 @@ async fn dry_run_never_resolves_auth_or_project() -> Result<()> {
 }
 
 #[test]
-fn file_import_preserves_session_arguments() {
+fn atif_import_preserves_session_arguments() {
     for args in [
-        vec!["trace", "import", "file"],
-        vec!["trace", "import", "file", "trajectory.jsonl", "--attach"],
+        vec!["trace", "import", "atif"],
+        vec!["trace", "import", "atif", "trajectory.jsonl", "--attach"],
+        vec!["trace", "import", "file", "trajectory.jsonl"],
+        vec![
+            "trace",
+            "import",
+            "atif",
+            "trajectory.jsonl",
+            "--format",
+            "atif",
+        ],
         vec!["trace", "import", "codex"],
     ] {
         assert!(Cli::try_parse_from(args.clone()).is_err(), "{args:?}");
