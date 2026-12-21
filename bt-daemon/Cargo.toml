@@ -33,7 +33,7 @@ anyhow = "1"
 muse-code-sdk = "=1.4.12"
 parking_lot = "0.12"
 async-trait = "0.1"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 fs2 = "0.4"
 futures = { version = "0.3", default-features = false, features = ["std"] }

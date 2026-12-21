@@ -353,6 +353,19 @@ Use `bt trace uninstall <agent>` to remove
 the plugin and its Braintrust settings. Use `bt trace install <agent>` to install or
 change the configuration.
 
+## Import consolidated ATIF v2 traces
+
+```sh
+bt trace import file trajectory.atif.jsonl --project my-project
+bt trace import file trajectory.atif.jsonl --dry-run --json
+```
+
+A consolidated ATIF v2 JSONL file imports as trajectory, step, and action
+spans in project logs. Recorded timings, branch lineage, and inclusive token
+counts are preserved. The same source identities produce the same span IDs
+when retried. Dry-run validates the file and reports counts and root span IDs
+offline. Input limits are 16 MiB per line, 64 MiB per file, and 50,000 spans.
+
 ## Build and test
 
 ```bash

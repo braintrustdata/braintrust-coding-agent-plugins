@@ -5,7 +5,7 @@
 //! dispatch these commands without duplicating agent-specific CLI knowledge.
 
 use crate::agents::{self, Agent, Identity};
-use crate::{EvalArgs, HookArgs, ImportArgs, RunArgs, ServeArgs, StatusArgs};
+use crate::{EvalArgs, HookArgs, RunArgs, ServeArgs, StatusArgs, TraceImportArgs};
 use clap::{Args, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -45,8 +45,8 @@ pub enum TraceCommand {
     /// Gracefully stop the tracing daemon.
     #[command(hide = true)]
     Stop(StopArgs),
-    /// Import a past coding-agent session by resume id or artifact path.
-    Import(ImportArgs),
+    /// Import a coding-agent session or consolidated ATIF file.
+    Import(TraceImportArgs),
     /// Launch a coding agent with tracing enabled for this invocation.
     Run(RunArgs),
     /// Run a coding agent's eval suite and sync it to a Braintrust experiment.
@@ -233,6 +233,7 @@ impl SetupAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ImportArgs;
     use clap::Parser;
 
     #[derive(Debug, Parser)]
@@ -313,20 +314,20 @@ mod tests {
         .unwrap();
         assert!(matches!(
             import.trace.command,
-            TraceCommand::Import(ImportArgs {
+            TraceCommand::Import(TraceImportArgs::Session(ImportArgs {
                 additional_metadata: Some(ref value),
                 ..
-            }) if value == r#"{"import":true}"#
+            })) if value == r#"{"import":true}"#
         ));
 
         let cursor_import = Cli::try_parse_from(["bt", "import", "cursor", "session-id"]).unwrap();
         assert!(matches!(
             cursor_import.trace.command,
-            TraceCommand::Import(ImportArgs {
+            TraceCommand::Import(TraceImportArgs::Session(ImportArgs {
                 source: crate::ImportSource::Cursor,
                 ref session_ids,
                 ..
-            }) if session_ids == &["session-id"]
+            })) if session_ids == &["session-id"]
         ));
     }
 
@@ -357,7 +358,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             import.trace.command,
-            TraceCommand::Import(ImportArgs { ref tags, .. }) if tags.as_slice() == ["historical"]
+            TraceCommand::Import(TraceImportArgs::Session(ImportArgs { ref tags, .. })) if tags.as_slice() == ["historical"]
         ));
     }
 
@@ -495,7 +496,7 @@ mod tests {
         for name in ["cursor", "grok-build-desktop"] {
             let parsed =
                 Cli::try_parse_from(["bt", "import", name, "session-id", "--attach"]).unwrap();
-            let TraceCommand::Import(args) = parsed.trace.command else {
+            let TraceCommand::Import(TraceImportArgs::Session(args)) = parsed.trace.command else {
                 panic!("expected import command for {name}");
             };
             assert_eq!(args.source, crate::ImportSource::Cursor);
@@ -650,7 +651,7 @@ mod tests {
             let plugins = match parsed.trace.command {
                 TraceCommand::Install(args) => args.plugin,
                 TraceCommand::Run(args) => args.plugin,
-                TraceCommand::Import(args) => args.plugin,
+                TraceCommand::Import(TraceImportArgs::Session(args)) => args.plugin,
                 _ => unreachable!(),
             };
             assert_eq!(
