@@ -15,6 +15,7 @@ pub mod paths;
 
 mod agents;
 mod args;
+mod atif_import;
 mod client;
 mod codex_hooks;
 mod collections;
@@ -63,6 +64,7 @@ pub use args::{
 pub fn init_daemon_logging(data_dir: &std::path::Path, verbose: bool) -> bool {
     daemon_log::init(data_dir, verbose)
 }
+pub use atif_import::{AtifImportArgs, TraceImportArgs};
 pub use client::{
     flush_managed_run, flush_session, forward_envelope, run_status, shutdown_daemon, HostInfo,
 };

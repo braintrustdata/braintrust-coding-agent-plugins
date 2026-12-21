@@ -7,6 +7,8 @@
 mod braintrust;
 mod debug;
 
+#[cfg(test)]
+pub(crate) use braintrust::configure_test_sdk_runtime;
 pub use braintrust::{BraintrustSinkConfig, BraintrustSinkFactory};
 pub use debug::DebugSinkFactory;
 

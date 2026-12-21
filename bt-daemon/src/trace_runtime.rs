@@ -971,7 +971,29 @@ pub async fn run_trace_with_matches(
                 host.output_format,
             )
         }
-        TraceCommand::Import(import_args) => {
+        TraceCommand::Import(crate::TraceImportArgs::Atif(args)) => {
+            let import = crate::atif_import::AtifImport::read(args)?;
+            let target = if import.dry_run() {
+                None
+            } else {
+                let selection = host
+                    .services
+                    .resolve_route(RouteRequirements {
+                        destination_required: true,
+                        interactive_auth: true,
+                        persistent_auth: false,
+                    })
+                    .await?;
+                let route = selection.clone().into_session_route();
+                let name = selection
+                    .project_name
+                    .ok_or_else(|| anyhow::anyhow!("select a project for the ATIF import"))?;
+                Some((session_config(&host, &route).await?, name))
+            };
+            println!("{}", import.run(target, host.output_format).await?);
+            Ok(())
+        }
+        TraceCommand::Import(crate::TraceImportArgs::Session(import_args)) => {
             let mut route = resolve_host_route(
                 &host,
                 RouteRequirements {
@@ -1662,7 +1684,7 @@ mod tests {
             };
             let error = run_trace(
                 TraceArgs {
-                    command: TraceCommand::Import(args),
+                    command: TraceCommand::Import(crate::TraceImportArgs::Session(args)),
                 },
                 test_host(services.clone()),
             )
