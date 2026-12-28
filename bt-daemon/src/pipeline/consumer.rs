@@ -312,14 +312,10 @@ impl Consumer {
                         held = Some(Box::new((failure, work)));
                         continue;
                     }
-                    let next_attempt = failure.attempt.saturating_add(1);
                     if matches!(outcome, RecoveryOutcome::RefreshCredentials) {
                         if let Err(error) = options.credentials(&mut current).await {
-                            held = Some(Box::new((
-                                Failure::credentials(error.to_string(), next_attempt)
-                                    .at(failure.position),
-                                work,
-                            )));
+                            failure.credential_lookup_failed(error.to_string());
+                            held = Some(Box::new((failure, work)));
                             continue;
                         }
                         if &*policy.borrow() != current_policy
@@ -333,7 +329,7 @@ impl Consumer {
                         current = config.borrow().clone();
                     }
                     *options.recovery.lock() = Some(failure.info(true));
-                    attempts = next_attempt;
+                    attempts = failure.attempt.saturating_add(1);
                     match options
                         .finish(&mut pending, &mut sink, &current, attempts, work)
                         .await

@@ -77,6 +77,18 @@ pub(crate) struct RejectedCredential {
     fingerprint: Option<[u8; 32]>,
 }
 
+impl RejectedCredential {
+    fn next_check_ms(&self, now: i64) -> i64 {
+        let next = now.saturating_add(CREDENTIAL_RECHECK_MS);
+        if self.retry_ms > now {
+            next.min(self.retry_ms)
+        } else {
+            // A lookup failed when the upload was already due.
+            next
+        }
+    }
+}
+
 /// Stage adapters classify failures before handing them to the shared recovery
 /// state. The retry runner consumes this value without knowing SDK/plugin types.
 #[derive(Debug, Clone)]
@@ -232,14 +244,14 @@ impl Failure {
                 // backoff window, including at the five-minute cap.
                 let window = (2_000i64 << attempt.min(8)).min(300_000);
                 let now = now_ms();
-                let retry_ms = now.saturating_add(fastrand::i64(window / 2..=window));
+                let rejected = RejectedCredential {
+                    retry_ms: now.saturating_add(fastrand::i64(window / 2..=window)),
+                    fingerprint: Some(Sha256::digest(&config.auth.token).into()),
+                };
                 failure.boundary = Boundary::Credentials;
                 failure.condition = Condition::Credentials {
-                    recheck_ms: retry_ms.min(now.saturating_add(CREDENTIAL_RECHECK_MS)),
-                    rejected: Some(RejectedCredential {
-                        retry_ms,
-                        fingerprint: Some(Sha256::digest(&config.auth.token).into()),
-                    }),
+                    recheck_ms: rejected.next_check_ms(now),
+                    rejected: Some(rejected),
                 };
             }
             Some(RetryCondition::Configuration { recheck }) => {
@@ -265,6 +277,19 @@ impl Failure {
         }
         failure
     }
+    pub fn credential_lookup_failed(&mut self, reason: String) {
+        if let Condition::Credentials {
+            recheck_ms,
+            rejected: Some(rejected),
+        } = &mut self.condition
+        {
+            // A failed lookup isn't another upload attempt.
+            self.reason = reason;
+            *recheck_ms = rejected.next_check_ms(now_ms());
+        } else {
+            *self = Self::credentials(reason, self.attempt.saturating_add(1)).at(self.position);
+        }
+    }
     /// Check for a restored login even when no hooks update this session.
     /// Resolving the same key does not count as a delivery attempt.
     pub fn defer_unchanged_credentials(&mut self, config: &SessionConfig) -> bool {
@@ -281,9 +306,7 @@ impl Failure {
         {
             return false;
         }
-        *recheck_ms = rejected
-            .retry_ms
-            .min(now.saturating_add(CREDENTIAL_RECHECK_MS));
+        *recheck_ms = rejected.next_check_ms(now);
         true
     }
     pub fn is_legacy_binding_mismatch(&self) -> bool {
@@ -495,9 +518,14 @@ mod tests {
         let saved = serde_json::to_string(&failure).unwrap();
         assert!(!saved.contains("rejected-key"));
         assert!(!saved.contains("fingerprint"));
-        let Condition::Credentials { recheck_ms, .. } = &mut failure.condition else {
+        let Condition::Credentials {
+            recheck_ms,
+            rejected: Some(rejected),
+        } = &mut failure.condition
+        else {
             unreachable!()
         };
+        let original = rejected.clone();
         *recheck_ms = 0;
         let mut recovery = Recovery {
             config: Some(&config),
@@ -507,6 +535,16 @@ mod tests {
             recovery.process(&failure).await,
             RecoveryOutcome::RefreshCredentials
         ));
+        failure.credential_lookup_failed("login unavailable".into());
+        assert!(matches!(
+            recovery.process(&failure).await,
+            RecoveryOutcome::Waiting
+        ));
+        let Condition::Credentials { rejected, .. } = &failure.condition else {
+            unreachable!()
+        };
+        assert_eq!(rejected.as_ref(), Some(&original));
+        // The next successful lookup returns the same rejected key.
         assert!(failure.defer_unchanged_credentials(&config));
         assert!(matches!(
             recovery.process(&failure).await,
@@ -515,6 +553,17 @@ mod tests {
         assert_eq!(failure.attempt, 8);
         config.auth.token = "restored-key".into();
         assert!(!failure.defer_unchanged_credentials(&config));
+    }
+
+    #[test]
+    fn failed_lookup_does_not_schedule_a_check_in_the_past() {
+        let rejected = RejectedCredential {
+            retry_ms: 10_000,
+            fingerprint: None,
+        };
+        assert_eq!(rejected.next_check_ms(9_000), 10_000);
+        assert_eq!(rejected.next_check_ms(10_000), 40_000);
+        assert_eq!(rejected.next_check_ms(11_000), 41_000);
     }
 
     #[tokio::test]
