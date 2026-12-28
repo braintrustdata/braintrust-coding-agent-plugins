@@ -35,6 +35,7 @@ parking_lot = "0.12"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+fastrand = "2"
 fs2 = "0.4"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 regex = "1"

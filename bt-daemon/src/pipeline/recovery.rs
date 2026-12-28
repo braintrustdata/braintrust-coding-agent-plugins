@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+// A saved login can change without a settings update or another hook.
+const CREDENTIAL_RECHECK_MS: i64 = 30_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Boundary {
@@ -48,6 +51,8 @@ pub(crate) enum Condition {
     },
     Credentials {
         recheck_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejected: Option<RejectedCredential>,
     },
     Delay {
         recheck_ms: i64,
@@ -61,6 +66,15 @@ pub(crate) enum Condition {
 pub(crate) struct TimeoutRetry {
     recheck_ms: Option<i64>,
     version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RejectedCredential {
+    retry_ms: i64,
+    // A restart gets one try with the newly resolved lease. Keep even the
+    // fingerprint out of the journal, but retain the attempt count.
+    #[serde(skip)]
+    fingerprint: Option<[u8; 32]>,
 }
 
 /// Stage adapters classify failures before handing them to the shared recovery
@@ -214,9 +228,18 @@ impl Failure {
                 };
             }
             Some(RetryCondition::Credentials) => {
+                // Spread simultaneous replays over the upper half of each
+                // backoff window, including at the five-minute cap.
+                let window = (2_000i64 << attempt.min(8)).min(300_000);
+                let now = now_ms();
+                let retry_ms = now.saturating_add(fastrand::i64(window / 2..=window));
                 failure.boundary = Boundary::Credentials;
                 failure.condition = Condition::Credentials {
-                    recheck_ms: now_ms().saturating_add(1_000),
+                    recheck_ms: retry_ms.min(now.saturating_add(CREDENTIAL_RECHECK_MS)),
+                    rejected: Some(RejectedCredential {
+                        retry_ms,
+                        fingerprint: Some(Sha256::digest(&config.auth.token).into()),
+                    }),
                 };
             }
             Some(RetryCondition::Configuration { recheck }) => {
@@ -235,9 +258,33 @@ impl Failure {
     pub fn credentials(reason: String, attempt: u32) -> Self {
         let mut failure = Self::delay(Boundary::Credentials, 0, reason, attempt);
         if let Condition::Delay { recheck_ms } = failure.condition {
-            failure.condition = Condition::Credentials { recheck_ms };
+            failure.condition = Condition::Credentials {
+                recheck_ms,
+                rejected: None,
+            };
         }
         failure
+    }
+    /// Check for a restored login even when no hooks update this session.
+    /// Resolving the same key does not count as a delivery attempt.
+    pub fn defer_unchanged_credentials(&mut self, config: &SessionConfig) -> bool {
+        let Condition::Credentials {
+            recheck_ms,
+            rejected: Some(rejected),
+        } = &mut self.condition
+        else {
+            return false;
+        };
+        let now = now_ms();
+        if now >= rejected.retry_ms
+            || rejected.fingerprint != Some(Sha256::digest(&config.auth.token).into())
+        {
+            return false;
+        }
+        *recheck_ms = rejected
+            .retry_ms
+            .min(now.saturating_add(CREDENTIAL_RECHECK_MS));
+        true
     }
     pub fn is_legacy_binding_mismatch(&self) -> bool {
         self.boundary == Boundary::Sink
@@ -295,9 +342,17 @@ impl Failure {
                 Some(when) => format!("relevant settings/processors change or recheck at {when}"),
                 None => "relevant settings or processors change".into(),
             },
-            Condition::Credentials { recheck_ms } => {
-                format!("fresh credential resolution at {recheck_ms}")
-            }
+            Condition::Credentials {
+                recheck_ms,
+                rejected,
+            } => match rejected {
+                Some(rejected) if *recheck_ms < rejected.retry_ms => format!(
+                    "credential change (next check at {recheck_ms}) or delivery retry at {}",
+                    rejected.retry_ms
+                ),
+                Some(_) => format!("credential change or delivery retry at {recheck_ms}"),
+                None => format!("fresh credential resolution at {recheck_ms}"),
+            },
             Condition::Delay { recheck_ms } => format!("bounded retry at {recheck_ms}"),
             Condition::Revision { version } => format!("processor revision changes from {version}"),
         };
@@ -328,6 +383,7 @@ impl std::error::Error for Failure {}
 
 pub(crate) enum RecoveryOutcome {
     Waiting,
+    RefreshCredentials,
     Retry,
 }
 pub(crate) struct Recovery<'a> {
@@ -371,9 +427,21 @@ impl Stage for Recovery<'_> {
                     .is_some_and(|config| configuration(config) != *signature)
                     || recheck_ms.is_some_and(|when| now_ms() >= when)
             }
-            Condition::Credentials { recheck_ms } | Condition::Delay { recheck_ms } => {
-                now_ms() >= *recheck_ms
+            Condition::Credentials {
+                recheck_ms,
+                rejected,
+            } => {
+                if let (Some(rejected), Some(config)) = (rejected, self.config) {
+                    if rejected.fingerprint != Some(Sha256::digest(&config.auth.token).into()) {
+                        return RecoveryOutcome::Retry;
+                    }
+                }
+                if now_ms() >= *recheck_ms {
+                    return RecoveryOutcome::RefreshCredentials;
+                }
+                false
             }
+            Condition::Delay { recheck_ms } => now_ms() >= *recheck_ms,
             Condition::Revision { version } => self.version != version,
         };
         if ready {
@@ -387,6 +455,67 @@ impl Stage for Recovery<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_key_backs_off_between_credential_checks() {
+        let mut config = crate::wire::SessionRoute::default().with_auth(crate::wire::BackendAuth {
+            token: "rejected-key".into(),
+            ..Default::default()
+        });
+        let error = anyhow::Error::new(RouteFailure {
+            cause: anyhow::anyhow!("401 for rejected-key"),
+            retry: RetryCondition::Credentials,
+            emitted: 0,
+            report: false,
+        });
+        for (attempt, window) in [
+            (0, 2_000),
+            (1, 4_000),
+            (2, 8_000),
+            (7, 256_000),
+            (8, 300_000),
+            (u32::MAX, 300_000),
+        ] {
+            let before = now_ms();
+            let failure = Failure::routing(&error, &config, attempt, "test");
+            let Condition::Credentials {
+                recheck_ms,
+                rejected: Some(rejected),
+            } = failure.condition
+            else {
+                panic!("expected a rejected credential");
+            };
+            assert!(rejected.retry_ms >= before + window / 2);
+            assert!(rejected.retry_ms <= now_ms() + window);
+            assert!(recheck_ms >= rejected.retry_ms.min(before + 30_000));
+            assert!(recheck_ms <= rejected.retry_ms.min(now_ms() + 30_000));
+        }
+
+        let mut failure = Failure::routing(&error, &config, 8, "test");
+        let saved = serde_json::to_string(&failure).unwrap();
+        assert!(!saved.contains("rejected-key"));
+        assert!(!saved.contains("fingerprint"));
+        let Condition::Credentials { recheck_ms, .. } = &mut failure.condition else {
+            unreachable!()
+        };
+        *recheck_ms = 0;
+        let mut recovery = Recovery {
+            config: Some(&config),
+            version: "test",
+        };
+        assert!(matches!(
+            recovery.process(&failure).await,
+            RecoveryOutcome::RefreshCredentials
+        ));
+        assert!(failure.defer_unchanged_credentials(&config));
+        assert!(matches!(
+            recovery.process(&failure).await,
+            RecoveryOutcome::Waiting
+        ));
+        assert_eq!(failure.attempt, 8);
+        config.auth.token = "restored-key".into();
+        assert!(!failure.defer_unchanged_credentials(&config));
+    }
 
     #[tokio::test]
     async fn timeout_retries_are_bounded_and_runtime_upgrades_unblock_them() {

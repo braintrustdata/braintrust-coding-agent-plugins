@@ -368,6 +368,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "fastrand",
  "file-rotate",
  "fs2",
  "futures",

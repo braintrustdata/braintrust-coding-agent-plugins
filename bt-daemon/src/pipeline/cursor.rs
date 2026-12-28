@@ -369,6 +369,13 @@ impl Cursor {
                         && self.completed >= failure.through.unwrap_or(failure.position)
                     {
                         self.session.set_failure(&self.route, None).await?;
+                    } else if matches!(failure.boundary, Boundary::Credentials)
+                        && failure.through.is_some()
+                    {
+                        // Resume the held delivery in the consumer so another
+                        // rejection continues the saved backoff sequence.
+                        self.restored = true;
+                        return Err(failure.into());
                     } else if !failure.is_legacy_binding_mismatch() {
                         *self.error.lock() = Some(failure.message());
                         *self.recovery.lock() = Some(failure.info(false));
