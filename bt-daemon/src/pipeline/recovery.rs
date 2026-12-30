@@ -1,9 +1,10 @@
 //! Failure outcomes wait for explicit evidence before re-entering processing.
 use super::Stage;
 use crate::wire::{RecoveryInfo, SessionConfig};
+use backoff::{backoff::Backoff, ExponentialBackoffBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 // A saved login can change without a settings update or another hook.
 const CREDENTIAL_RECHECK_MS: i64 = 30_000;
@@ -78,6 +79,30 @@ pub(crate) struct RejectedCredential {
 }
 
 impl RejectedCredential {
+    fn new(token: &str, attempt: u32, now: i64) -> Self {
+        // Jitter applies after the interval cap. A third on either side
+        // gives 1–2 seconds initially and 150–300 seconds at the cap.
+        let mut backoff = ExponentialBackoffBuilder::new()
+            .with_initial_interval(Duration::from_millis(1_500))
+            .with_multiplier(2.0)
+            .with_max_interval(Duration::from_secs(225))
+            .with_randomization_factor(1.0 / 3.0)
+            .with_max_elapsed_time(None)
+            .build();
+        // Resume from the journaled attempt count, stopping at the cap.
+        for _ in 0..attempt {
+            if backoff.current_interval == backoff.max_interval {
+                break;
+            }
+            backoff.next_backoff();
+        }
+        let delay = backoff.next_backoff().unwrap_or(backoff.max_interval);
+        Self {
+            retry_ms: now.saturating_add(delay.as_millis() as i64),
+            fingerprint: Some(Sha256::digest(token).into()),
+        }
+    }
+
     fn next_check_ms(&self, now: i64) -> i64 {
         let next = now.saturating_add(CREDENTIAL_RECHECK_MS);
         if self.retry_ms > now {
@@ -240,14 +265,8 @@ impl Failure {
                 };
             }
             Some(RetryCondition::Credentials) => {
-                // Spread simultaneous replays over the upper half of each
-                // backoff window, including at the five-minute cap.
-                let window = (2_000i64 << attempt.min(8)).min(300_000);
                 let now = now_ms();
-                let rejected = RejectedCredential {
-                    retry_ms: now.saturating_add(fastrand::i64(window / 2..=window)),
-                    fingerprint: Some(Sha256::digest(&config.auth.token).into()),
-                };
+                let rejected = RejectedCredential::new(&config.auth.token, attempt, now);
                 failure.boundary = Boundary::Credentials;
                 failure.condition = Condition::Credentials {
                     recheck_ms: rejected.next_check_ms(now),
