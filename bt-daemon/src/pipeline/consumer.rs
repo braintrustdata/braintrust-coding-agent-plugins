@@ -296,37 +296,31 @@ impl Consumer {
                         result=settings.changed()=>if result.is_err() { break; },
                         result=policy.changed()=>if result.is_err() { break; },
                     }
-                    if !current_revision.is_current(&policy) {
-                        held = Some(Box::new((failure, work)));
-                        continue;
-                    }
-                    let mut current = settings.borrow_and_update().clone();
-                    if recorded.as_ref() != Some(&reported)
-                        || matches!(
-                            (Recovery {
-                                config: Some(&current),
-                                version: &options.version
-                            })
-                            .process(&failure)
-                            .await,
-                            RecoveryOutcome::Waiting
-                        )
+                    if !current_revision.is_current(&policy) || recorded.as_ref() != Some(&reported)
                     {
                         held = Some(Box::new((failure, work)));
                         continue;
                     }
-                    *options.recovery.lock() = Some(failure.info(true));
-                    attempts = failure.attempt.saturating_add(1);
-                    if matches!(failure.boundary, Boundary::Credentials) {
+                    let mut current = settings.borrow_and_update().clone();
+                    let outcome = Recovery {
+                        config: Some(&current),
+                        version: &options.version,
+                    }
+                    .process(&failure)
+                    .await;
+                    if matches!(outcome, RecoveryOutcome::Waiting) {
+                        held = Some(Box::new((failure, work)));
+                        continue;
+                    }
+                    if matches!(outcome, RecoveryOutcome::RefreshCredentials) {
                         if let Err(error) = options.credentials(&mut current).await {
-                            held = Some(Box::new((
-                                Failure::credentials(error.to_string(), attempts)
-                                    .at(failure.position),
-                                work,
-                            )));
+                            failure.credential_lookup_failed(error.to_string());
+                            held = Some(Box::new((failure, work)));
                             continue;
                         }
-                        if &*policy.borrow() != current_policy {
+                        if &*policy.borrow() != current_policy
+                            || failure.defer_unchanged_credentials(&current)
+                        {
                             held = Some(Box::new((failure, work)));
                             continue;
                         }
@@ -334,6 +328,8 @@ impl Consumer {
                         apply_policy(&config, &route_config, current_policy);
                         current = config.borrow().clone();
                     }
+                    *options.recovery.lock() = Some(failure.info(true));
+                    attempts = failure.attempt.saturating_add(1);
                     match options
                         .finish(&mut pending, &mut sink, &current, attempts, work)
                         .await
@@ -342,6 +338,7 @@ impl Consumer {
                             if completed {
                                 *options.error.lock() = None;
                                 *options.recovery.lock() = None;
+                                attempts = 0;
                                 recorded = None;
                             }
                         }
@@ -1475,6 +1472,86 @@ mod tests {
         assert_eq!(record.submitted.load(Ordering::SeqCst), 2);
         consumer.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn rejected_key_keeps_attempts_across_restart_until_delivery_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = SessionStorage::at(&tmp.path().join("spans.sqlite"))
+            .await
+            .unwrap();
+        stored(&journal).await;
+        let route = SessionRoute::default();
+        let record = Arc::new(Recording::default());
+        record.unauthorized.store(true, Ordering::SeqCst);
+        record.reject.store(true, Ordering::SeqCst);
+        let mut opts = options(tmp.path(), &route, record.clone());
+        opts.auth_provider = Some(Arc::new(RefreshAuth(Arc::default())));
+        let recovery = opts.recovery.clone();
+        let (consumer, progress, _) = spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| recovery.lock().as_ref().is_some_and(|r| r.attempt == 0)).await;
+        record.reject.store(true, Ordering::SeqCst);
+        wait_for(|| recovery.lock().as_ref().is_some_and(|r| r.attempt == 1)).await;
+        assert_eq!(progress.completed(), 0);
+        consumer.shutdown().await;
+
+        // The first lease after restart is still invalid.
+        let opts = options(tmp.path(), &route, record.clone());
+        opts.config
+            .send_modify(|config| config.auth.token = "fresh".into());
+        let recovery = opts.recovery.clone();
+        record.reject.store(true, Ordering::SeqCst);
+        let (consumer, progress, error) =
+            spawn(Cursor::open(&journal, &route).await.unwrap(), opts);
+        wait_for(|| {
+            recovery
+                .lock()
+                .as_ref()
+                .is_some_and(|r| r.stage == "credentials" && r.attempt == 2 && !r.eligible)
+        })
+        .await;
+        assert_eq!(progress.completed(), 0);
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 3);
+
+        let mut config = consumer.config.borrow().clone();
+        config.tags.insert("unrelated".into());
+        consumer.configure(config.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert_eq!(record.submitted.load(Ordering::SeqCst), 3);
+        config.auth.token = "restored".into();
+        consumer.configure(config);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for(|| progress.completed() == 1 && recovery.lock().is_none()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(record.accepted.load(Ordering::SeqCst), 1);
+        assert!(error.lock().is_none());
+
+        record.reject.store(true, Ordering::SeqCst);
+        journal
+            .translated(
+                11,
+                vec![SpanOp::Insert(SpanRow {
+                    span_id: "two".into(),
+                    root_span_id: "two".into(),
+                    ..Default::default()
+                })],
+            )
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            progress.through(2, &error)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        wait_for(|| recovery.lock().as_ref().is_some_and(|r| r.attempt == 0)).await;
+        assert_eq!(progress.completed(), 1);
+        consumer.shutdown().await;
+    }
+
     #[tokio::test]
     async fn real_sdk_rejection_holds_until_relevant_configuration_changes() {
         use wiremock::{
