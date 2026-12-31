@@ -328,7 +328,7 @@ impl Failure {
         *recheck_ms = rejected.next_check_ms(now);
         true
     }
-    pub fn is_legacy_binding_mismatch(&self) -> bool {
+    pub fn is_obsolete_configuration_hold(&self) -> bool {
         self.boundary == Boundary::Sink
             && matches!(
                 self.condition,
@@ -337,7 +337,8 @@ impl Failure {
                     ..
                 }
             )
-            && self.reason == crate::collections::BindingChanged.to_string()
+            && (self.reason == crate::collections::BindingChanged.to_string()
+                || crate::sink::legacy_attachment_conflict(&self.reason))
     }
 
     pub fn legacy(reason: String, position: u64, config: &SessionConfig) -> Self {

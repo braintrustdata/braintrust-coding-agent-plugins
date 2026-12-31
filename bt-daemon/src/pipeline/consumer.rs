@@ -51,8 +51,9 @@ pub(crate) struct ConsumerOptions {
 }
 
 impl ConsumerOptions {
-    fn sink(&self) -> anyhow::Result<RoutingSink> {
-        let inner = self.factory.create(&self.session_id, &self.source)?;
+    fn sink(&self, attempt: u32) -> anyhow::Result<RoutingSink> {
+        let mut inner = self.factory.create(&self.session_id, &self.source)?;
+        inner.set_delivery_attempt(attempt);
         Ok(RoutingSink::spawn(
             inner,
             self.source.clone(),
@@ -111,6 +112,15 @@ impl ConsumerOptions {
             self.counters
                 .spans_emitted
                 .fetch_add(partial.emitted, Ordering::Relaxed);
+            // Report the hold once, without formatting the SDK error chain.
+            if attempt == 0 {
+                if let Some(reason) = partial
+                    .cause
+                    .downcast_ref::<crate::sink::AttachmentFailure>()
+                {
+                    tracing::warn!(%reason, "trace delivery paused for an attachment. Run `bt trace status` for recovery details");
+                }
+            }
             if partial.report {
                 tracing::warn!(session_id=%self.session_id, %error, "route processing failed");
             }
@@ -379,7 +389,7 @@ impl Consumer {
                         .map_or(&[][..], Vec::as_slice);
                     let result = async {
                         if sink.is_none() {
-                            sink = Some(options.sink()?);
+                            sink = Some(options.sink(attempts)?);
                         }
                         let routing = sink
                             .as_mut()
@@ -478,6 +488,7 @@ impl Consumer {
 
 #[cfg(test)]
 mod tests {
+    mod attachments;
     use super::*;
     use crate::{
         sink::Sink,

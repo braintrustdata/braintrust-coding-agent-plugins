@@ -1,6 +1,9 @@
 //! The route-local sink adapter is one stage in the routing container.
 use super::{recovery::RetryCondition, Stage};
-use crate::{sink::Sink, wire::SessionConfig};
+use crate::{
+    sink::{AttachmentFailure, Sink},
+    wire::SessionConfig,
+};
 use braintrust_sdk_rust::api::backend::HttpError;
 
 pub(crate) enum Operation {
@@ -59,18 +62,34 @@ impl Failure {
     fn classify(cause: anyhow::Error) -> Self {
         use braintrust_sdk_rust::BraintrustError;
 
+        // A reserved key says nothing about delivery configuration. The sink
+        // will recheck the object before referencing it on resubmission.
+        let attachment_status = match cause.downcast_ref::<AttachmentFailure>() {
+            Some(AttachmentFailure::Http(status)) => Some(*status),
+            Some(
+                AttachmentFailure::Reserved(_)
+                | AttachmentFailure::Replacement(_)
+                | AttachmentFailure::Transfer,
+            ) => {
+                return Self {
+                    cause,
+                    retry: RetryCondition::Transient,
+                };
+            }
+            None => None,
+        };
         let sdk_error = cause
             .chain()
             .find_map(|error| error.downcast_ref::<BraintrustError>());
         // Delivery rejections carry the API status. Attachment uploads fail
         // with the API client's HTTP error, which carries the same status.
-        let status = match sdk_error {
+        let status = attachment_status.or_else(|| match sdk_error {
             Some(BraintrustError::Api { status, .. }) => Some(*status),
             _ => cause
                 .chain()
                 .find_map(|error| error.downcast_ref::<HttpError>())
                 .map(|error| error.status.as_u16()),
-        };
+        });
         let retry = match (status, sdk_error) {
             (Some(401), _) => RetryCondition::Credentials,
             (Some(403 | 404), _) => RetryCondition::Configuration { recheck: true },

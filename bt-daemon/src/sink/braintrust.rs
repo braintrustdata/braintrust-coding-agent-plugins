@@ -4,19 +4,15 @@
 //! Credentials travel with each span, and deterministic row IDs make journal
 //! replay idempotent.
 
-use super::{Sink, SinkFactory};
+use super::{attachment_uploads::AttachmentUploads, Sink, SinkFactory};
 use crate::translate::{SpanOp, SpanRow, SpanType};
 use crate::wire::{SessionConfig, TraceDestination};
-use braintrust_sdk_rust::api::backend::{
-    extensions::{AttachmentRequest, AttachmentUploadStatus},
-    BackendClient, HttpError,
-};
+use braintrust_sdk_rust::api::backend::{extensions::AttachmentRequest, BackendClient};
 use braintrust_sdk_rust::{
     BraintrustClient, Completion, DeliveryReceipt, ParentSpanInfo, SpanComponents, SpanHandle,
     SpanId, SpanLog, SpanObjectType, SpanType as SdkSpanType, TraceId, WriteError, DEFAULT_API_URL,
     DEFAULT_APP_URL,
 };
-use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -59,10 +55,12 @@ impl BraintrustSinkFactory {
             default_app_url: cfg.app_url,
         }
     }
-    fn create_sink(&self, source: &str) -> BraintrustSink {
+    fn create_sink(&self, session_id: &str, source: &str) -> BraintrustSink {
         BraintrustSink {
             default_api_url: self.default_api_url.clone(),
             default_app_url: self.default_app_url.clone(),
+            session_id: session_id.to_owned(),
+            delivery_attempt: 0,
             source: source.to_string(),
             creds: None,
             urls: None,
@@ -79,8 +77,8 @@ impl BraintrustSinkFactory {
 }
 
 impl SinkFactory for BraintrustSinkFactory {
-    fn create(&self, _session_id: &str, source: &str) -> anyhow::Result<Box<dyn Sink>> {
-        Ok(Box::new(self.create_sink(source)))
+    fn create(&self, session_id: &str, source: &str) -> anyhow::Result<Box<dyn Sink>> {
+        Ok(Box::new(self.create_sink(session_id, source)))
     }
 }
 
@@ -102,46 +100,9 @@ impl Creds {
     }
 }
 
-/// Only completed keys are retained, never attachment bytes. This bounded
-/// optimization may miss after eviction or restart; check conflicts with the API.
-struct AttachmentUploads {
-    backend: BackendClient,
-    completed: crate::translate::recent::RecentSet<String>,
-}
-
-#[derive(Deserialize)]
-struct AttachmentConflict {
-    #[serde(rename = "Message")]
-    message: String,
-}
-
-impl AttachmentUploads {
-    async fn upload(&mut self, request: &AttachmentRequest, data: &[u8]) -> anyhow::Result<()> {
-        if let Err(error) = self.backend.upload_attachment(request, data.to_vec()).await {
-            let duplicate = error.downcast_ref::<HttpError>().is_some_and(|http| {
-                http.status.as_u16() == 409
-                    && serde_json::from_str::<AttachmentConflict>(&http.body)
-                        .is_ok_and(|body| body.message.starts_with("Attachment key already exists"))
-            });
-            if !duplicate {
-                return Err(error);
-            }
-
-            // A key is reserved before the object is uploaded. Require both
-            // a completed status and an object of the expected size.
-            let metadata = self.backend.get_attachment(request).await?;
-            if !matches!(metadata.status, AttachmentUploadStatus::Done)
-                || metadata.content_length != Some(data.len() as u64)
-            {
-                return Err(error);
-            }
-        }
-        self.completed.insert(request.key.clone());
-        Ok(())
-    }
-}
-
 struct BraintrustSink {
+    session_id: String,
+    delivery_attempt: u32,
     default_api_url: Option<String>,
     default_app_url: Option<String>,
     source: String,
@@ -385,21 +346,20 @@ impl BraintrustSink {
                     format!("{api}/{}/{}", creds.org_id, attachment.digest).as_bytes(),
                 )
                 .to_string();
-                let reference =
-                    crate::attachments::AttachmentReference::uploaded(key.clone(), attachment);
-                if !uploads.completed.contains(&key) {
-                    uploads
-                        .upload(
-                            &AttachmentRequest::new(
-                                key,
-                                attachment.filename.clone(),
-                                attachment.content_type.clone(),
-                                creds.org_id.clone(),
-                            ),
-                            &attachment.data,
-                        )
-                        .await?;
-                }
+                let key = uploads
+                    .upload(
+                        AttachmentRequest::new(
+                            key,
+                            attachment.filename.clone(),
+                            attachment.content_type.clone(),
+                            creds.org_id.clone(),
+                        ),
+                        &attachment.data,
+                        &self.session_id,
+                        self.delivery_attempt,
+                    )
+                    .await?;
+                let reference = crate::attachments::AttachmentReference::uploaded(key, attachment);
                 references.insert(attachment.digest.clone(), reference);
             }
             let mut row = row.clone();
@@ -457,6 +417,10 @@ impl BraintrustSink {
 
 #[async_trait::async_trait]
 impl Sink for BraintrustSink {
+    fn set_delivery_attempt(&mut self, attempt: u32) {
+        self.delivery_attempt = attempt;
+    }
+
     fn configure(&mut self, config: &SessionConfig) {
         let api = config
             .auth
@@ -539,7 +503,11 @@ impl Sink for BraintrustSink {
     }
 
     async fn flush(&mut self) -> anyhow::Result<()> {
-        self.flush_writes().await
+        self.flush_writes().await?;
+        if !self.has_pending_delivery() {
+            self.delivery_attempt = 0;
+        }
+        Ok(())
     }
 
     fn has_pending_delivery(&self) -> bool {
@@ -862,8 +830,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
-        let mut sink =
-            BraintrustSinkFactory::new(BraintrustSinkConfig::default()).create_sink("codex");
+        let mut sink = BraintrustSinkFactory::new(BraintrustSinkConfig::default())
+            .create_sink("test-session", "codex");
         sink.configure(&SessionConfig {
             auth: crate::wire::BackendAuth {
                 token: "sk-test".into(),
@@ -939,7 +907,7 @@ mod tests {
             .mount(&server)
             .await;
         let factory = BraintrustSinkFactory::new(BraintrustSinkConfig::default());
-        let mut sink = factory.create_sink("codex");
+        let mut sink = factory.create_sink("test-session", "codex");
         sink.configure(&SessionConfig {
             auth: crate::wire::BackendAuth {
                 token: "sk-test".into(),
@@ -993,7 +961,7 @@ mod tests {
             .mount(&server)
             .await;
         let factory = BraintrustSinkFactory::new(BraintrustSinkConfig::default());
-        let mut sink = factory.create_sink("pi");
+        let mut sink = factory.create_sink("test-session", "pi");
         sink.configure(&SessionConfig {
             auth: crate::wire::BackendAuth {
                 token: "sk-test".into(),

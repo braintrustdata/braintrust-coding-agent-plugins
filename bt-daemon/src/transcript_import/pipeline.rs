@@ -324,9 +324,13 @@ impl ImportProcessor {
             .await?;
         anyhow::ensure!(
             result.flushed,
-            "imported session {session_id} still has {} undelivered span operations; \
-             the daemon retains them and will retry delivery",
-            result.pending
+            "imported session {session_id} still has {} undelivered span operations. \
+             The daemon retains them{}. Run `bt trace status` for recovery details",
+            result.pending,
+            result
+                .retry
+                .map(|retry| format!(" pending {retry}"))
+                .unwrap_or_default()
         );
         Ok(ImportSummary {
             session_id: session_id.to_owned(),

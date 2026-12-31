@@ -642,6 +642,7 @@ impl Daemon {
         let mut result = crate::wire::ImportFinishResult {
             flushed: true,
             pending: 0,
+            retry: None,
             root_span_id: attached_root,
             span_count: 0,
         };
@@ -655,6 +656,14 @@ impl Daemon {
             } else {
                 session.flush(timeout).await
             };
+            if !flushed && result.retry.is_none() {
+                result.retry = session
+                    .recovery
+                    .lock()
+                    .clone()
+                    .or_else(|| session.source_recovery.lock().clone())
+                    .map(|info| info.retry);
+            }
             result.flushed &= flushed;
             result.pending = result.pending.saturating_add(pending);
             let (root, spans) = session.counters.delivered();

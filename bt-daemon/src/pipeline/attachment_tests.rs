@@ -150,14 +150,23 @@ async fn upload_sessions(
             }
             if let Err(error) = other.emit(&[op]).await {
                 assert_eq!(existing_status, Some("uploading"), "{error:#}");
-                assert!(error.to_string().contains("409 Conflict"), "{error:#}");
+                assert!(
+                    error.to_string().contains("upload still in progress"),
+                    "{error:#}"
+                );
                 return Vec::new();
             }
         }
         other.flush().await.unwrap();
         assert_eq!(existing_status, Some("done"));
     }
-    let uploaded = storage.received_requests().await.unwrap();
+    let uploaded: Vec<_> = storage
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method == "PUT")
+        .collect();
     assert!(!uploaded.is_empty(), "{source} uploaded no attachments");
     let requests = server.received_requests().await.unwrap();
     for request in &uploaded {
