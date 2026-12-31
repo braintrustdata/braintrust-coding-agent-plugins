@@ -32,7 +32,7 @@ pub(crate) async fn reconfigure_held(
                 failure.condition,
                 super::recovery::Condition::Configuration { .. }
                     | super::recovery::Condition::Plugin { .. }
-            ) || failure.is_legacy_binding_mismatch()
+            ) || failure.is_obsolete_configuration_hold()
                 || !held.route.same_destination(&route)
             {
                 return None;
@@ -363,20 +363,25 @@ impl Cursor {
                             None => return Err(error.into()),
                         },
                     };
-                    // Older daemons persisted binding mismatches as settings holds.
-                    // Recheck the binding below even if no settings changed.
                     if matches!(failure.boundary, Boundary::Completion)
                         && self.completed >= failure.through.unwrap_or(failure.position)
                     {
                         self.session.set_failure(&self.route, None).await?;
-                    } else if matches!(failure.boundary, Boundary::Credentials)
-                        && failure.through.is_some()
+                    } else if failure.through.is_some()
+                        && (failure.boundary == Boundary::Credentials
+                            || (failure.boundary == Boundary::Sink
+                                && matches!(
+                                    failure.condition,
+                                    super::recovery::Condition::Delay { .. }
+                                )))
                     {
                         // Resume the held delivery in the consumer so another
                         // rejection continues the saved backoff sequence.
                         self.restored = true;
                         return Err(failure.into());
-                    } else if !failure.is_legacy_binding_mismatch() {
+                    } else if !failure.is_obsolete_configuration_hold() {
+                        // Old settings holds for binding mismatches and reserved
+                        // attachments must go through today's checks again.
                         *self.error.lock() = Some(failure.message());
                         *self.recovery.lock() = Some(failure.info(false));
                         if matches!(

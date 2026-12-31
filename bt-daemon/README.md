@@ -464,6 +464,15 @@ failures. Run `bt trace doctor <agent>` to see what needs attention. Delivery to
 destination recovers independently. To send older, completed session history to a
 new destination, use transcript import.
 
+If an attachment key is already reserved, the daemon reuses the object only
+when the service reports a completed upload with the expected byte count. It
+rechecks pending uploads with backoff. If an upload stays unfinished, fails,
+or has the wrong size, the daemon tries the saved bytes under one replacement
+key per session and attachment. If both reservations remain unusable, the
+batch stays queued under the usual retention policy. Run `bt trace status`
+to see the reason and next retry. Contact Braintrust support to repair stuck
+reservations before the retention period expires.
+
 Uploads are batched for up to 30 seconds, with earlier uploads when the batch
 reaches its size limit. Turn endings, explicit flushes, and daemon shutdown drain
 available traces without waiting for that interval.

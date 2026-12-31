@@ -4,9 +4,11 @@
 //! The Braintrust sink queues writes during `emit` and observes their delivery
 //! during `flush`. It can also wait during `emit` to bound the amount queued.
 
+mod attachment_uploads;
 mod braintrust;
 mod debug;
 
+pub(crate) use attachment_uploads::{legacy_attachment_conflict, AttachmentFailure};
 #[cfg(test)]
 pub(crate) use braintrust::configure_test_sdk_runtime;
 pub use braintrust::{BraintrustSinkConfig, BraintrustSinkFactory};
@@ -23,6 +25,9 @@ use crate::wire::SessionConfig;
 #[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait Sink: Send {
+    /// A new sink resubmitting an unacknowledged batch resumes its retry count.
+    fn set_delivery_attempt(&mut self, _attempt: u32) {}
+
     /// Called when the session's config is (re)resolved.
     fn configure(&mut self, config: &SessionConfig) {
         let _ = config;
