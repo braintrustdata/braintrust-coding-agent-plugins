@@ -27,6 +27,13 @@ enum Work {
 }
 type Held = Box<(Failure, Work)>;
 
+/// A replay can encounter a different failure as more operations arrive.
+#[derive(Default)]
+struct DeliveryAttempts {
+    count: u32,
+    attachment_warned: bool,
+}
+
 pub(crate) struct Consumer {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     config: watch::Sender<SessionConfig>,
@@ -107,17 +114,23 @@ impl ConsumerOptions {
         Box::new((failure, work))
     }
 
-    fn routing(&self, error: &anyhow::Error, config: &SessionConfig, attempt: u32) -> Held {
+    fn routing(
+        &self,
+        error: &anyhow::Error,
+        config: &SessionConfig,
+        attempts: &mut DeliveryAttempts,
+    ) -> Held {
         if let Some(partial) = error.downcast_ref::<super::recovery::RouteFailure>() {
             self.counters
                 .spans_emitted
                 .fetch_add(partial.emitted, Ordering::Relaxed);
             // Report the hold once, without formatting the SDK error chain.
-            if attempt == 0 {
+            if !attempts.attachment_warned {
                 if let Some(reason) = partial
                     .cause
                     .downcast_ref::<crate::sink::AttachmentFailure>()
                 {
+                    attempts.attachment_warned = true;
                     tracing::warn!(%reason, "trace delivery paused for an attachment. Run `bt trace status` for recovery details");
                 }
             }
@@ -126,7 +139,7 @@ impl ConsumerOptions {
             }
         }
         Box::new((
-            Failure::routing(error, config, attempt, &self.version),
+            Failure::routing(error, config, attempts.count, &self.version),
             Work::Resubmit,
         ))
     }
@@ -138,7 +151,7 @@ impl ConsumerOptions {
         pending: &mut VecDeque<Delivery<()>>,
         sink: &mut Option<RoutingSink>,
         config: &SessionConfig,
-        attempt: u32,
+        attempts: &mut DeliveryAttempts,
         work: Work,
     ) -> Result<bool, Held> {
         match work {
@@ -156,13 +169,13 @@ impl ConsumerOptions {
                 let sink = sink.as_mut().ok_or_else(|| {
                     self.storage(
                         &anyhow::anyhow!("accepted delivery has no sink"),
-                        attempt,
+                        attempts.count,
                         Work::Flush,
                     )
                 })?;
                 sink.flush(config)
                     .await
-                    .map_err(|error| self.routing(&error, config, attempt))?;
+                    .map_err(|error| self.routing(&error, config, attempts))?;
                 *self.permalink.lock() = sink.permalink();
                 if sink.has_pending_delivery() {
                     return Ok(false);
@@ -173,7 +186,7 @@ impl ConsumerOptions {
         while let Some(delivery) = pending.pop_front() {
             if let Err(unfinished) = delivery.into_completed().await {
                 pending.push_front(unfinished.delivery);
-                return Err(self.storage(&unfinished.error, attempt, Work::Complete));
+                return Err(self.storage(&unfinished.error, attempts.count, Work::Complete));
             }
         }
         Ok(true)
@@ -220,7 +233,7 @@ impl Consumer {
             let mut sink: Option<RoutingSink> = None;
             let mut pending = VecDeque::new();
             let mut held: Option<Held> = None;
-            let mut attempts = 0;
+            let mut attempts = DeliveryAttempts::default();
             let mut recorded = None;
             let mut record_retry = 0;
             let mut previous_revision = None;
@@ -256,7 +269,7 @@ impl Consumer {
                     }
                     held = None;
                     recorded = None;
-                    attempts = 0;
+                    attempts = DeliveryAttempts::default();
                 }
                 previous_revision = Some(current_revision.clone());
                 if matches!(
@@ -339,16 +352,16 @@ impl Consumer {
                         current = config.borrow().clone();
                     }
                     *options.recovery.lock() = Some(failure.info(true));
-                    attempts = failure.attempt.saturating_add(1);
+                    attempts.count = failure.attempt.saturating_add(1);
                     match options
-                        .finish(&mut pending, &mut sink, &current, attempts, work)
+                        .finish(&mut pending, &mut sink, &current, &mut attempts, work)
                         .await
                     {
                         Ok(completed) => {
                             if completed {
                                 *options.error.lock() = None;
                                 *options.recovery.lock() = None;
-                                attempts = 0;
+                                attempts = DeliveryAttempts::default();
                                 recorded = None;
                             }
                         }
@@ -368,7 +381,7 @@ impl Consumer {
                         };
                         match received.map_err(|error| match error.downcast::<Failure>() {
                             Ok(failure) => Box::new((failure, Work::Resubmit)),
-                            Err(error) => options.storage(&error, attempts, Work::Resubmit),
+                            Err(error) => options.storage(&error, attempts.count, Work::Resubmit),
                         })? {
                             Some(delivery) => Some(delivery),
                             None => return Ok(None),
@@ -389,7 +402,7 @@ impl Consumer {
                         .map_or(&[][..], Vec::as_slice);
                     let result = async {
                         if sink.is_none() {
-                            sink = Some(options.sink(attempts)?);
+                            sink = Some(options.sink(attempts.count)?);
                         }
                         let routing = sink
                             .as_mut()
@@ -426,13 +439,19 @@ impl Consumer {
                         failure
                     };
                     let count = result
-                        .map_err(|error| retry(options.routing(&error, &current, attempts)))?;
+                        .map_err(|error| retry(options.routing(&error, &current, &mut attempts)))?;
                     options
                         .counters
                         .spans_emitted
                         .fetch_add(count, Ordering::Relaxed);
                     let finished = options
-                        .finish(&mut pending, &mut sink, &current, attempts, Work::Flush)
+                        .finish(
+                            &mut pending,
+                            &mut sink,
+                            &current,
+                            &mut attempts,
+                            Work::Flush,
+                        )
                         .await;
                     // A failed checkpoint can be retried without sending rows again.
                     if finished.as_ref().is_ok()
@@ -456,7 +475,7 @@ impl Consumer {
                     Ok(Some(true)) => {
                         *options.error.lock() = None;
                         *options.recovery.lock() = None;
-                        attempts = 0;
+                        attempts = DeliveryAttempts::default();
                         recorded = None;
                     }
                     Err(failure) => held = Some(failure),

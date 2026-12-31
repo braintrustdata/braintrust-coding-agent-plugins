@@ -27,15 +27,19 @@ impl AttachmentConflict {
 /// Older SDK diagnostics include the HTTP body twice in the error chain.
 /// Decode only the first body, and only for a reservation conflict.
 pub(crate) fn legacy_attachment_conflict(reason: &str) -> bool {
-    let Some((attempts, body)) = reason
-        .strip_prefix("POST /attachment failed after ")
-        .and_then(|rest| rest.split_once(" attempt(s): request failed (409 Conflict): "))
-    else {
-        return false;
-    };
-    attempts.parse::<u32>().is_ok()
-        && AttachmentConflict::deserialize(&mut serde_json::Deserializer::from_str(body))
+    let body = reason
+        .strip_prefix("API error (409): request failed (409 Conflict): ")
+        .or_else(|| {
+            let (attempts, body) = reason
+                .strip_prefix("POST /attachment failed after ")?
+                .split_once(" attempt(s): request failed (409 Conflict): ")?;
+            attempts.parse::<u32>().ok()?;
+            Some(body)
+        });
+    body.is_some_and(|body| {
+        AttachmentConflict::deserialize(&mut serde_json::Deserializer::from_str(body))
             .is_ok_and(|body| body.duplicate())
+    })
 }
 
 #[derive(Debug, Error)]

@@ -119,6 +119,26 @@ async fn verify_delivery(server: &MockServer, expected: &[&str], replacement: bo
 
 #[tokio::test]
 async fn legacy_hold_rechecks_until_ready_then_delivers_later_turn() {
+    for reason in [
+        r#"API error (409): request failed (409 Conflict): {"Code":"HTTPError","Message":"Attachment key already exists test-key"}"#,
+        r#"POST /attachment failed after 1 attempt(s): request failed (409 Conflict): {"Message":"Attachment key already exists"}: request failed (409 Conflict): {"Message":"Attachment key already exists"}"#,
+    ] {
+        verify_legacy_recovery(reason).await;
+    }
+}
+
+#[test]
+fn legacy_api_conflicts_require_a_duplicate_attachment_message() {
+    for reason in [
+        r#"API error (409): request failed (409 Conflict): {"Message":"another conflict"}"#,
+        r#"API error (409): request failed (409 Conflict): {"detail":"Attachment key already exists"}"#,
+        r#"API error (400): request failed (400 Bad Request): {"Message":"Attachment key already exists"}"#,
+    ] {
+        assert!(!crate::sink::legacy_attachment_conflict(reason));
+    }
+}
+
+async fn verify_legacy_recovery(reason: &str) {
     let server = backend().await;
     Mock::given(method("POST"))
         .and(path("/attachment"))
@@ -149,7 +169,6 @@ async fn legacy_hold_rechecks_until_ready_then_delivers_later_turn() {
     let route = cursor.route.clone();
     drop(cursor);
     journal.translated(1, vec![image("first")]).await.unwrap();
-    let reason = r#"POST /attachment failed after 1 attempt(s): request failed (409 Conflict): {"Message":"Attachment key already exists"}: request failed (409 Conflict): {"Message":"Attachment key already exists"}"#;
     let failure = Failure::legacy(reason.into(), 1, &opts.config.borrow());
     journal
         .set_failure(&route, Some(serde_json::to_string(&failure).unwrap()))
@@ -297,4 +316,49 @@ async fn invalid_duplicates_stay_queued_and_unrelated_conflicts_keep_their_polic
             !unrelated
         );
     }
+}
+
+#[tokio::test]
+async fn first_attachment_failure_warns_once_even_after_an_unrelated_retry() {
+    use crate::pipeline::recovery::{RetryCondition, RouteFailure};
+    use crate::sink::AttachmentFailure;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = options(tmp.path(), &SessionRoute::default(), Arc::default());
+    let config = opts.config.borrow();
+    let failure = |cause| {
+        anyhow::Error::new(RouteFailure {
+            cause,
+            retry: RetryCondition::Transient,
+            emitted: 0,
+            report: false,
+        })
+    };
+    let warnings = Arc::new(AtomicU64::new(0));
+    let count = warnings.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            std::io::sink()
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let mut attempts = DeliveryAttempts::default();
+        opts.routing(
+            &failure(anyhow::anyhow!("logs unavailable")),
+            &config,
+            &mut attempts,
+        );
+        assert_eq!(warnings.load(Ordering::Relaxed), 0);
+
+        let attachment = failure(AttachmentFailure::Transfer.into());
+        for attempt in 1..=3 {
+            attempts.count = attempt;
+            opts.routing(&attachment, &config, &mut attempts);
+            assert_eq!(warnings.load(Ordering::Relaxed), 1);
+        }
+        opts.routing(&attachment, &config, &mut DeliveryAttempts::default());
+        assert_eq!(warnings.load(Ordering::Relaxed), 2);
+    });
 }
